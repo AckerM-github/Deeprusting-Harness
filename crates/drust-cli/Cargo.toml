@@ -1,0 +1,21 @@
+[package]
+name = "drust-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "drust"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+drust-headless = { path = "../drust-headless" }
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,21 @@
+//! The agent loop: one turn at a time, every step committed to the log.
+//!
+//! The loop owns no I/O policy of its own. It reads a session through
+//! `drust-session`, asks a `drust-llm` provider for one step at a time, runs
+//! tools through `drust-tools`, and writes everything it did back through the
+//! session writer. Vocabulary it shares with the rest of the workspace comes
+//! from `drust-core`.
+
+mod budget;
+mod compact;
+mod context;
+mod error;
+mod hooks;
+mod runner;
+
+pub use budget::{BudgetLimits, BudgetStop, BudgetUsage};
+pub use compact::{compaction_id, select_range, Compaction, CompactionPolicy};
+pub use context::{estimate_tokens, plan, ContextPlan};
+pub use error::{AgentError, Result};
+pub use hooks::{NoopHooks, RunHooks};
+pub use runner::{AgentLoop, RunResult};

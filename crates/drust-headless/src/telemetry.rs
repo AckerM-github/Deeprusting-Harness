@@ -1,0 +1,257 @@
+//! Traces and usage records: what was done, never what was said.
+//!
+//! The session log holds the conversation; these files hold hashes, counters and
+//! timings. They live apart so a session can be shared while its cost profile
+//! stays local.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+use drust_agent::{ContextPlan, RunHooks};
+use drust_core::{now_ms, CallId, RunId};
+use drust_llm::ModelReply;
+use drust_session::RunStatus;
+use drust_telemetry::{append_usage, hash_text, TraceEvent, TraceWriter, UsageRecord};
+use drust_tools::ToolOutcome;
+
+use crate::hooks::OutputHooks;
+
+/// Prints progress and records the run's trace and usage.
+///
+/// Trace failures are never fatal: a missing trace must not lose a turn.
+pub struct TelemetryHooks {
+    output: OutputHooks,
+    traces_dir: PathBuf,
+    usage_dir: PathBuf,
+    session_id: String,
+    provider: String,
+    model: String,
+    state: Mutex<TraceState>,
+    input_tokens: AtomicU64,
+    output_tokens: AtomicU64,
+}
+
+impl TelemetryHooks {
+    /// Build hooks that write under `data_dir` for one session.
+    pub fn new(
+        output: OutputHooks,
+        data_dir: &Path,
+        session_id: impl Into<String>,
+        provider: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self {
+            output,
+            traces_dir: data_dir.join("traces"),
+            usage_dir: data_dir.join("usage"),
+            session_id: session_id.into(),
+            provider: provider.into(),
+            model: model.into(),
+            state: Mutex::new(TraceState::default()),
+            input_tokens: AtomicU64::new(0),
+            output_tokens: AtomicU64::new(0),
+        }
+    }
+
+    fn with_trace(&self, action: impl FnOnce(&mut TraceWriter)) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if let Some(writer) = state.writer.as_mut() {
+            action(writer);
+        }
+    }
+}
+
+#[derive(Default)]
+struct TraceState {
+    writer: Option<TraceWriter>,
+    run_id: Option<String>,
+    started: Option<std::time::Instant>,
+    args: HashMap<String, String>,
+}
+
+impl RunHooks for TelemetryHooks {
+    fn run_started(&self, run: &RunId) {
+        self.output.run_started(run);
+        let run_id = run.to_string();
+        let writer = match TraceWriter::create(&self.traces_dir, &run_id) {
+            Ok(writer) => writer,
+            Err(err) => {
+                tracing::warn!(%err, "cannot open trace file");
+                return;
+            }
+        };
+        if let Ok(mut state) = self.state.lock() {
+            state.writer = Some(writer);
+            state.run_id = Some(run_id);
+            state.started = Some(std::time::Instant::now());
+            state.args.clear();
+        }
+        self.with_trace(|writer| {
+            let _ = writer.record(&TraceEvent::RunStarted {
+                provider: self.provider.clone(),
+                model: self.model.clone(),
+            });
+        });
+    }
+
+    fn step_started(&self, step: u32) {
+        self.output.step_started(step);
+    }
+
+    fn text_delta(&self, delta: &str) {
+        self.output.text_delta(delta);
+    }
+
+    fn reasoning_delta(&self, delta: &str) {
+        self.output.reasoning_delta(delta);
+    }
+
+    fn assistant_message(&self, message: &drust_core::Message) {
+        self.output.assistant_message(message);
+    }
+
+    fn model_call_finished(
+        &self,
+        step: u32,
+        duration_ms: u64,
+        request: &ContextPlan,
+        reply: &ModelReply,
+    ) {
+        let (input_tokens, output_tokens) = match reply.usage.as_ref() {
+            Some(usage) => (usage.input_tokens, usage.output_tokens),
+            None => (request.estimated_tokens, 0),
+        };
+        self.input_tokens.fetch_add(input_tokens, Ordering::Relaxed);
+        self.output_tokens
+            .fetch_add(output_tokens, Ordering::Relaxed);
+        let request_hash = request_hash(request);
+        self.with_trace(|writer| {
+            let _ = writer.record(&TraceEvent::ModelCall {
+                step,
+                duration_ms,
+                input_tokens,
+                output_tokens,
+                finish_reason: finish_reason(&reply.finish_reason),
+                request_hash,
+            });
+        });
+    }
+
+    fn tool_call_started(&self, call: &CallId, name: &str, arguments: &str) {
+        self.output.tool_call_started(call, name, arguments);
+        if let Ok(mut state) = self.state.lock() {
+            state
+                .args
+                .insert(call.as_str().to_string(), hash_text(arguments));
+        }
+    }
+
+    fn tool_call_finished(
+        &self,
+        call: &CallId,
+        name: &str,
+        arguments: &str,
+        outcome: &ToolOutcome,
+        duration_ms: u64,
+    ) {
+        self.output
+            .tool_call_finished(call, name, arguments, outcome, duration_ms);
+        let args_hash = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|state| state.args.get(call.as_str()).cloned())
+            .unwrap_or_else(|| hash_text(arguments));
+        self.with_trace(|writer| {
+            let _ = writer.record(&TraceEvent::ToolCall {
+                call_id: call.as_str().to_string(),
+                name: name.to_string(),
+                duration_ms,
+                is_error: outcome.is_error,
+                args_hash,
+            });
+        });
+    }
+
+    fn run_finished(&self, status: RunStatus, text: &str) {
+        self.output.run_finished(status, text);
+        let (run_id, wall_ms) = self
+            .state
+            .lock()
+            .ok()
+            .map(|state| {
+                (
+                    state.run_id.clone().unwrap_or_default(),
+                    state
+                        .started
+                        .map(|started| started.elapsed().as_millis() as u64)
+                        .unwrap_or(0),
+                )
+            })
+            .unwrap_or_default();
+        self.with_trace(|writer| {
+            let _ = writer.record(&TraceEvent::RunFinished {
+                status: status_name(status).to_string(),
+                wall_ms,
+            });
+        });
+        if run_id.is_empty() {
+            return;
+        }
+        let record = UsageRecord {
+            run_id,
+            session_id: self.session_id.clone(),
+            ts: now_ms(),
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            input_tokens: self.input_tokens.load(Ordering::Relaxed),
+            output_tokens: self.output_tokens.load(Ordering::Relaxed),
+            cost_usd: 0.0,
+        };
+        if let Err(err) = append_usage(&self.usage_dir, &record) {
+            tracing::warn!(%err, "cannot append usage record");
+        }
+    }
+}
+
+fn request_hash(plan: &ContextPlan) -> String {
+    let mut text = String::new();
+    if let Some(system) = plan.system.as_deref() {
+        text.push_str(system);
+        text.push('\n');
+    }
+    for message in &plan.messages {
+        text.push_str(&serde_json::to_string(message).unwrap_or_default());
+        text.push('\n');
+    }
+    for tool in &plan.tools {
+        text.push_str(&tool.name);
+        text.push('\n');
+    }
+    hash_text(&text)
+}
+
+fn finish_reason(reason: &drust_session::FinishReason) -> String {
+    match reason {
+        drust_session::FinishReason::Stop => "stop",
+        drust_session::FinishReason::ToolCalls => "tool_calls",
+        drust_session::FinishReason::Length => "length",
+        drust_session::FinishReason::Error => "error",
+        drust_session::FinishReason::Aborted => "aborted",
+        drust_session::FinishReason::ContentFilter => "content_filter",
+    }
+    .to_string()
+}
+
+fn status_name(status: RunStatus) -> &'static str {
+    match status {
+        RunStatus::Running => "running",
+        RunStatus::Completed => "completed",
+        RunStatus::Failed => "failed",
+        RunStatus::Cancelled => "cancelled",
+    }
+}

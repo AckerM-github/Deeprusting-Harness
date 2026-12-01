@@ -1,0 +1,18 @@
+/target
+**/target
+**/*.rs.bk
+*.jsonl.lock
+.DS_Store
+
+# scratch: build logs and one-off captures
+*.log
+*.out
+*.err
+apps/desktop/.desktop-data/
+
+# local demo data
+.desktop-data/
+.drust-*/
+
+# local build output: the packaged desktop app is built, not committed
+/dist/

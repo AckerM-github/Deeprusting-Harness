@@ -1,0 +1,137 @@
+//! The tool seam.
+//!
+//! A tool is a name, a JSON Schema for its arguments, and an async call. It
+//! knows nothing about the model or the session log: it returns content and the
+//! loop turns that into a `tool.result` event.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use serde_json::Value;
+
+use crate::error::Result;
+
+/// What a tool produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOutcome {
+    /// Text the model will see.
+    pub content: String,
+    /// True when the content describes a failure rather than a result.
+    pub is_error: bool,
+}
+
+impl ToolOutcome {
+    /// A successful result.
+    pub fn ok(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            is_error: false,
+        }
+    }
+
+    /// A failure the model should see and can react to.
+    pub fn error(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            is_error: true,
+        }
+    }
+}
+
+/// Everything a tool may touch while it runs.
+#[derive(Clone)]
+pub struct ToolContext {
+    cwd: PathBuf,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl ToolContext {
+    /// A context rooted at `cwd`.
+    pub fn new(cwd: impl Into<PathBuf>) -> Self {
+        Self {
+            cwd: cwd.into(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Share a cancellation flag with the loop.
+    pub fn with_cancel_flag(cwd: impl Into<PathBuf>, cancelled: Arc<AtomicBool>) -> Self {
+        Self {
+            cwd: cwd.into(),
+            cancelled,
+        }
+    }
+
+    /// Directory relative paths resolve against.
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    /// Resolve a model-supplied path against the cwd.
+    pub fn resolve(&self, path: &str) -> PathBuf {
+        let path = Path::new(path);
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.cwd.join(path)
+        }
+    }
+
+    /// Ask the loop whether the turn was cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// The shared cancellation flag.
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        self.cancelled.clone()
+    }
+}
+
+/// One capability the model can call.
+#[async_trait::async_trait]
+pub trait Tool: Send + Sync {
+    /// Name the model must use.
+    fn name(&self) -> &str;
+
+    /// One-paragraph description for the model.
+    fn description(&self) -> &str;
+
+    /// JSON Schema for the argument object.
+    fn schema(&self) -> Value;
+
+    /// Whether calls to this tool may run alongside other calls.
+    fn parallel_safe(&self) -> bool {
+        true
+    }
+
+    /// Whether the loop must ask a human before running this call.
+    fn requires_approval(&self, _args: &Value) -> bool {
+        false
+    }
+
+    /// Run the call. The loop records whatever comes back as a tool result.
+    async fn call(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome>;
+}
+
+/// A tool spec as the model layer needs it, before it becomes provider JSON.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolSpecView {
+    /// Tool name.
+    pub name: String,
+    /// Description.
+    pub description: String,
+    /// JSON Schema for arguments.
+    pub schema: Value,
+}
+
+/// Names that may never be registered, because they collide with the protocol.
+pub fn valid_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+}

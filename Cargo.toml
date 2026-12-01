@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+
+[workspace.dependencies]
+drust-core = { path = "crates/drust-core" }
+drust-session = { path = "crates/drust-session" }
+drust-kernel = { path = "crates/drust-kernel" }
+drust-llm = { path = "crates/drust-llm" }
+drust-llm-openai = { path = "crates/drust-llm-openai" }
+drust-tools = { path = "crates/drust-tools" }
+drust-tools-builtin = { path = "crates/drust-tools-builtin" }
+drust-agent = { path = "crates/drust-agent" }
+drust-headless = { path = "crates/drust-headless" }
+drust-cli = { path = "crates/drust-cli" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = "0.8"
+thiserror = "2"
+async-trait = "0.1"
+futures = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "process", "signal"] }
+tokio-util = "0.7"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
+hex = "0.4"
+parking_lot = "0.12"
+schemars = "0.8"
+anyhow = "1"
+bytes = "1"
+eventsource-stream = "0.2"
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

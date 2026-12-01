@@ -1,0 +1,12 @@
+[package]
+name = "drust-session"
+version = "0.1.0"
+edition = "2021"
+description = "Append-only session log: header, events, atomic persist, replay"
+
+[dependencies]
+drust-core = { path = "../drust-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }

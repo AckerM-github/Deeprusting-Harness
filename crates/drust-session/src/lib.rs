@@ -1,0 +1,28 @@
+//! Append-only session log for DeepRusting.
+//!
+//! One session is one file: a header line, then events. The log is the only
+//! source of truth; everything a model sees or a UI renders is a pure function
+//! of it (`fold`). This crate owns the bytes and knows nothing about providers,
+//! tools, or async runtimes.
+
+pub mod envelope;
+pub mod error;
+pub mod event;
+pub mod fold;
+pub mod header;
+pub mod paths;
+pub mod reader;
+pub mod writer;
+
+pub use envelope::{Event, EventIds};
+pub use error::{Result, SessionError};
+pub use event::{
+    AbortBy, ApprovalDecidedData, ApprovalOutcome, ApprovalRecord, ApprovalRequestedData,
+    AssistantMessageData, Budgets, Correlation, CwdChangedData, Empty, EventKind, FinishReason,
+    MessageData, ModelSelectedData, RunCheckpointData, RunFinishedData, RunStartedData, RunStatus,
+    ToolCallData, ToolCallRecord, ToolCallStatus, ToolResultData, TurnEndedData, TurnReason,
+};
+pub use fold::{fold, SessionView};
+pub use header::{Origin, SessionHeader, SCHEMA};
+pub use reader::{read_session, LoadedSession};
+pub use writer::SessionWriter;

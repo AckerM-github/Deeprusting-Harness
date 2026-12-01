@@ -1,0 +1,24 @@
+[package]
+name = "drust-headless"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+drust-core = { path = "../drust-core" }
+drust-session = { path = "../drust-session" }
+drust-agent = { path = "../drust-agent" }
+drust-llm = { path = "../drust-llm" }
+drust-llm-openai = { path = "../drust-llm-openai" }
+drust-tools = { path = "../drust-tools" }
+drust-tools-builtin = { path = "../drust-tools-builtin" }
+drust-telemetry = { path = "../drust-telemetry" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

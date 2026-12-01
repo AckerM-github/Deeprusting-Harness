@@ -1,0 +1,122 @@
+# DeepRusting Harness
+
+一个用 Rust 写的、日志优先（log-first）的编码 agent。它是同名的 Python 实现 deeppyro 的
+Rust 重写，同时把 DeepSeek Harness 的工程结构当作第二范本：**一切能力皆插件、UI 状态是日志投影、
+产品变体是配置补丁**。
+
+仓库里只有源码与文档：构建产物（`target/`、`dist/`）和一切会话数据都不入库。
+
+三条不变量，代码里处处守着：
+
+1. **会话日志是唯一事实**。一个会话一个 JSONL 文件，先落盘（fsync）再走下一步。UI、回放、续跑、
+   评测读的是同一份数据。
+2. **状态是纯函数投影**。`fold(header, events) -> SessionView` 不读时钟、不做 IO，因此任何人都能
+   从日志重建"模型当时看到了什么"。
+3. **证据与事实分离**。正文只进会话日志；trace 里只有 hash、计数、时延。
+
+## 快速开始
+
+需要一个 OpenAI 兼容端点（本地 llama.cpp / vLLM，或 DeepSeek 官方 API）：
+
+```powershell
+# 本地 llama.cpp
+cargo run -p drust-cli -- --base-url http://127.0.0.1:8000/v1 --model my-model run "列一下当前目录的文件"
+
+# DeepSeek 官方
+$env:DRUST_API_KEY = "sk-..."
+cargo run -p drust-cli -- --model deepseek-chat run "解释一下这个仓库的目录结构"
+```
+
+常用命令：
+
+```powershell
+drust sessions                      # 列出会话（--json 机器可读）
+drust run --session <ID> "接着上面那个继续说"   # 在已有会话里再加一轮
+drust run --session <ID> --resume   # 续跑上次中断的 run（不带新 prompt）
+drust --mode json run ...           # 每行一个 JSON 事件，便于管道处理
+```
+
+全局参数：`--data-dir`、`--model`、`--base-url`、`--api-key`、`--mode text|json|quiet`、`--verbose`。
+环境变量回退：`DRUST_HOME`、`DRUST_MODEL`、`DRUST_BASE_URL`、`DRUST_API_KEY`。
+
+上下文压缩默认开启（估算 token 超过阈值就把最老的一段换成摘要），三个参数都可调：
+
+```powershell
+drust --compact-threshold 6000 --compact-keep-recent 6 --compact-min-messages 4 run "..."
+drust --compact-threshold 0 run "..."    # 关闭压缩
+```
+
+## 数据目录
+
+```
+~/.drust/                     # 或 $DRUST_HOME
+  sessions/<session-id>.jsonl # header 行 + 事件行，单写者 + 锁
+  traces/<run_id>.jsonl       # run_started / model_call / tool_call / run_finished
+  usage/usage.jsonl           # 每个 run 一行 token 与成本
+```
+
+与 Python 版的 `~/.dpro` 完全独立：schema 各自演化，不互相读取。
+
+## 桌面端（Tauri v2）
+
+```powershell
+cd apps\desktop
+cargo build --offline          # 独立 workspace，不参与根 workspace 的测试
+.\target\debug\drust-desktop.exe
+```
+
+- 本机 cargo 的 HTTP/2 下载器会卡死：首次构建先跑 `apps\desktop\prefetch-crates.ps1`
+  预取 `.crate` 到 `%USERPROFILE%\.cargo\registry\cache`，再加 `--offline`。
+- `web/` 是**编译期嵌入**的静态前端（零 npm、零打包器）：改完前端必须重新 build，否则窗口还是旧页面。
+- `web/js/bridge.js` 有两套实现：直接打开 `web/index.html`（`file://`）走 mock 数据，
+  Tauri 窗口里走真实 IPC（`session_list` / `session_load` / `turn_submit` 的 `Channel` 推流 / `turn_abort`）。
+- 端到端验证走 CDP（合成键鼠打不进 WebView2，`run-live.ps1` 只留作截图用）：
+
+  ```powershell
+  $env:DRUST_BASE_URL='http://127.0.0.1:8000/v1'; $env:DRUST_MODEL='<模型>'
+  $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=9222'
+  Start-Process .\target\debug\drust-desktop.exe
+  node e2e.mjs "列一下当前目录" apps/desktop/e2e
+  ```
+
+  `e2e.mjs` 用 `Runtime.evaluate` 填输入框、点发送、轮询状态，再用 `Page.captureScreenshot`
+  存 `e2e-{1-boot,2-typed,3-running,4-done,5-settings}.png`，最后打印一段 JSON
+  （每步的 title/model/status/tokens/settings，以及 JS 侧所有 error）。
+- 顶栏标题与侧栏标题是**投影**：日志里没有 `session.title` 时，取首条 user 消息的第一行
+  （去掉引号/括号、折叠空白、30 字截断加省略号），读的时候算，不落盘。
+- `settings_get` 回报的是**本轮实际生效**的值（文件 + 环境变量），标了「环境变量」的字段
+  来自进程环境 —— 早期版本只报文件值，窗口于是显示 `deepseek-chat` 而实际用的是 `DRUST_MODEL`。
+
+## 待办
+
+没做完、只做了占位、以及需要先拍板的事都记在 [TODOS.md](TODOS.md)：桌面端的停止/删除/设置编辑，
+运行时的审批策略、presets 与插件运行时、usage 汇总，以及子代理、MCP、会话搜索。
+
+## 工作区结构
+
+| crate | 职责 |
+|---|---|
+| `drust-core` | 消息、ID、时间。无 IO、无 tokio |
+| `drust-session` | JSONL 读写、事件 schema、`fold` 投影 |
+| `drust-telemetry` | trace 与 usage 落盘（只存 hash/计数） |
+| `drust-llm` / `drust-llm-openai` | provider seam 与 OpenAI 兼容实现（SSE 增量解析） |
+| `drust-tools` / `drust-tools-builtin` | 工具 seam 与内置工具（read_file/write_file/list_dir/shell） |
+| `drust-agent` | turn 循环、预算、上下文计划、续跑 |
+| `drust-kernel` | 类型化 DI 与插件装配（bundle / patch） |
+| `drust-headless` | 把上面这些组装成"跑一轮"的函数，桌面端复用 |
+| `drust-cli` | `drust` 可执行文件 |
+| `apps/desktop` | Tauri v2 桌面端 |
+
+两条硬边界可以直接验：`drust-core` 不依赖 tokio/reqwest/clap；`drust-session` 不依赖
+provider/tools/agent。
+
+## 测试
+
+```powershell
+cargo test --workspace --offline
+```
+
+不依赖网络的集成测试用 `tokio::net::TcpListener` 起一个假 provider，因此
+`crates/drust-headless/tests/run.rs` 能完整验证 HTTP 流式解析 → 循环 → 日志 → trace/usage 这条链路。
+
+架构细节见 [ARCHITECTURE.md](ARCHITECTURE.md)。
