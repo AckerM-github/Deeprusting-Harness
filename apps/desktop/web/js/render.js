@@ -422,13 +422,20 @@
   /* ------------------------------------------------------------ sidebar -- */
 
   function paintSidebar(state) {
+    /* While an inline rename is open the list must not be rebuilt under the
+     * editor: a background session refresh would drop the focused input. */
+    if (state.renaming) {
+      var editing = refs.sessionList.querySelector('.session-rename-input');
+      var editingItem = editing ? editing.closest('.session-item') : null;
+      if (editingItem && editingItem.getAttribute('data-id') === state.renaming) return;
+    }
     var signature = state.sessions
       .map(function (session) {
         return session.id + '\u0001' + (session.title || '') + '\u0001' + session.messageCount;
       })
       .join('\u0002');
     var selected = state.session ? state.session.id : '';
-    signature += '\u0003' + selected;
+    signature += '\u0003' + selected + '\u0004' + (state.renaming || '');
 
     if (signature !== sidebarSig) {
       sidebarSig = signature;
@@ -442,35 +449,48 @@
         item.title = session.title || '新会话';
         if (session.id === selected) item.setAttribute('aria-current', 'true');
 
-        item.appendChild(el('span', 'session-item-title', session.title || '未命名会话'));
-        item.appendChild(el('span', 'session-item-time', relativeTime(DR.state.toMillis(session.createdAt))));
+        if (state.renaming === session.id) {
+          item.classList.add('is-renaming');
+          var editor = el('input', 'session-rename-input');
+          editor.type = 'text';
+          editor.value = session.title || '';
+          editor.maxLength = 60;
+          editor.setAttribute('aria-label', '会话标题');
+          editor.autocomplete = 'off';
+          editor.spellcheck = false;
+          item.appendChild(editor);
+        } else {
+          item.appendChild(el('span', 'session-item-title', session.title || '未命名会话'));
+          item.appendChild(el('span', 'session-item-time', relativeTime(DR.state.toMillis(session.createdAt))));
 
-        var actions = el('span', 'session-item-actions');
-        var remove = el('button', 'mini-btn');
-        remove.type = 'button';
-        remove.dataset.act = 'delete';
-        remove.setAttribute('aria-label', '删除会话');
-        remove.title = '删除会话';
-        remove.appendChild(icon('trash'));
-        var more = el('button', 'mini-btn');
-        more.type = 'button';
-        more.dataset.act = 'more';
-        more.setAttribute('aria-label', '更多操作');
-        more.title = '更多操作';
-        more.appendChild(icon('dots'));
-        actions.appendChild(remove);
-        actions.appendChild(more);
-        item.appendChild(actions);
+          var actions = el('span', 'session-item-actions');
+          var rename = el('button', 'mini-btn');
+          rename.type = 'button';
+          rename.dataset.act = 'rename';
+          rename.setAttribute('aria-label', '重命名会话');
+          rename.title = '重命名会话';
+          rename.appendChild(icon('pencil'));
+          var remove = el('button', 'mini-btn');
+          remove.type = 'button';
+          remove.dataset.act = 'delete';
+          remove.setAttribute('aria-label', '删除会话');
+          remove.title = '删除会话';
+          remove.appendChild(icon('trash'));
+          actions.appendChild(rename);
+          actions.appendChild(remove);
+          item.appendChild(actions);
+        }
         list.appendChild(item);
       });
-      refs.sessionEmpty.hidden = state.sessions.length > 0;
-    }
-  }
 
-  /* A value plus where it came from, for the settings dialog. */
-  function withSource(value, fromEnv) {
-    var text = value || '—';
-    return fromEnv ? text + '（环境变量）' : text;
+      if (state.renaming) {
+        var input = list.querySelector('.session-rename-input');
+        if (input && document.activeElement !== input) {
+          input.focus();
+          input.select();
+        }
+      }
+    }
   }
 
   /* -------------------------------------------------------------- shell -- */
@@ -498,11 +518,11 @@
 
   function paintComposer(state) {
     var running = !!state.run;
-    refs.sendBtn.dataset.running = running ? 'true' : 'false';
-    refs.sendBtn.setAttribute('aria-label', running ? '停止本轮' : '发送消息');
-    refs.sendBtn.title = running ? '停止（Esc）' : '发送（Enter）';
-    refs.sendBtn.disabled = !running && !refs.promptInput.value.trim();
-    refs.sendBtn.replaceChildren(icon(running ? 'stop' : 'send'));
+    /* Two buttons instead of one shape-shifting one: the stop button only
+     * exists while a turn runs, so clicking send twice can never abort by
+     * accident. */
+    refs.stopBtn.hidden = !running;
+    refs.sendBtn.disabled = !refs.promptInput.value.trim();
 
     var tokens = DR.state.estimateTokens(refs.promptInput.value);
     var parts = [];
@@ -522,6 +542,107 @@
     if (state.settings && state.settings.model) parts.push(state.settings.model);
     var text = parts.join(' · ');
     if (refs.tokenCount.textContent !== text) refs.tokenCount.textContent = text;
+  }
+
+  function addUsageTerm(list, label, value) {
+    var row = el('div', 'usage-term');
+    row.appendChild(el('dt', 'usage-term-label', label));
+    row.appendChild(el('dd', 'usage-term-value', value));
+    list.appendChild(row);
+  }
+
+  function appendHighlighted(node, text, query) {
+    var source = String(text || '');
+    var needle = String(query || '');
+    if (!needle) {
+      node.appendChild(document.createTextNode(source));
+      return;
+    }
+    var lower = source.toLowerCase();
+    var target = needle.toLowerCase();
+    var at = 0;
+    while (at < source.length) {
+      var hit = lower.indexOf(target, at);
+      if (hit < 0) break;
+      if (hit > at) node.appendChild(document.createTextNode(source.slice(at, hit)));
+      var mark = document.createElement('mark');
+      mark.textContent = source.slice(hit, hit + needle.length);
+      node.appendChild(mark);
+      at = hit + needle.length;
+    }
+    if (at < source.length) node.appendChild(document.createTextNode(source.slice(at)));
+  }
+
+  function roleLabel(role) {
+    if (role === 'user') return '你';
+    if (role === 'assistant') return '助手';
+    if (role === 'tool') return '工具';
+    if (role === 'system') return '系统';
+    return role || '';
+  }
+
+  var searchSig = '';
+
+  function paintSearch(state) {
+    var raw = typeof state.searchQuery === 'string' ? state.searchQuery : '';
+    var query = raw.trim();
+    if (refs.searchInput.value !== raw) refs.searchInput.value = raw;
+
+    var active = query !== '';
+    refs.sessionList.hidden = active;
+    refs.sessionGroupLabel.hidden = active;
+    refs.searchResults.hidden = !active;
+    refs.searchEmpty.hidden = !active;
+    refs.sessionEmpty.hidden = active || state.sessions.length > 0;
+    if (!active) {
+      refs.searchResults.replaceChildren();
+      refs.searchEmpty.textContent = '';
+      searchSig = '';
+      return;
+    }
+
+    var results = state.searchResults;
+    var hits = results && Array.isArray(results.hits) ? results.hits : [];
+    var sig = [
+      raw,
+      state.searchLoading ? '1' : '0',
+      state.searchError || '',
+      hits.length
+    ]
+      .concat(
+        hits.map(function (hit) {
+          return hit.session_id + '@' + hit.seq;
+        })
+      )
+      .join('\u0001');
+    if (sig === searchSig) return;
+    searchSig = sig;
+
+    refs.searchResults.replaceChildren();
+    hits.forEach(function (hit) {
+      var item = el('button', 'search-hit');
+      item.type = 'button';
+      item.dataset.sessionId = hit.session_id;
+      item.dataset.seq = String(hit.seq || 0);
+
+      var head = el('span', 'search-hit-head');
+      head.appendChild(el('span', 'search-hit-title', hit.title || '未命名会话'));
+      head.appendChild(el('span', 'search-hit-role', roleLabel(hit.role)));
+      item.appendChild(head);
+
+      var snippet = el('span', 'search-hit-snippet');
+      appendHighlighted(snippet, hit.snippet || '', query);
+      item.appendChild(snippet);
+      refs.searchResults.appendChild(item);
+    });
+
+    if (hits.length === 0) {
+      refs.searchEmpty.textContent = state.searchLoading
+        ? '搜索中…'
+        : state.searchError || '没有找到匹配的会话';
+    } else {
+      refs.searchEmpty.textContent = state.searchLoading ? '搜索中…' : '共 ' + hits.length + ' 条匹配';
+    }
   }
 
   function paintErrorBar(state) {
@@ -589,6 +710,7 @@
   function paint(state) {
     paintTopbar(state);
     paintSidebar(state);
+    paintSearch(state);
     paintFlow(state, false);
     paintComposer(state);
     paintErrorBar(state);
@@ -630,6 +752,10 @@
       newSessionBtn: document.getElementById('newSessionBtn'),
       sessionList: document.getElementById('sessionList'),
       sessionEmpty: document.getElementById('sessionEmpty'),
+      sessionGroupLabel: document.getElementById('sessionGroupLabel'),
+      searchInput: document.getElementById('searchInput'),
+      searchResults: document.getElementById('searchResults'),
+      searchEmpty: document.getElementById('searchEmpty'),
       settingsBtn: document.getElementById('settingsBtn'),
       modeBadge: document.getElementById('modeBadge'),
       versionBadge: document.getElementById('versionBadge'),
@@ -650,14 +776,34 @@
       composer: document.getElementById('composer'),
       promptInput: document.getElementById('promptInput'),
       tokenCount: document.getElementById('tokenCount'),
+      stopBtn: document.getElementById('stopBtn'),
       sendBtn: document.getElementById('sendBtn'),
       toast: document.getElementById('toast'),
       settingsDialog: document.getElementById('settingsDialog'),
       settingsClose: document.getElementById('settingsClose'),
       setDataDir: document.getElementById('setDataDir'),
-      setBaseUrl: document.getElementById('setBaseUrl'),
-      setModel: document.getElementById('setModel'),
+      setBaseUrlInput: document.getElementById('setBaseUrlInput'),
+      setModelInput: document.getElementById('setModelInput'),
+      setSystemInput: document.getElementById('setSystemInput'),
+      setApiKeyInput: document.getElementById('setApiKeyInput'),
       setApiKey: document.getElementById('setApiKey'),
+      setSystem: document.getElementById('setSystem'),
+      setBaseUrlEnvBadge: document.getElementById('setBaseUrlEnvBadge'),
+      setModelEnvBadge: document.getElementById('setModelEnvBadge'),
+      setBaseUrlHint: document.getElementById('setBaseUrlHint'),
+      setModelHint: document.getElementById('setModelHint'),
+      settingsCancel: document.getElementById('settingsCancel'),
+      settingsSave: document.getElementById('settingsSave'),
+      settingsUsage: document.getElementById('settingsUsage'),
+      usageState: document.getElementById('usageState'),
+      usageTotals: document.getElementById('usageTotals'),
+      usageDays: document.getElementById('usageDays'),
+      confirmDialog: document.getElementById('confirmDialog'),
+      confirmTitle: document.getElementById('confirmTitle'),
+      confirmText: document.getElementById('confirmText'),
+      confirmOk: document.getElementById('confirmOk'),
+      confirmCancel: document.getElementById('confirmCancel'),
+      confirmClose: document.getElementById('confirmClose'),
       settingsNote: document.getElementById('settingsNote')
     };
 
@@ -707,9 +853,60 @@
       if (!refs) return;
       var value = settings || {};
       refs.setDataDir.textContent = value.dataDir || '—';
-      refs.setBaseUrl.textContent = withSource(value.baseUrl, value.baseUrlFromEnv);
-      refs.setModel.textContent = withSource(value.model, value.modelFromEnv);
+      refs.setBaseUrlInput.value = value.baseUrl || '';
+      refs.setModelInput.value = value.model || '';
+      refs.setSystemInput.value = value.system || '';
+      /* The API key is never echoed back; the box is always empty and the
+       * placeholder says what saving an empty box will do. */
+      refs.setApiKeyInput.value = '';
+      refs.setApiKeyInput.placeholder = value.apiKeySet ? '已配置，留空则保持不变' : '未配置，输入新的 key';
       refs.setApiKey.textContent = value.apiKeySet ? '已配置' : '未配置';
+      refs.setSystem.textContent = value.system ? '已设置' : '可选';
+      refs.setBaseUrlEnvBadge.hidden = !value.baseUrlFromEnv;
+      refs.setModelEnvBadge.hidden = !value.modelFromEnv;
+      refs.setBaseUrlHint.hidden = !value.baseUrlFromEnv;
+      refs.setModelHint.hidden = !value.modelFromEnv;
+    },
+
+    fillUsage: function (summary, message) {
+      if (!refs) return;
+      refs.usageTotals.replaceChildren();
+      refs.usageDays.replaceChildren();
+      if (!summary || !summary.totals) {
+        refs.usageState.textContent = message || '暂无用量数据';
+        return;
+      }
+      var totals = summary.totals;
+      var cost = Number(totals.cost_usd || 0);
+      var costText = '$' + cost.toFixed(cost >= 1 ? 2 : 4);
+      addUsageTerm(refs.usageTotals, '运行次数', formatTokens(totals.runs || 0));
+      addUsageTerm(refs.usageTotals, '输入 tokens', formatTokens(totals.input_tokens || 0));
+      addUsageTerm(refs.usageTotals, '输出 tokens', formatTokens(totals.output_tokens || 0));
+      addUsageTerm(refs.usageTotals, '累计成本', costText);
+
+      var days = Array.isArray(summary.by_day) ? summary.by_day.slice(-3).reverse() : [];
+      days.forEach(function (day) {
+        var row = el('li', 'usage-day');
+        row.appendChild(el('span', 'usage-day-date', String(day.date || '')));
+        row.appendChild(
+          el(
+            'span',
+            'usage-day-numbers',
+            formatTokens(day.runs || 0) + ' 次 · ' + formatTokens((day.input_tokens || 0) + (day.output_tokens || 0)) + ' tokens'
+          )
+        );
+        row.appendChild(el('span', 'usage-day-cost', '$' + Number(day.cost_usd || 0).toFixed(4)));
+        refs.usageDays.appendChild(row);
+      });
+      refs.usageState.textContent = days.length ? '最近 ' + days.length + ' 天' : '最近 3 天无记录';
+    },
+
+    fillConfirm: function (options) {
+      if (!refs) return;
+      var value = options || {};
+      refs.confirmTitle.textContent = value.title || '确认';
+      refs.confirmText.textContent = value.text || '';
+      refs.confirmOk.textContent = value.okLabel || '确定';
     },
 
     toast: function (message, tone) {

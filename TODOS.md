@@ -5,68 +5,58 @@
 >
 > 状态：`待做` / `占位`（有 UI 或接口但没有真实实现）/ `待定`（需要先拍板）
 
+## 上一轮已清空（留作索引，不再是待办）
+
+D1 停止本轮、D2 设置可编辑、D3 删除/重命名会话、D4 压缩参数进桌面、
+S1 `session.title` 写入、S2 审批策略、S3 presets/bundle 运行时、S4 usage 汇总、
+L1 子代理、L2 MCP、L3 会话搜索——全部落地，实现说明见 `ARCHITECTURE.md` 与
+`README.md`。下面只列这轮**新暴露**的问题。
+
+## 运行时
+
+### N1 成本永远是 0 · 待做
+`usage.jsonl` 的 `cost_usd` 来自 provider 回报；本地 vLLM / llama.cpp 不报成本，
+自建假 provider 也不报，于是「累计用量」永远显示 `$0.0000`。
+要么按价目表算（provider + model → 每百万 token 单价），要么在 UI 上诚实标注
+「未配置计价」。别用假数字填。
+
+### N2 中止发生在工具步时的观感 · 待做
+用户在工具执行中按停止，日志会留一条未配对的 `tool.call`，fold 派生
+`is_error = true` 的修复消息（"tool result was never recorded…"），桌面端因此
+显示一张**红色失败**工具卡。语义正确，但用户的心智是「我停了」而不是「工具坏了」。
+可在渲染层把 `source.kind == "repair"` 且原因为中止的卡片画成中性「已停止」，
+不要改日志（日志不能撒谎）。
+
+### N3 起标题的默认值 · 待定
+`auto_title` 默认关（`HeadlessConfig`），桌面端在 `build_config` 里打开，
+所以桌面端每个新会话首次 run 会多一次模型调用。是否要在设置里给一个开关？
+另外标题只在**首次 run 且日志无 `session.title`** 时才起，手工改名后不会再被覆盖，
+这一点已经符合预期。
+
+### N4 mock 分支没有 e2e · 待做
+`file://?mock=chat` 的 mock bridge 实现了全部新命令（设置保存、删除、重命名、
+用量、搜索），但只有 `node --check` 验证过语法，没在浏览器里真跑过。
+Tauri 真 IPC 那条路径已由 `apps/desktop/e2e.mjs` 全量覆盖。
+
 ## 桌面（Tauri）
 
-### D1 停止本轮：端到端测试 · 待做
-`turn_abort` → `CancelToken` → loop 写 `turn.ended { reason: aborted, by: user }` 这条链路，
-代码都通了，但没有一个测试端到端证明它：桌面端点了停止，日志里真的多一条 aborted，
-UI 回到 idle，且**没有** `run.finished` 之外的新 delta。
-验收：`e2e.mjs` 增加一条「发送后 800ms 点停止」的分支，断言 `e2e-app.log` 与日志里
-出现 `turn.ended`、`reason.kind == "aborted"`，且 `run.finished` 状态为 cancelled。
-涉及：`apps/desktop/e2e.mjs`、`crates/drust-agent/src/runner.rs`、`crates/drust-headless/src/stream.rs`。
+### N5 压缩参数不可编辑 · 待做
+`build_config` 现在固定 `CompactionPolicy::default()`（阈值 6000、保留 6 条、至少 4 条）。
+CLI 有三个 flag，桌面端没有 UI。要在设置里加三个数字，还是保持固定默认，
+取决于用户是否真的要调——先记着。
 
-### D2 设置可编辑 · 待做
-`settings_set` 命令已经在 Rust 侧实现（写 `settings.json` 并重建配置），前端设置弹窗却是只读的。
-验收：弹窗里能改 API 地址 / 模型 / API Key / 系统提示词，保存后立刻生效（不用重启），
-且「环境变量」来源的字段要明确提示"改这里不会覆盖环境变量"。
-涉及：`apps/desktop/web/js/render.js`、`apps/desktop/src/commands.rs`。
+### N6 删除/重命名只在桌面端 · 待做
+`session_delete` / `session_rename` 是 `apps/desktop/src/commands.rs` 里的 Tauri 命令，
+headless 层没有对应函数，所以 CLI 没有 `drust delete` / `drust rename`。
+如果 CLI 也要，应该把逻辑下沉到 `crates/drust-headless`（带锁检查与事件追加），
+桌面端只剩转发。
 
-### D3 删除 / 重命名会话 · 占位
-侧栏的删除按钮点下去只弹一句"还没接上 Rust 侧"。缺的是两个窄命令
-（`session_delete` / `session_title`），不是通用能力——仍然不许暴露 `fs` 之类。
-注意：重命名应该**写一条 `session.title` 事件**（事实），而不是改 header。
-删除要处理"正在被运行中的 turn 占用"（`SessionWriter` 的锁文件还在）。
-
-### D4 压缩参数进桌面 · 待做
-CLI 有 `--compact-threshold` 等三个参数，桌面端 `build_config` 里写死 `compaction: None`。
-要么在设置里给三个数字，要么固定一个合理默认——现在等于桌面端**不压缩**，长会话会一直涨。
-
-## 会话与运行时
-
-### S1 `session.title` 事件真正写入 · 待做
-现在标题是投影推导出来的（`derive_title`：首条 user 消息首行，见 `ARCHITECTURE.md` 2.5）。
-事实层的标题事件（`session.title { title, source }`）已经能 fold，但没人写。
-计划：一个 optional 的"起标题"步骤，模型产出一句短标题后写事件；事件存在时**优先**于推导。
-
-### S2 审批策略 · 待定
-`Tool::requires_approval` 与 `approval.requested / approval.decided` 事件都已定义，
-但 loop 里没有策略：现在所有工具无条件执行。需要先拍板三件事：
-默认策略（allow / ask / deny 哪个）、哪些工具默认要审批（`shell` 至少是）、
-以及桌面端弹审批框的时机（阻塞 step 还是排队）。
-涉及：`crates/drust-agent/src/runner.rs`、`apps/desktop/src/commands.rs`。
-
-### S3 presets / bundle 运行时 · 待做
-`drust-kernel` 的 `Bundle` / `assemble` / `order_hint` 已实现并有 19 个测试，
-但还没有任何真实入口用它——headless 与 CLI 都是硬写 `AgentLoop::new(...)`。
-缺：内置 `bundles/standard.toml`、`plugins.toml` 的读取、以及"插件工厂注册表"接到真实工具上。
-
-### S4 usage 汇总 · 待做
-`usage/usage.jsonl` 每 run 一行，但没有任何汇总视图。桌面端右下角只能显示"上一轮 1.6k tokens"。
-需要：按会话/按天聚合、成本累计，以及给 UI 的窄命令（`usage_summary`）。
-
-## 更大块
-
-### L1 子代理 / team · 待定
-deeppyro 有 `subagent` / `team` / `task` 三套，dsh 有 subagent 树。Rust 版目前完全没有。
-这是最值得抄的一块（并行探索 + 独立上下文），但要先定进程模型：同进程多 actor，还是子进程。
-
-### L2 MCP 接入 · 待定
-deeppyro 有 `mcp` 插件。好处是工具生态直接复用；代价是多一个传输层（stdio / SSE）与生命周期管理。
-建议排在 S3（插件运行时）之后，因为 MCP 客户端本身就该是个插件。
-
-### L3 会话搜索 · 待做
-日志是纯文本 JSONL，`grep` 就能用，但没有面向用户的搜索。可以先做一条
-"按关键词扫 sessions/*.jsonl 并返回命中的会话 + 片段"的窄命令，别急着上索引。
+### N7 审批 UI 还没有 · 待定
+loop 支持 `ApprovalPolicy::Ask`（`approval.requested/decided` 事件、串行等待、
+超时`unavailable`），CLI 只暴露 `--approval allow|deny`，桌面端固定 `Allow`。
+真正的「弹框问人」需要一个 `Approver` 实现把请求送进 UI、再等用户点。
+`presets/standard.toml` 的 shell 行已声明 `require_approval = true`，
+一旦接上 Ask 策略就会真的开始问。
 
 ## 已定的技术债（不是待办，是纪律）
 
@@ -74,3 +64,5 @@ deeppyro 有 `mcp` 插件。好处是工具生态直接复用；代价是多一�
 - 日志是唯一事实：任何 UI 状态都必须是日志的纯函数投影，不许"另存一份"。
 - 流式事件不是事实：进程崩了只留那条 `assistant.message`，重放不会再产生 delta。
 - 合成键鼠打不进 WebView2，端到端只走 CDP（`apps/desktop/e2e.mjs`）。
+- 取消是轮询出来的：provider 不出事件时也要能停（`CANCEL_POLL` = 100ms），
+  但**已到达的文本要落盘**，空回复不写消息。

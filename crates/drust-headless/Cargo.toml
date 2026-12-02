@@ -14,6 +14,9 @@ drust-llm-openai = { path = "../drust-llm-openai" }
 drust-tools = { path = "../drust-tools" }
 drust-tools-builtin = { path = "../drust-tools-builtin" }
 drust-telemetry = { path = "../drust-telemetry" }
+drust-team = { path = "../drust-team" }
+drust-mcp = { path = "../drust-mcp" }
+drust-presets = { path = "../drust-presets" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

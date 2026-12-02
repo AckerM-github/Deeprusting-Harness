@@ -1,0 +1,349 @@
+//! Subagent delegation tests against a scripted provider, no network involved.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use serde_json::json;
+
+use drust_core::{now_ms, SessionId};
+use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest};
+use drust_session::paths::session_file;
+use drust_session::{
+    read_session, EventKind, FinishReason, Origin, RunStatus, SessionHeader, SessionWriter,
+};
+use drust_team::{run_all, ParentInfo, SubagentHost, SubagentSpec, TeamError};
+use drust_tools::{Registry, ToolContext, ToolError};
+
+/// A provider that hands out pre-written replies in order.
+struct Scripted {
+    replies: Mutex<VecDeque<ModelReply>>,
+}
+
+impl Scripted {
+    fn new(replies: Vec<ModelReply>) -> Self {
+        Self {
+            replies: Mutex::new(replies.into()),
+        }
+    }
+}
+
+#[async_trait]
+impl LlmProvider for Scripted {
+    fn name(&self) -> &str {
+        "scripted"
+    }
+
+    async fn stream(
+        &self,
+        _request: ModelRequest,
+        tx: tokio::sync::mpsc::Sender<LlmEvent>,
+    ) -> Result<ModelReply, LlmError> {
+        let reply = self
+            .replies
+            .lock()
+            .map_err(|_| LlmError::Protocol("scripted provider poisoned".into()))?
+            .pop_front()
+            .ok_or_else(|| LlmError::Protocol("no scripted reply left".into()))?;
+        let _ = tx.send(LlmEvent::TextDelta(reply.text.clone())).await;
+        Ok(reply)
+    }
+}
+
+fn reply(text: &str) -> ModelReply {
+    ModelReply {
+        text: text.to_string(),
+        reasoning: String::new(),
+        tool_calls: Vec::new(),
+        finish_reason: FinishReason::Stop,
+        usage: Some(drust_llm::Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+        }),
+    }
+}
+
+fn new_parent(dir: &Path) -> (ParentInfo, SessionWriter) {
+    let header = SessionHeader::new(
+        SessionId::new(),
+        now_ms(),
+        dir.display().to_string(),
+        "standard",
+        Origin::User,
+    );
+    let writer = SessionWriter::create(dir, header).expect("create parent session");
+    let parent = ParentInfo {
+        session_id: writer.session_id().clone(),
+        depth: 0,
+        cwd: dir.to_path_buf(),
+    };
+    (parent, writer)
+}
+
+fn new_host(dir: &Path, provider: Arc<Scripted>) -> Arc<SubagentHost> {
+    Arc::new(SubagentHost::new(
+        provider,
+        "scripted-1",
+        Registry::new(),
+        dir.to_path_buf(),
+    ))
+}
+
+fn spec(prompt: &str) -> SubagentSpec {
+    SubagentSpec {
+        prompt: prompt.to_string(),
+        ..SubagentSpec::default()
+    }
+}
+
+/// Every session log in the directory, lock and temp files excluded.
+fn session_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .expect("read sessions dir")
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .collect();
+    files.sort();
+    files
+}
+
+fn line_count(path: &Path) -> usize {
+    std::fs::read_to_string(path)
+        .expect("read session log")
+        .lines()
+        .count()
+}
+
+fn user_texts(dir: &Path, id: &SessionId) -> Vec<String> {
+    let loaded = read_session(dir, id.clone()).expect("read child session");
+    loaded
+        .events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::UserMessage(data) => Some(data.message.text()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn assistant_texts(dir: &Path, id: &SessionId) -> Vec<String> {
+    let loaded = read_session(dir, id.clone()).expect("read child session");
+    loaded
+        .events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::AssistantMessage(data) => Some(data.message.text()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn child_session_is_recorded_with_parent_link() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (parent, _parent_writer) = new_parent(dir.path());
+    let host = new_host(dir.path(), Arc::new(Scripted::new(vec![reply("sub text")])));
+
+    let outcome = host
+        .run(&parent, spec("explore the repo"))
+        .await
+        .expect("run subagent");
+
+    assert_eq!(outcome.text, "sub text");
+    assert_eq!(outcome.status, RunStatus::Completed);
+    assert_eq!(outcome.steps, 1);
+    assert_eq!(outcome.tool_calls, 0);
+    assert_eq!(outcome.input_tokens, 10);
+    assert_eq!(outcome.output_tokens, 5);
+    assert_ne!(outcome.session_id, parent.session_id);
+
+    let loaded = read_session(dir.path(), outcome.session_id.clone()).expect("read child session");
+    assert_eq!(loaded.header.parent_id, Some(parent.session_id.clone()));
+    assert_eq!(loaded.header.origin, Origin::Subagent);
+    assert_eq!(loaded.header.delegation_depth, 1);
+    assert_eq!(loaded.header.preset, "standard");
+    assert_eq!(
+        user_texts(dir.path(), &outcome.session_id),
+        vec!["explore the repo".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn parent_log_is_not_written_by_a_subagent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (parent, _parent_writer) = new_parent(dir.path());
+    let parent_log = session_file(dir.path(), &parent.session_id);
+    let before = line_count(&parent_log);
+    let host = new_host(
+        dir.path(),
+        Arc::new(Scripted::new(vec![reply("quiet work")])),
+    );
+
+    host.run(&parent, spec("look around")).await.expect("run");
+
+    assert_eq!(line_count(&parent_log), before);
+    assert_eq!(before, 1, "only the header should be on disk");
+}
+
+#[tokio::test]
+async fn subagent_tool_returns_child_text_as_a_successful_outcome() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (parent, _parent_writer) = new_parent(dir.path());
+    let host = new_host(
+        dir.path(),
+        Arc::new(Scripted::new(vec![reply("tool text")])),
+    );
+    let tool = host.tool(parent.clone());
+
+    assert_eq!(tool.name(), "subagent");
+    assert!(tool.parallel_safe());
+    assert_eq!(
+        tool.schema(),
+        json!({
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string"},
+                "system": {"type": "string"}
+            },
+            "required": ["prompt"]
+        })
+    );
+
+    let outcome = tool
+        .call(
+            json!({"prompt": "say hi", "system": "be brief"}),
+            &ToolContext::new(dir.path()),
+        )
+        .await
+        .expect("tool call");
+    assert!(!outcome.is_error);
+    assert_eq!(outcome.content, "tool text");
+}
+
+#[tokio::test]
+async fn exceeding_max_depth_creates_no_session() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (parent, _parent_writer) = new_parent(dir.path());
+    let host = Arc::new(
+        SubagentHost::new(
+            Arc::new(Scripted::new(vec![reply("only reply")])),
+            "scripted-1",
+            Registry::new(),
+            dir.path().to_path_buf(),
+        )
+        .with_max_depth(1),
+    );
+    let before = session_files(dir.path()).len();
+    let deep = ParentInfo {
+        depth: 1,
+        ..parent.clone()
+    };
+
+    let err = host
+        .run(&deep, spec("too deep"))
+        .await
+        .expect_err("depth limit must reject");
+    assert!(matches!(err, TeamError::DepthExceeded { max: 1 }));
+    assert_eq!(session_files(dir.path()).len(), before);
+
+    // The rejected call consumed nothing: the same host still has its reply.
+    let outcome = host.run(&parent, spec("shallow")).await.expect("run");
+    assert_eq!(outcome.text, "only reply");
+    assert_eq!(outcome.status, RunStatus::Completed);
+}
+
+#[tokio::test]
+async fn run_all_completes_two_specs_with_independent_sessions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (parent, _parent_writer) = new_parent(dir.path());
+    let host = new_host(
+        dir.path(),
+        Arc::new(Scripted::new(vec![reply("alpha"), reply("beta")])),
+    );
+
+    let results = run_all(&host, &parent, vec![spec("first"), spec("second")]).await;
+    assert_eq!(results.len(), 2);
+    let outcomes: Vec<_> = results
+        .into_iter()
+        .map(|result| result.expect("both specs succeed"))
+        .collect();
+    assert_ne!(outcomes[0].session_id, outcomes[1].session_id);
+
+    let mut texts: Vec<String> = outcomes
+        .iter()
+        .map(|outcome| outcome.text.clone())
+        .collect();
+    texts.sort();
+    assert_eq!(texts, vec!["alpha".to_string(), "beta".to_string()]);
+
+    let mut prompts = Vec::new();
+    for outcome in &outcomes {
+        let loaded =
+            read_session(dir.path(), outcome.session_id.clone()).expect("read child session");
+        assert_eq!(loaded.header.parent_id, Some(parent.session_id.clone()));
+        assert_eq!(loaded.header.origin, Origin::Subagent);
+        assert_eq!(loaded.header.delegation_depth, 1);
+        let child_prompts = user_texts(dir.path(), &outcome.session_id);
+        assert_eq!(child_prompts.len(), 1, "exactly one user message per child");
+        prompts.push(child_prompts[0].clone());
+        assert_eq!(
+            assistant_texts(dir.path(), &outcome.session_id),
+            vec![outcome.text.clone()],
+            "each log holds its own final text"
+        );
+    }
+    prompts.sort();
+    assert_eq!(prompts, vec!["first".to_string(), "second".to_string()]);
+}
+
+#[tokio::test]
+async fn subagent_tool_rejects_missing_or_blank_prompt() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (parent, _parent_writer) = new_parent(dir.path());
+    let host = new_host(dir.path(), Arc::new(Scripted::new(Vec::new())));
+    let tool = host.tool(parent.clone());
+    let ctx = ToolContext::new(dir.path());
+
+    let err = tool
+        .call(json!({"prompt": "   "}), &ctx)
+        .await
+        .expect_err("blank prompt must be rejected");
+    assert!(matches!(err, ToolError::InvalidArgs(_)));
+
+    let err = tool
+        .call(json!({}), &ctx)
+        .await
+        .expect_err("missing prompt must be rejected");
+    assert!(matches!(err, ToolError::InvalidArgs(_)));
+
+    let err = tool
+        .call(json!({"prompt": 7}), &ctx)
+        .await
+        .expect_err("non-string prompt must be rejected");
+    assert!(matches!(err, ToolError::InvalidArgs(_)));
+
+    assert_eq!(
+        session_files(dir.path()).len(),
+        1,
+        "only the parent log exists"
+    );
+}
+
+#[tokio::test]
+async fn subagent_tool_uses_a_placeholder_when_the_child_says_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (parent, _parent_writer) = new_parent(dir.path());
+    let host = new_host(dir.path(), Arc::new(Scripted::new(vec![reply("")])));
+    let tool = host.tool(parent.clone());
+
+    let outcome = tool
+        .call(
+            json!({"prompt": "say nothing"}),
+            &ToolContext::new(dir.path()),
+        )
+        .await
+        .expect("tool call");
+    assert!(!outcome.is_error);
+    assert_eq!(outcome.content, "(the subagent produced no text)");
+}

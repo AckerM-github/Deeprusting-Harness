@@ -63,6 +63,14 @@
         <symbol id="i-arrow-down" viewBox="0 0 16 16">
           <path d="M8 3.4v9.2M4.2 8.8 8 12.6l3.8-3.8" />
         </symbol>
+        <symbol id="i-search" viewBox="0 0 16 16">
+          <circle cx="7.1" cy="7.1" r="4.2" />
+          <path d="M10.2 10.2 13.4 13.4" />
+        </symbol>
+        <symbol id="i-pencil" viewBox="0 0 16 16">
+          <path d="M10.4 2.9a1.7 1.7 0 0 1 2.4 0l.3.3a1.7 1.7 0 0 1 0 2.4l-6.5 6.5-3.1.8.8-3.1z" />
+          <path d="M9.2 4.1 12 6.9" />
+        </symbol>
         <symbol id="i-brain" viewBox="0 0 16 16">
           <path d="M6.2 3.2a2 2 0 0 0-2 2v.2a1.9 1.9 0 0 0-.9 3.3 1.9 1.9 0 0 0 1.2 3.2c.2 1 .9 1.6 1.9 1.6.6 0 1.1-.3 1.4-.7V3.7a1.5 1.5 0 0 0-1.6-.5zM9.8 3.2a2 2 0 0 1 2 2v.2a1.9 1.9 0 0 1 .9 3.3 1.9 1.9 0 0 1-1.2 3.2c-.2 1-.9 1.6-1.9 1.6-.6 0-1.1-.3-1.4-.7" />
         </symbol>
@@ -90,9 +98,24 @@
         </div>
 
         <nav class="session-scroll" id="sessionScroll" aria-label="会话列表">
-          <p class="session-group-label">最近</p>
+          <div class="sidebar-search">
+            <svg class="icon sidebar-search-icon" aria-hidden="true"><use href="#i-search"></use></svg>
+            <input
+              class="sidebar-search-input"
+              id="searchInput"
+              type="search"
+              placeholder="搜索会话…"
+              aria-label="搜索会话"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+            />
+          </div>
+          <p class="session-group-label" id="sessionGroupLabel">最近</p>
           <div class="session-list" id="sessionList" role="list"></div>
           <p class="session-empty" id="sessionEmpty" hidden>还没有会话</p>
+          <div class="search-results" id="searchResults" role="list" hidden></div>
+          <p class="search-state" id="searchEmpty" role="status" hidden></p>
         </nav>
 
         <div class="sidebar-foot">
@@ -194,6 +217,9 @@
                 </div>
                 <div class="composer-actions">
                   <span class="token-count" id="tokenCount" aria-live="off">0 tokens</span>
+                  <button class="send-btn stop-btn" id="stopBtn" type="button" aria-label="停止本轮" title="停止（Esc）" hidden>
+                    <svg class="icon" aria-hidden="true"><use href="#i-stop"></use></svg>
+                  </button>
                   <button class="send-btn" id="sendBtn" type="button" aria-label="发送消息" title="发送">
                     <svg class="icon" aria-hidden="true"><use href="#i-send"></use></svg>
                   </button>
@@ -220,19 +246,44 @@
             <dt>数据目录</dt>
             <dd id="setDataDir">—</dd>
           </div>
-          <div class="settings-row">
-            <dt>API 地址</dt>
-            <dd id="setBaseUrl">—</dd>
-          </div>
-          <div class="settings-row">
-            <dt>模型</dt>
-            <dd id="setModel">—</dd>
-          </div>
-          <div class="settings-row">
-            <dt>API Key</dt>
-            <dd id="setApiKey">—</dd>
-          </div>
         </dl>
+
+        <div class="settings-fields">
+          <div class="settings-field">
+            <div class="settings-field-head">
+              <label class="settings-label" for="setBaseUrlInput">API 地址</label>
+              <span class="env-badge" id="setBaseUrlEnvBadge" hidden>环境变量</span>
+            </div>
+            <input class="settings-input" id="setBaseUrlInput" type="text" spellcheck="false" autocomplete="off" placeholder="https://api.deepseek.com" />
+            <p class="settings-hint" id="setBaseUrlHint" hidden>这一项由进程环境提供，保存不会覆盖它。</p>
+          </div>
+
+          <div class="settings-field">
+            <div class="settings-field-head">
+              <label class="settings-label" for="setModelInput">模型</label>
+              <span class="env-badge" id="setModelEnvBadge" hidden>环境变量</span>
+            </div>
+            <input class="settings-input" id="setModelInput" type="text" spellcheck="false" autocomplete="off" placeholder="deepseek-chat" />
+            <p class="settings-hint" id="setModelHint" hidden>这一项由进程环境提供，保存不会覆盖它。</p>
+          </div>
+
+          <div class="settings-field">
+            <div class="settings-field-head">
+              <label class="settings-label" for="setApiKeyInput">API Key</label>
+              <span class="settings-value" id="setApiKey">未配置</span>
+            </div>
+            <input class="settings-input" id="setApiKeyInput" type="password" autocomplete="new-password" placeholder="留空则保持不变" />
+          </div>
+
+          <div class="settings-field">
+            <div class="settings-field-head">
+              <label class="settings-label" for="setSystemInput">系统提示</label>
+              <span class="settings-value" id="setSystem">（可选）</span>
+            </div>
+            <input class="settings-input" id="setSystemInput" type="text" spellcheck="false" autocomplete="off" placeholder="追加给模型的 system 提示，留空则清除" />
+          </div>
+        </div>
+
         <div class="settings-theme">
           <span class="settings-theme-label">主题</span>
           <div class="segmented" role="group" aria-label="主题选择">
@@ -240,7 +291,38 @@
             <button class="segment" type="button" data-theme="light" aria-pressed="false">浅色</button>
           </div>
         </div>
+
+        <div class="settings-actions">
+          <button class="ghost-btn" id="settingsCancel" type="button">取消</button>
+          <button class="primary-btn" id="settingsSave" type="button">保存</button>
+        </div>
+
+        <section class="settings-usage" id="settingsUsage" aria-label="累计用量">
+          <div class="settings-usage-head">
+            <h3 class="settings-usage-title">累计用量</h3>
+            <span class="settings-usage-meta" id="usageState">—</span>
+          </div>
+          <dl class="usage-grid" id="usageTotals"></dl>
+          <ul class="usage-days" id="usageDays"></ul>
+        </section>
+
         <p class="settings-note" id="settingsNote"></p>
+      </form>
+    </dialog>
+
+    <dialog class="settings confirm-dialog" id="confirmDialog" aria-label="确认操作">
+      <form class="settings-card" method="dialog">
+        <header class="settings-head">
+          <h2 class="settings-title" id="confirmTitle">确认</h2>
+          <button class="icon-btn" id="confirmClose" type="button" aria-label="关闭确认框">
+            <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
+          </button>
+        </header>
+        <p class="confirm-text" id="confirmText"></p>
+        <div class="settings-actions">
+          <button class="ghost-btn" id="confirmCancel" type="button">取消</button>
+          <button class="primary-btn danger-btn" id="confirmOk" type="button">删除</button>
+        </div>
       </form>
     </dialog>
 

@@ -17,20 +17,23 @@ use drust_core::{
     now_ms, CallId, Message, MessageId, MessageSource, Part, Role, RunId, StepId, TraceId, TurnId,
 };
 use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest, ToolCall};
-use drust_session::event::CompactionDoneData;
+use drust_session::event::{CompactionDoneData, TitleData};
 use drust_session::{
-    fold, read_session, AbortBy, AssistantMessageData, Budgets, Empty, Event, EventIds, EventKind,
+    fold, read_session, AbortBy, ApprovalDecidedData, ApprovalOutcome, ApprovalRecord,
+    ApprovalRequestedData, AssistantMessageData, Budgets, Empty, Event, EventIds, EventKind,
     FinishReason, MessageData, RunCheckpointData, RunFinishedData, RunStartedData, RunStatus,
     SessionHeader, SessionView, SessionWriter, ToolCallData, ToolCallRecord, ToolCallStatus,
     ToolResultData, TurnEndedData, TurnReason,
 };
 use drust_tools::{Registry, ToolContext, ToolError, ToolOutcome};
 
+use crate::approval::{approval_id_for, ApprovalPolicy, ApprovalRequest};
 use crate::budget::{BudgetLimits, BudgetStop, BudgetUsage};
 use crate::compact::{self, CompactionPolicy};
 use crate::context::{self, ContextPlan};
 use crate::error::{AgentError, Result};
 use crate::hooks::{NoopHooks, RunHooks};
+use crate::title::{normalize_title, TitlePolicy};
 
 /// What one run produced.
 #[derive(Debug, Clone)]
@@ -53,6 +56,12 @@ pub struct RunResult {
     pub last_message_id: Option<MessageId>,
 }
 
+/// How often a running provider stream re-checks the cancellation flag.
+///
+/// Streaming waits on the provider, so there is no event to react to when the
+/// model stalls; polling bounds how long an interrupted turn can keep talking.
+const CANCEL_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Drives one session through one turn at a time.
 pub struct AgentLoop {
     provider: Arc<dyn LlmProvider>,
@@ -61,9 +70,11 @@ pub struct AgentLoop {
     system: Option<String>,
     limits: BudgetLimits,
     hooks: Arc<dyn RunHooks>,
+    approval: ApprovalPolicy,
     temperature: Option<f32>,
     max_tokens_per_call: Option<u32>,
     compaction: CompactionPolicy,
+    auto_title: Option<TitlePolicy>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -77,9 +88,11 @@ impl AgentLoop {
             system: None,
             limits: BudgetLimits::default(),
             hooks: Arc::new(NoopHooks),
+            approval: ApprovalPolicy::default(),
             temperature: None,
             max_tokens_per_call: None,
             compaction: CompactionPolicy::default(),
+            auto_title: None,
             cancel: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -102,6 +115,12 @@ impl AgentLoop {
         self
     }
 
+    /// Set what happens when a tool asks for approval.
+    pub fn with_approval(mut self, policy: ApprovalPolicy) -> Self {
+        self.approval = policy;
+        self
+    }
+
     /// Set sampling temperature.
     pub fn with_temperature(mut self, temperature: Option<f32>) -> Self {
         self.temperature = temperature;
@@ -117,6 +136,16 @@ impl AgentLoop {
     /// Set when this loop compacts, and how much it keeps.
     pub fn with_compaction(mut self, policy: CompactionPolicy) -> Self {
         self.compaction = policy;
+        self
+    }
+
+    /// Name a new session automatically once its first run finishes.
+    ///
+    /// The title costs one extra model call on that run and lands as a
+    /// `session.title` event after `run.finished`. It never changes the run's
+    /// result: a failed or unusable call is simply skipped.
+    pub fn with_auto_title(mut self, policy: TitlePolicy) -> Self {
+        self.auto_title = Some(policy);
         self
     }
 
@@ -161,7 +190,7 @@ impl AgentLoop {
             }),
         )?);
 
-        self.drive(writer, &header, state, started).await
+        self.drive(writer, &header, state, started, true).await
     }
 
     /// Continue the run the log says is still open, without a new prompt.
@@ -175,7 +204,7 @@ impl AgentLoop {
         let open = open_run(&events).ok_or(AgentError::NothingToResume)?;
         let state = TurnState::resume(open, &header, events);
         notify(|| self.hooks.run_started(&state.run_id));
-        self.drive(writer, &header, state, started).await
+        self.drive(writer, &header, state, started, false).await
     }
 
     /// Read the header and every event already on disk.
@@ -198,6 +227,7 @@ impl AgentLoop {
         header: &SessionHeader,
         mut state: TurnState,
         started: Instant,
+        is_new_run: bool,
     ) -> Result<RunResult> {
         let run_ids = state.run_ids();
         let turn_ids = state.turn_ids();
@@ -238,6 +268,7 @@ impl AgentLoop {
                     RunStatus::Running,
                     &state.usage,
                     state.records.clone(),
+                    state.approvals.clone(),
                     view.last_message_id.clone(),
                 )),
             )?);
@@ -380,12 +411,102 @@ impl AgentLoop {
                     RunStatus::Running,
                     &state.usage,
                     state.records.clone(),
+                    state.approvals.clone(),
                     state.last_message_id.clone(),
                 )),
             )?);
 
             let cwd = view.state.cwd.clone().unwrap_or_else(|| header.cwd.clone());
-            let outcomes = self.execute(&calls, &cwd).await;
+            // Approval gate. A call that needs approval is asked about in call
+            // order, one at a time, and a call that is not allowed still gets a
+            // paired tool result so the fold sees no missing answer.
+            let mut outcomes: Vec<Option<ToolRun>> = vec![None; calls.len()];
+            let mut runnable: Vec<usize> = Vec::new();
+            for (index, (call_id, call)) in calls.iter().enumerate() {
+                let parsed: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+                if !self.tools.requires_approval(&call.name, &parsed) {
+                    runnable.push(index);
+                    continue;
+                }
+                match &self.approval {
+                    ApprovalPolicy::Allow => runnable.push(index),
+                    ApprovalPolicy::Deny => {
+                        outcomes[index] = Some(approval_failure(
+                            "approval denied by policy",
+                            "approval_rejected",
+                        ));
+                    }
+                    ApprovalPolicy::Ask { approver, timeout } => {
+                        let approver = approver.clone();
+                        let timeout = *timeout;
+                        let approval_id = approval_id_for(call_id);
+                        state.events.push(writer.append(
+                            state.step_ids(&step_id),
+                            EventKind::ApprovalRequested(ApprovalRequestedData {
+                                approval_id: approval_id.clone(),
+                                tool_call_id: call_id.clone(),
+                                tool_name: call.name.clone(),
+                                reason: None,
+                            }),
+                        )?);
+                        let request = ApprovalRequest {
+                            approval_id: approval_id.clone(),
+                            call_id: call_id.clone(),
+                            tool: call.name.clone(),
+                            arguments: call.arguments.clone(),
+                            reason: None,
+                        };
+                        notify(|| self.hooks.approval_requested(&request));
+                        let outcome = match timeout {
+                            Some(limit) => {
+                                match tokio::time::timeout(limit, approver.decide(&request)).await {
+                                    Ok(outcome) => outcome,
+                                    Err(_) => ApprovalOutcome::Unavailable,
+                                }
+                            }
+                            None => approver.decide(&request).await,
+                        };
+                        state.events.push(writer.append(
+                            state.step_ids(&step_id),
+                            EventKind::ApprovalDecided(ApprovalDecidedData {
+                                approval_id: approval_id.clone(),
+                                outcome,
+                            }),
+                        )?);
+                        state.approvals.push(ApprovalRecord {
+                            approval_id,
+                            outcome,
+                        });
+                        match outcome {
+                            ApprovalOutcome::Allowed => runnable.push(index),
+                            ApprovalOutcome::Rejected => {
+                                outcomes[index] = Some(approval_failure(
+                                    "approval rejected by the user",
+                                    "approval_rejected",
+                                ));
+                            }
+                            ApprovalOutcome::Cancelled => {
+                                outcomes[index] = Some(approval_failure(
+                                    "approval cancelled",
+                                    "approval_cancelled",
+                                ));
+                            }
+                            ApprovalOutcome::Unavailable => {
+                                outcomes[index] = Some(approval_failure(
+                                    "approval unavailable: no one answered",
+                                    "approval_unavailable",
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            let runnable_calls: Vec<(CallId, ToolCall)> =
+                runnable.iter().map(|index| calls[*index].clone()).collect();
+            let executed = self.execute(&runnable_calls, &cwd).await;
+            for (slot, index) in runnable.iter().enumerate() {
+                outcomes[*index] = executed[slot].clone();
+            }
             let mut any_failed = false;
             let mut aborted = false;
             for (index, (call_id, call)) in calls.iter().enumerate() {
@@ -452,6 +573,7 @@ impl AgentLoop {
                     tool_status,
                     &state.usage,
                     state.records.clone(),
+                    state.approvals.clone(),
                     state.last_message_id.clone(),
                 )),
             )?);
@@ -488,6 +610,7 @@ impl AgentLoop {
                 status,
                 &state.usage,
                 state.records.clone(),
+                state.approvals.clone(),
                 state.last_message_id.clone(),
             )),
         )?);
@@ -499,6 +622,13 @@ impl AgentLoop {
             }),
         )?;
         notify(|| self.hooks.run_finished(status, &state.final_text));
+
+        // Naming is a separate, best-effort tail on a brand-new run: the turn
+        // has already landed, so a failure here must not touch its result.
+        if is_new_run {
+            self.maybe_name_session(writer, header, &state, &step_id)
+                .await;
+        }
 
         Ok(RunResult {
             run_id: state.run_id.clone(),
@@ -528,10 +658,42 @@ impl AgentLoop {
         let provider = self.provider.clone();
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let task = tokio::spawn(async move { provider.stream(request, tx).await });
-        while let Some(event) = rx.recv().await {
+        // Deltas seen so far, kept so a cancel can still record what the model
+        // already said. The log stores one assistant message per step, not the
+        // token stream, so the partial text is only written when the run stops.
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        loop {
+            // A provider that has gone quiet produces no event to react to, so
+            // cancellation is polled while waiting rather than checked per
+            // event: an interrupted turn stops within one poll interval, not
+            // whenever the model happens to say something next.
+            let event = match tokio::time::timeout(CANCEL_POLL, rx.recv()).await {
+                Ok(event) => event,
+                Err(_poll) => {
+                    if self.cancel.load(Ordering::SeqCst) {
+                        task.abort();
+                        return Ok(interrupted_reply(text, reasoning));
+                    }
+                    continue;
+                }
+            };
+            let Some(event) = event else {
+                break;
+            };
+            if self.cancel.load(Ordering::SeqCst) {
+                task.abort();
+                return Ok(interrupted_reply(text, reasoning));
+            }
             match event {
-                LlmEvent::TextDelta(delta) => notify(|| self.hooks.text_delta(&delta)),
-                LlmEvent::ReasoningDelta(delta) => notify(|| self.hooks.reasoning_delta(&delta)),
+                LlmEvent::TextDelta(delta) => {
+                    text.push_str(&delta);
+                    notify(|| self.hooks.text_delta(&delta));
+                }
+                LlmEvent::ReasoningDelta(delta) => {
+                    reasoning.push_str(&delta);
+                    notify(|| self.hooks.reasoning_delta(&delta));
+                }
                 LlmEvent::ToolCallStarted { .. }
                 | LlmEvent::ToolCallArgsDelta { .. }
                 | LlmEvent::Usage(_)
@@ -546,6 +708,84 @@ impl AgentLoop {
                 let detail = format!("provider task failed: {join}");
                 Err(AgentError::Provider(LlmError::Transport(detail)))
             }
+        }
+    }
+
+    /// Name the session once, after a new run already wrote its terminal events.
+    ///
+    /// Every failure is swallowed: a title is a convenience, not part of a
+    /// turn's contract, so this never returns an error and never alters the
+    /// [`RunResult`] the run already produced.
+    async fn maybe_name_session(
+        &self,
+        writer: &mut SessionWriter,
+        header: &SessionHeader,
+        state: &TurnState,
+        step_id: &StepId,
+    ) {
+        let Some(policy) = self.auto_title else {
+            return;
+        };
+        if self.cancel.load(Ordering::SeqCst) {
+            tracing::debug!("auto title skipped: the run was cancelled");
+            return;
+        }
+        if state
+            .events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::SessionTitle(_)))
+        {
+            return;
+        }
+        let view = fold(header, &state.events);
+        let Some(prompt) = view
+            .messages
+            .iter()
+            .find(|message| message.role == Role::User)
+            .map(Message::text)
+        else {
+            tracing::debug!("auto title skipped: the log holds no user message");
+            return;
+        };
+        let prompt: String = prompt.chars().take(policy.max_input_chars).collect();
+        let request = ModelRequest {
+            model: self.model.clone(),
+            system: Some(format!(
+                "You name coding sessions. Reply with one short title in the same language as the user's message, at most {} characters. No quotes, no trailing punctuation, no explanation.",
+                policy.max_chars
+            )),
+            messages: vec![Message::user(prompt, now_ms(), MessageSource::System)],
+            tools: Vec::new(),
+            temperature: Some(0.0),
+            max_tokens: Some(policy.max_tokens),
+        };
+        // Deliberately not `stream`: naming carries no hooks, no cancellation
+        // handling, and no accounting of its own.
+        let provider = self.provider.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let task = tokio::spawn(async move { provider.stream(request, tx).await });
+        while rx.recv().await.is_some() {}
+        let reply = match task.await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, "auto title model call failed");
+                return;
+            }
+            Err(join) => {
+                tracing::debug!(error = %join, "auto title provider task failed");
+                return;
+            }
+        };
+        let Some(title) = normalize_title(&reply.text, policy.max_chars) else {
+            tracing::debug!("auto title skipped: the model returned no usable title");
+            return;
+        };
+        let kind = EventKind::SessionTitle(TitleData {
+            title,
+            source: "model".to_string(),
+        });
+        if let Err(err) = writer.append(state.step_ids(step_id), kind) {
+            tracing::debug!(error = %err, "auto title event was not written");
         }
     }
 
@@ -648,6 +888,16 @@ struct ToolRun {
     duration_ms: u64,
 }
 
+/// A call the approval policy did not let run, shaped like any other finished
+/// tool execution so it can be paired with its announcement.
+fn approval_failure(message: &str, code: &str) -> ToolRun {
+    ToolRun {
+        outcome: ToolOutcome::error(message),
+        error_code: Some(code.to_string()),
+        duration_ms: 0,
+    }
+}
+
 /// Everything one turn accumulates while it runs.
 struct TurnState {
     run_id: RunId,
@@ -659,6 +909,7 @@ struct TurnState {
     last_message_id: Option<MessageId>,
     final_text: String,
     records: Vec<ToolCallRecord>,
+    approvals: Vec<ApprovalRecord>,
 }
 
 impl TurnState {
@@ -673,6 +924,7 @@ impl TurnState {
             last_message_id: None,
             final_text: String::new(),
             records: Vec::new(),
+            approvals: Vec::new(),
         }
     }
 
@@ -696,6 +948,7 @@ impl TurnState {
             last_message_id: view.last_message_id.clone(),
             final_text,
             records: open.records,
+            approvals: Vec::new(),
         }
     }
 
@@ -806,6 +1059,22 @@ fn budget_reason(stop: BudgetStop, limits: &BudgetLimits, steps: u32) -> TurnRea
     }
 }
 
+/// The reply a cancelled provider call reports: whatever text already arrived,
+/// no tool calls (they would be half-parsed), and an `aborted` finish reason.
+///
+/// The loop sees this like any other reply, so a cancelled step still writes
+/// its `assistant.message` when the model had said something and writes none
+/// when it had not — exactly the rule the log contract states.
+fn interrupted_reply(text: String, reasoning: String) -> ModelReply {
+    ModelReply {
+        text,
+        reasoning,
+        tool_calls: Vec::new(),
+        finish_reason: FinishReason::Aborted,
+        usage: None,
+    }
+}
+
 fn failure(err: AgentError) -> (RunStatus, TurnReason) {
     match err {
         AgentError::Cancelled => (
@@ -830,6 +1099,7 @@ fn checkpoint(
     status: RunStatus,
     usage: &BudgetUsage,
     tool_calls: Vec<ToolCallRecord>,
+    approvals: Vec<ApprovalRecord>,
     last_message_id: Option<MessageId>,
 ) -> RunCheckpointData {
     RunCheckpointData {
@@ -843,7 +1113,7 @@ fn checkpoint(
             wall_ms: usage.wall_ms,
         },
         tool_calls,
-        approvals: Vec::new(),
+        approvals,
         last_message_id,
     }
 }

@@ -270,6 +270,8 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "drust-headless",
+ "drust-presets",
+ "drust-telemetry",
  "serde_json",
  "tempfile",
  "tokio",
@@ -297,7 +299,10 @@ dependencies = [
  "drust-core",
  "drust-llm",
  "drust-llm-openai",
+ "drust-mcp",
+ "drust-presets",
  "drust-session",
+ "drust-team",
  "drust-telemetry",
  "drust-tools",
  "drust-tools-builtin",
@@ -354,6 +359,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "drust-mcp"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "drust-tools",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
+ "tracing",
+]
+
+[[package]]
+name = "drust-presets"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "drust-kernel",
+ "drust-tools",
+ "drust-tools-builtin",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "drust-session"
 version = "0.1.0"
 dependencies = [
@@ -362,6 +399,24 @@ dependencies = [
  "serde_json",
  "thiserror",
  "uuid",
+]
+
+[[package]]
+name = "drust-team"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "drust-agent",
+ "drust-core",
+ "drust-llm",
+ "drust-session",
+ "drust-tools",
+ "futures",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

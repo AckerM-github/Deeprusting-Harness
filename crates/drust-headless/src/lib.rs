@@ -10,12 +10,13 @@ mod error;
 mod hooks;
 mod paths;
 mod run;
+mod search;
 mod session_store;
 mod stream;
 mod telemetry;
 mod view;
 
-pub use config::{HeadlessConfig, OutputMode};
+pub use config::{ApprovalMode, HeadlessConfig, OutputMode};
 pub use drust_agent::{CompactionPolicy, RunResult};
 pub use drust_session::{RunStatus, TurnReason};
 pub use error::{HeadlessError, Result};
@@ -25,6 +26,7 @@ pub use run::{
     resume_turn, resume_turn_with, run_turn, run_turn_streaming, run_turn_with, CancelToken,
     TurnOutcome,
 };
+pub use search::{search_session, search_sessions, SearchHit, SearchResults};
 pub use session_store::{list_sessions, session_path, SessionSummary};
 pub use stream::{now_millis, StreamHooks, TurnEvent, UiMessage, UiToolCall, UiTurnReason};
 pub use telemetry::TelemetryHooks;

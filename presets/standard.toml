@@ -1,0 +1,31 @@
+# The standard DeepRusting plugin preset.
+#
+# Rows use the kernel bundle schema:
+#   id       stable plugin id, also the patch key across layers
+#   plugin   name of the registered factory that builds the plugin
+#   config   factory configuration, merge-patched by later layers
+#   before   ids this plugin must be applied before
+#   after    ids this plugin must be applied after
+#   critical whether a missing factory is a fatal error
+#
+# The shell row is deliberately the second row: its "before" hint moves it
+# ahead of the file tools, which is exactly the kind of ordering a bundle can
+# express without code changes.
+
+[[plugins]]
+id = "tool-fs"
+plugin = "fs"
+critical = true
+
+[[plugins]]
+id = "tool-shell"
+plugin = "shell"
+critical = true
+before = ["tool-fs"]
+
+[plugins.config]
+enabled = true
+# The shell is the only built-in tool that runs arbitrary commands, so it keeps
+# its default of declaring that a human must approve the call. That is only a
+# declaration: whether anyone is actually asked is the approval *policy* of the
+# host (the CLI's --approval flag, or the desktop's approver).

@@ -32,6 +32,12 @@ pub enum HeadlessError {
     /// The call did not make sense for the session state.
     #[error("{0}")]
     BadUsage(String),
+    /// An MCP server could not be configured or reached.
+    #[error("mcp: {0}")]
+    Mcp(String),
+    /// A preset could not be loaded or assembled.
+    #[error("preset: {0}")]
+    Preset(String),
 }
 
 /// Shorthand for headless results.

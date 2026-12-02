@@ -6,6 +6,7 @@ use drust_llm::ModelReply;
 use drust_session::RunStatus;
 use drust_tools::ToolOutcome;
 
+use crate::approval::ApprovalRequest;
 use crate::context::ContextPlan;
 
 /// Streaming and lifecycle callbacks.
@@ -42,6 +43,8 @@ pub trait RunHooks: Send + Sync {
         _duration_ms: u64,
     ) {
     }
+    /// A tool call is waiting for an approval decision.
+    fn approval_requested(&self, _request: &ApprovalRequest) {}
     /// A compaction summary replaced a block of older messages.
     ///
     /// `id` is the deterministic compaction id, `covered` is how many messages

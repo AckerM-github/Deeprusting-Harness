@@ -99,6 +99,66 @@ trace 里的 `request_hash` 是对"system + 每条消息 + 工具名"逐行拼�
 纯函数，同一份日志永远得到同一个标题；**不写回日志**，所以不会多出一种"事实"。
 侧栏（`list_rows`）和对话区（`load_view`）用同一个函数，两处不会打架。
 
+### 2.6 审批：策略在 loop 里，不在工具里
+
+工具只**声明**自己是否要确认（`Tool::requires_approval`），要不要问由 loop 的
+`ApprovalPolicy` 决定：
+
+- `Allow`（默认）：不写任何事件，直接执行——所以既有会话的事件数不变。
+- `Deny`：不执行，写一条失败的 `tool.result`（`error_code = "approval_rejected"`）。
+- `Ask { approver, timeout }`：写 `approval.requested` → 询问 → 写 `approval.decided`，
+  超时按 `unavailable` 记，调用不执行。
+
+三条不变量：**每个 tool.call 一定配一条 tool.result**（拒绝也要写，否则 fold 会派生 repair 消息）；
+审批段在全部 `tool.call` 与 `run.checkpoint(running)` 之后、执行之前，**串行**发生；
+`approval_id = "apv_" + sha256(call_id)[..8]`，重放能算出同一个 id。
+
+### 2.7 起标题：模型写的也是一条事实
+
+2.5 的 `derive_title` 是兜底投影；开启 `auto_title` 后，第一轮结束时会额外发一次
+**旁路请求**让模型起标题，成功则写一条 `session.title { title, source: "model" }`。
+
+- 只在"新 run + 未取消 + 日志里还没有 session.title + 有首条 user 消息"时尝试；
+- 事件写在 `run.finished` 之后，是日志最后一条；
+- 起标题失败（provider 报错、标题为空、写盘失败）全部静默跳过，
+  `RunResult` 完全不变——**标题是装饰，不是运行结果**；
+- 事件优先于投影：有 `session.title` 就用它，没有才 `derive_title`。
+  默认关闭（`HeadlessConfig::auto_title = false`），桌面端开启，CLI 用 `--auto-title`。
+
+### 2.8 用量汇总（usage）
+
+账本是 append-only 的 `usage/usage.jsonl`，汇总**只读**它、不写任何东西：
+`drust_telemetry::summarize(dir)` 返回 `UsageSummary { totals, by_session, by_day, by_model, skipped_lines }`。
+
+- 日期用 UTC 天数整除再转公历（Hinnant 算法），不引 chrono；
+- 坏行不致命：计入 `skipped_lines` 继续；
+- 排序是确定的（会话按 last_ts 降序、天按日期升序、模型按 tokens 降序），同一份账本永远同一份输出；
+- 入口：CLI `drust usage [--json]`、桌面 `usage_summary` 窄命令。
+
+### 2.9 会话搜索
+
+`drust_headless::search` 直接扫 `sessions/*.jsonl`，不建索引（会话是几百 KB 级的文本，建索引是过度设计）：
+
+- 只匹配 `text` / `reasoning` 正文，不匹配工具参数与系统提示；
+- ASCII 大小写折叠；snippet 前后各 40 **字符**（按 `char_indices` 切，CJK/emoji 不会被切碎）；
+- 坏文件跳过而不是整体失败；`sessions_matched` 统计全部，`truncated` 只在真有命中被截掉时为 true；
+- 命中的 `seq` 是真事件序号（从事件表里查 message.id 得到），可以据此跳到日志的对应行。
+
+### 2.10 取消：轮询出来的，不是等出来的
+
+`CANCEL_POLL`（`crates/drust-agent/src/runner.rs`）= 100ms。等待 provider 的事件流时，
+循环不是 `rx.recv().await`，而是 `timeout(CANCEL_POLL, rx.recv())`：模型长时间不出字时，
+没有任何事件可以触发检查，只能主动轮询取消标志。
+
+取消的落盘规则（与日志契约一致）：
+
+- **已到达的文本要落盘**：`stream()` 累积 delta，取消时返回
+  `ModelReply { finish_reason: Aborted, text, reasoning, tool_calls: [] }`，
+  loop 照常写一条 `assistant.message`（`finish_reason = "aborted"`）；
+- **一个字都没出就不写消息**：reply 的 parts 为空，loop 只写 `step.ended` 就收尾；
+- **半截的工具调用丢弃**：参数可能没传完，执行它等于让模型"说了一半就动手"；
+- 终态恒为 `run.finished { status: "cancelled" }` + `turn.ended { reason: { kind: "aborted", by: "user" } }`。
+
 ## 3. 事件与关联
 
 - envelope：`seq / ts / run_id? / turn_id? / step_id? / trace_id?` + `type` + `data`。
@@ -118,6 +178,30 @@ trace 里的 `request_hash` 是对"system + 每条消息 + 工具名"逐行拼�
   `plugin` 变了直接报错），`before` / `after` 与 `requires` 一起参与拓扑排序，
   `critical = false` 的缺失插件告警后跳过。
 
+### 4.1 presets：bundle 的唯一真实入口
+
+`drust-presets` 把"插件装配"落到可运行的工具集上，四层叠成一个 kernel：
+
+1. **内置层**：`presets/standard.toml`（fs + shell）与 `presets/minimal.toml`（只有 fs），
+   用 `include_str!` 编译进二进制——预设不需要安装，也不会因为文件丢失而无法启动。
+2. **用户预设**：`<data_dir>/presets/<name>.toml`，同 id 即 patch。
+3. **用户插件**：`<data_dir>/plugins.toml`，最后一层，通常是"关掉某个我不想要的东西"。
+
+`load(data_dir, name)` 返回 `Preset`：`ids()`（真实执行顺序）、`tools()`（工具注册表快照）、`tool_specs()`、`kernel()`。
+两个实现细节值得记住：
+
+- kernel 没有"预置服务"的 API，所以先 `mount(Mounted::bare(HostPlugin))` 提供空的 `ToolHost`，
+  再挂 bundle 行；`ids()` 过滤掉这个内部插件，所以它恰好等于 bundle 里写的 id。
+- 用户层组装失败时，错误统一投影成 `PresetError::Toml { path, message }` 并**带上文件路径**：
+  "哪个文件写错了"比"哪个 enum 变体"对用户有用得多。
+
+命名上有一处容易混：bundle 行上的 `critical` 表示"工厂缺失是否致命"，
+而 `tool-shell` 的**配置**键叫 `require_approval`（默认 true）——它只声明"这个工具该不该问人"，
+真正问不问由宿主传给 loop 的 `ApprovalPolicy` 决定。两个 `critical` 同义不同责，所以刻意没沿用旧名。
+
+headless 的 `base_tools` 是唯一的使用点：有 `--preset` 就用预设的工具集，否则用内置四件套。
+**预设加载先于 provider 构造**，所以 `--preset nope` 报的是"未知预设"而不是"缺少 API Key"。
+
 ## 5. 工具
 
 - `drust-tools` 只有 trait + registry：名字、描述、JSON Schema、`parallel_safe`、`requires_approval`。
@@ -125,13 +209,25 @@ trace 里的 `request_hash` 是对"system + 每条消息 + 工具名"逐行拼�
 - 工具返回 `ToolOutcome{content, is_error}`，loop 把它写成 `tool.result` 事件；
   工具层永远不写日志。
 
+### 5.1 工具从哪来：三处，都不写日志
+
+`drust-headless::build_tools` 是唯一的装配点，顺序固定：
+
+1. **内置**：`drust-tools-builtin` 的 read_file / write_file / list_dir / shell（shell 声明需要确认）。
+2. **MCP**（`config.mcp` 且 `<data_dir>/mcp.toml` 存在）：`drust-mcp` 拉起 stdio 服务器、
+   握手、`tools/list`，每个上游工具适配成 `mcp__<server>__<tool>`（名字超 64 字符截断）。
+3. **子代理**（`config.subagents`）：`drust-team` 的 `subagent` 工具，**拿的是注册前的 registry 快照**，
+   所以子代理能用全部普通工具，却永远拿不到 subagent 工具——嵌套深度由宿主 `with_max_depth` 兜底。
+
+工具只是"能做什么"的清单；谁能用、要不要确认、并发不安全全是 loop 的判断。
+
 ## 6. 里程碑
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
 | M0 ✅ | core + session + tools + llm + agent + cli(headless)、run/resume | 真实模型两轮对话落盘（loopback llama.cpp），fold 一致，事件序与关联合规，`resume` 不重写历史 |
-| M1 完成 | 续跑 ✅、trace/usage ✅、compaction ✅、CLI 压缩参数 ✅ | 长会话自动压缩；traces 只存 hash/计数；崩溃后 `drust run --resume` 续跑 |
-| M2 进行中 | Tauri 桌面 + 复用 dsh-ui-reference 组件 | 桌面端能流式显示、能取消、能回放 |
+| M1 完成 | 续跑 ✅、trace/usage ✅、compaction ✅、自动标题 ✅、审批策略 ✅、用量汇总 ✅、会话搜索 ✅、MCP ✅、子代理 ✅、bundle 装配 ✅ | 长会话自动压缩；traces 只存 hash/计数；崩溃后 `drust run --resume` 续跑；`drust usage` / `drust search` 可查 |
+| M2 完成 | Tauri 桌面 + 复用 dsh-ui-reference 组件 | 桌面端能流式显示、能取消（文本流也即时停）、能回放、能改名/删除/搜索会话、能看累计用量 |
 
 ## 7. 数据目录
 
@@ -151,9 +247,24 @@ trace 里的 `request_hash` 是对"system + 每条消息 + 工具名"逐行拼�
 - 前端零构建：`web/` 是手写 HTML + 普通 CSS + 若干 `<script defer>`，没有 npm、没有打包器。
   `js/bridge.js` 有两套实现——`file://` 下走 mock，Tauri 下走 `invoke` / `Channel`——
   页面代码里没有 `if (window.__TAURI__)` 分支。
-- 只暴露六个窄语义命令：`settings_get` / `settings_set` / `session_list` / `session_load` /
-  `turn_submit`（带 `Channel`）/ `turn_abort`。绝不暴露 `read_file` / `exec` 这类通用能力，
-  否则一次 XSS 就等于任意命令执行。
+- 只暴露九个窄语义命令，全部是"会话/设置"级别的动作，没有一个能跑任意命令：
+  | 命令 | 作用 |
+  |---|---|
+  | `settings_get` / `settings_set` | 读生效值 / 写 `settings.json` 并重建配置 |
+  | `session_list` / `session_load` | 列表（标题由 fold 或 `derive_title` 推导）/ 单会话消息 |
+  | `turn_submit`（带 `Channel<TurnEvent>`） | 跑一轮，边跑边推 |
+  | `turn_abort` / `turn_status` | 置取消标志 / 查是否在跑 |
+  | `session_rename` | **追加一条 `session.title` 事件**（header 不可变，改名也是事实） |
+  | `session_delete` | 删 `sessions/<id>.jsonl`；锁文件还在就拒绝（"正在被写入"） |
+  | `usage_summary` / `session_search` | 转发 `drust_telemetry::summarize` / `drust_headless::search_sessions` |
+
+  绝不暴露 `read_file` / `exec` 这类通用能力，否则一次 XSS 就等于任意命令执行。
+- 设置弹窗可编辑：API 地址 / 模型 / 系统提示词 / API Key（只回显"已配置/未配置"，不回填明文）。
+  来自环境变量的字段带徽标，保存时**根本不发送**这些字段，所以不会把 env 值写进 `settings.json`。
+- 停止按钮独立于发送按钮（运行中发送按钮变停止），Esc 同样触发 `turn_abort`；
+  中止后对话里插一条中性的"已停止（用户中止本轮）"，状态回到 idle。
+- 侧栏：行内改名（Enter 提交 / Esc 取消）、删除确认框、250ms 防抖搜索（结果高亮 `<mark>`，
+  片段用 DOM text node 拼，已转义）；设置底部显示累计用量与最近 3 天小计。
 - `frontendDist` 是**编译期嵌入**的：改完 `web/` 必须重新 `cargo build`，否则窗口还是旧页面。
 - `settings_get` 回报**生效值**而不是文件值：文件 → `DRUST_*` 环境变量 → 默认值，
   标了 `baseUrlFromEnv` / `modelFromEnv` 的字段由前端加「（环境变量）」后缀。

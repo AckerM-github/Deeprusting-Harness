@@ -81,8 +81,13 @@ impl Settings {
             .or_else(|| self.clean(Field::ApiKey));
         SettingsView {
             data_dir: data_dir.display().to_string(),
-            base_url_from_env: self.clean(Field::BaseUrl).is_none() && base_url.is_some(),
-            model_from_env: self.clean(Field::Model).is_none() && model.is_some(),
+            /* A value is "from the environment" only when the file does not set
+             * it and the process environment does; otherwise the built-in
+             * default model would look like an environment override too. */
+            base_url_from_env: self.clean(Field::BaseUrl).is_none()
+                && env_value("DRUST_BASE_URL").is_some(),
+            model_from_env: self.clean(Field::Model).is_none()
+                && env_value("DRUST_MODEL").is_some(),
             base_url,
             model,
             system: self.system.clone(),
@@ -103,6 +108,17 @@ impl Settings {
         } else {
             Some(value.to_string())
         }
+    }
+}
+
+/// A non-empty environment variable, trimmed.
+pub(crate) fn env_value(name: &str) -> Option<String> {
+    let raw = std::env::var(name).ok()?;
+    let text = raw.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
     }
 }
 

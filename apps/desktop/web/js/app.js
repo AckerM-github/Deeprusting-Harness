@@ -13,6 +13,10 @@
   var bridge = null;
   var refs = null;
   var input = null;
+  var searchTimer = 0;
+  var lastSettings = null;
+  var confirmAction = null;
+  var committingRename = false;
 
   function messageOf(err) {
     if (!err) return '未知错误';
@@ -128,7 +132,140 @@
       });
   }
 
-  /* -------------------------------------------------------------- turn -- */
+  /* ------------------------------------------------------------ search -- */
+
+  function clearSearch() {
+    if (searchTimer) {
+      global.clearTimeout(searchTimer);
+      searchTimer = 0;
+    }
+    if (refs && refs.searchInput) refs.searchInput.value = '';
+    store.dispatch({ type: 'search/query', query: '' });
+  }
+
+  function runSearch(query) {
+    var text = String(query || '').trim();
+    if (!text) {
+      clearSearch();
+      return;
+    }
+    bridge
+      .sessionSearch(text, 20)
+      .then(function (results) {
+        store.dispatch({ type: 'search/result', query: text, results: results || { query: text, hits: [] } });
+      })
+      .catch(function (err) {
+        store.dispatch({ type: 'search/error', query: text, message: '搜索失败：' + messageOf(err) });
+      });
+  }
+
+  function onSearchInput() {
+    var raw = refs.searchInput.value;
+    var text = raw.trim();
+    store.dispatch({ type: 'search/query', query: raw });
+    if (searchTimer) {
+      global.clearTimeout(searchTimer);
+      searchTimer = 0;
+    }
+    if (!text) {
+      store.dispatch({ type: 'search/query', query: '' });
+      return;
+    }
+    searchTimer = global.setTimeout(function () {
+      searchTimer = 0;
+      runSearch(text);
+    }, 250);
+  }
+
+  /* --------------------------------------------------- sidebar actions -- */
+
+  function openModal(dialog) {
+    if (!dialog) return;
+    if (typeof dialog.showModal === 'function') {
+      if (!dialog.open) dialog.showModal();
+    } else {
+      dialog.setAttribute('open', '');
+    }
+  }
+
+  function closeModal(dialog) {
+    if (!dialog) return;
+    if (typeof dialog.close === 'function') {
+      if (dialog.open) dialog.close();
+    } else {
+      dialog.removeAttribute('open');
+    }
+  }
+
+  function cancelRename() {
+    store.dispatch({ type: 'ui/rename', id: null });
+  }
+
+  function commitRename(editor) {
+    var item = editor.closest ? editor.closest('.session-item') : null;
+    var sessionId = item ? item.getAttribute('data-id') : '';
+    var title = editor.value.trim();
+    if (!sessionId) {
+      cancelRename();
+      return;
+    }
+    if (!title) {
+      DR.render.toast('标题不能为空', 'warn');
+      editor.focus();
+      return;
+    }
+    committingRename = true;
+    cancelRename();
+    bridge
+      .sessionRename(sessionId, title)
+      .then(function () {
+        var current = store.get().session;
+        if (current && current.id === sessionId) store.dispatch({ type: 'session/title', title: title });
+        DR.render.toast('已重命名', 'info');
+        return refreshSessions();
+      })
+      .catch(function (err) {
+        DR.render.toast('重命名失败：' + messageOf(err), 'error');
+      })
+      .then(function () {
+        committingRename = false;
+      });
+  }
+
+  function deleteSession(sessionId) {
+    return bridge
+      .sessionDelete(sessionId)
+      .then(function () {
+        var current = store.get().session;
+        DR.render.toast('会话已删除', 'info');
+        /* Deleting the open session leaves the window with nothing to show:
+         * behave exactly like "new session" so the empty state comes back. The
+         * sidebar still lists the deleted row until it is refreshed. */
+        if (current && current.id === sessionId) return newSession().then(refreshSessions);
+        return refreshSessions();
+      })
+      .catch(function (err) {
+        DR.render.toast('删除失败：' + messageOf(err), 'error');
+      });
+  }
+
+  function confirmDelete(sessionId) {
+    var title = '';
+    store.get().sessions.forEach(function (session) {
+      if (session.id === sessionId) title = session.title || '';
+    });
+    DR.render.fillConfirm({
+      title: '删除会话',
+      text: (title ? '确定删除「' + title + '」吗？' : '确定删除这个会话吗？') + '会话文件会被永久删除，无法恢复。',
+      okLabel: '删除'
+    });
+    confirmAction = function () {
+      deleteSession(sessionId);
+    };
+    openModal(refs.confirmDialog);
+  }
+
+  /* ------------------------------------------------------------ turn -- */
 
   function adoptRunResult(result) {
     if (!result || !result.sessionId) return;
@@ -259,8 +396,11 @@
     });
 
     refs.sendBtn.addEventListener('click', function () {
-      if (store.get().run) abortTurn();
-      else send();
+      send();
+    });
+
+    refs.stopBtn.addEventListener('click', function () {
+      abortTurn();
     });
   }
 
@@ -308,25 +448,69 @@
       if (!target || typeof target.closest !== 'function') return;
       var item = target.closest('.session-item');
       if (!item) return;
+      if (target.closest('.session-rename-input')) return;
+      /* Clicking anywhere else in the list abandons an inline rename. */
+      if (store.get().renaming) cancelRename();
       var action = target.closest('[data-act]');
       if (action) {
         event.stopPropagation();
-        if (action.getAttribute('data-act') === 'delete') {
-          DR.render.toast('删除会话还没接上 Rust 侧，先做视觉占位', 'info');
-        } else {
-          DR.render.toast('更多操作还没接上 Rust 侧', 'info');
-        }
+        var act = action.getAttribute('data-act');
+        var id = item.getAttribute('data-id');
+        if (!id) return;
+        if (act === 'rename') store.dispatch({ type: 'ui/rename', id: id });
+        else if (act === 'delete') confirmDelete(id);
         return;
       }
-      if (item.getAttribute('data-id')) openSession(item.getAttribute('data-id'));
+      if (item.getAttribute('data-id')) {
+        clearSearch();
+        openSession(item.getAttribute('data-id'));
+      }
     });
 
     refs.sessionList.addEventListener('keydown', function (event) {
+      var editor = event.target.closest ? event.target.closest('.session-rename-input') : null;
+      if (editor) {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          commitRename(editor);
+        } else if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          cancelRename();
+        }
+        return;
+      }
       if (event.key !== 'Enter' && event.key !== ' ') return;
       var item = event.target.closest ? event.target.closest('.session-item') : null;
       if (!item || event.target !== item) return;
       event.preventDefault();
-      if (item.getAttribute('data-id')) openSession(item.getAttribute('data-id'));
+      if (item.getAttribute('data-id')) {
+        clearSearch();
+        openSession(item.getAttribute('data-id'));
+      }
+    });
+
+    refs.searchInput.addEventListener('input', function () {
+      onSearchInput();
+    });
+
+    refs.searchInput.addEventListener('keydown', function (event) {
+      if (event.key !== 'Escape') return;
+      event.stopPropagation();
+      clearSearch();
+      refs.searchInput.blur();
+    });
+
+    refs.searchResults.addEventListener('click', function (event) {
+      var target = event.target;
+      var hit = target && target.closest ? target.closest('.search-hit') : null;
+      if (!hit) return;
+      var sessionId = hit.getAttribute('data-session-id');
+      if (!sessionId) return;
+      clearSearch();
+      openSession(sessionId).then(function (load) {
+        if (load) DR.render.scrollToBottom();
+      });
     });
 
     refs.newSessionBtn.addEventListener('click', function () {
@@ -354,24 +538,111 @@
     });
   }
 
+  /* ---------------------------------------------------------- settings -- */
+
+  function openSettings() {
+    lastSettings = store.get().settings || null;
+    DR.render.fillSettings(lastSettings);
+    DR.render.fillUsage(null, '正在读取…');
+    openModal(refs.settingsDialog);
+    /* The usage block is refreshed on every open: it is cheap (one jsonl scan)
+     * and a stale number in a settings panel is worse than a short spinner. */
+    bridge
+      .usageSummary()
+      .then(function (summary) {
+        DR.render.fillUsage(summary);
+      })
+      .catch(function (err) {
+        DR.render.fillUsage(null, '用量读取失败：' + messageOf(err));
+      });
+  }
+
+  function closeSettings() {
+    closeModal(refs.settingsDialog);
+  }
+
+  function collectSettingsPatch() {
+    var prev = lastSettings || {};
+    var patch = {};
+    var baseUrl = refs.setBaseUrlInput.value.trim();
+    var model = refs.setModelInput.value.trim();
+    var system = refs.setSystemInput.value.trim();
+    var apiKey = refs.setApiKeyInput.value;
+    /* Env-provided values are only sent when the user actually edits them:
+     * opening and saving the dialog must not pin a value that still belongs
+     * to the process environment. */
+    if (!(prev.baseUrlFromEnv && baseUrl === (prev.baseUrl || ''))) patch.baseUrl = baseUrl;
+    if (!(prev.modelFromEnv && model === (prev.model || ''))) patch.model = model;
+    if (system !== (prev.system || '')) patch.system = system;
+    if (apiKey) patch.apiKey = apiKey;
+    return patch;
+  }
+
+  function saveSettings() {
+    if (!bridge || typeof bridge.settingsSet !== 'function') return;
+    var patch = collectSettingsPatch();
+    refs.settingsSave.disabled = true;
+    bridge
+      .settingsSet(patch)
+      .then(function (view) {
+        lastSettings = view || null;
+        store.dispatch({ type: 'boot/settings', settings: view });
+        DR.render.fillSettings(view);
+        closeSettings();
+        DR.render.toast('设置已保存并生效', 'info');
+        return refreshSessions();
+      })
+      .catch(function (err) {
+        DR.render.toast('保存失败：' + messageOf(err), 'error');
+      })
+      .then(function () {
+        refs.settingsSave.disabled = false;
+      });
+  }
+
   function bindSettings() {
     refs.settingsBtn.addEventListener('click', function () {
-      DR.render.fillSettings(store.get().settings);
-      if (typeof refs.settingsDialog.showModal === 'function') {
-        refs.settingsDialog.showModal();
-      } else {
-        refs.settingsDialog.setAttribute('open', '');
-      }
+      openSettings();
     });
 
     refs.settingsClose.addEventListener('click', function () {
-      if (typeof refs.settingsDialog.close === 'function') refs.settingsDialog.close();
-      else refs.settingsDialog.removeAttribute('open');
+      closeSettings();
+    });
+
+    refs.settingsCancel.addEventListener('click', function () {
+      closeSettings();
+    });
+
+    refs.settingsSave.addEventListener('click', function () {
+      saveSettings();
     });
 
     refs.settingsDialog.addEventListener('click', function (event) {
       if (event.target !== refs.settingsDialog) return;
-      if (typeof refs.settingsDialog.close === 'function') refs.settingsDialog.close();
+      closeSettings();
+    });
+
+    refs.confirmOk.addEventListener('click', function () {
+      var run = confirmAction;
+      confirmAction = null;
+      closeModal(refs.confirmDialog);
+      if (run) run();
+    });
+
+    refs.confirmCancel.addEventListener('click', function () {
+      confirmAction = null;
+      closeModal(refs.confirmDialog);
+    });
+
+    refs.confirmClose.addEventListener('click', function () {
+      confirmAction = null;
+      closeModal(refs.confirmDialog);
+    });
+
+    refs.confirmDialog.addEventListener('click', function (event) {
+      if (event.target !== refs.confirmDialog) return;
+      confirmAction = null;
+      closeModal(refs.confirmDialog);
     });
 
     var segments = global.document.querySelectorAll('.segment[data-theme]');
@@ -403,7 +674,18 @@
         }
       }
       if (event.key === 'Escape') {
-        if (refs.settingsDialog.open) return;
+        if (refs.confirmDialog.open || refs.settingsDialog.open) return;
+        if (store.get().renaming) {
+          event.preventDefault();
+          cancelRename();
+          return;
+        }
+        if (global.document.activeElement === refs.searchInput && store.get().searchQuery) {
+          event.preventDefault();
+          clearSearch();
+          refs.searchInput.blur();
+          return;
+        }
         if (store.get().run) {
           event.preventDefault();
           abortTurn();
@@ -455,6 +737,7 @@
       .then(function (results) {
         var settings = results[0];
         var sessions = results[1];
+        lastSettings = settings || null;
         store.dispatch({ type: 'boot/settings', settings: settings });
         DR.render.fillSettings(settings);
         store.dispatch({ type: 'sessions/set', sessions: sessions });

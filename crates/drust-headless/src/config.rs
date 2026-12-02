@@ -17,6 +17,19 @@ pub enum OutputMode {
     Quiet,
 }
 
+/// How a tool call that declares `requires_approval` is treated.
+///
+/// `Ask` is not offered here because it needs a human on the other end; the
+/// embedding (for example the desktop app) builds that policy itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApprovalMode {
+    /// Run the tool without asking.
+    #[default]
+    Allow,
+    /// Refuse the call and record a failed tool result.
+    Deny,
+}
+
 /// Runtime configuration for one process.
 #[derive(Debug, Clone)]
 pub struct HeadlessConfig {
@@ -36,6 +49,20 @@ pub struct HeadlessConfig {
     pub mode: OutputMode,
     /// Compaction policy; none keeps the loop default.
     pub compaction: Option<CompactionPolicy>,
+    /// Whether a new session gets an automatic title.
+    ///
+    /// Enabling this adds one model call after the first run of each session:
+    /// it produces one short title and writes a `session.title` event. It is
+    /// off by default so ordinary CLI commands do not pay for a request.
+    pub auto_title: bool,
+    /// How tools that want confirmation are treated.
+    pub approval: ApprovalMode,
+    /// Whether the `subagent` tool is registered.
+    pub subagents: bool,
+    /// Whether `<data_dir>/mcp.toml` is loaded and its servers connected.
+    pub mcp: bool,
+    /// Preset to assemble the tool set from; none uses the built-in registry.
+    pub preset: Option<String>,
 }
 
 impl HeadlessConfig {
@@ -51,6 +78,11 @@ impl HeadlessConfig {
             limits: BudgetLimits::default(),
             mode: OutputMode::Text,
             compaction: None,
+            auto_title: false,
+            approval: ApprovalMode::Allow,
+            subagents: true,
+            mcp: true,
+            preset: None,
         })
     }
 

@@ -15,6 +15,11 @@
  *   pickInitialSession(sessions) -> id | null
  *   turnSubmit(sessionId, prompt, onEvent) -> Promise<{sessionId, runId, status, finalText}>
  *   turnAbort()          -> Promise<{aborted: boolean}>
+ *   settingsSet(patch)   -> Promise<settingsView>  (only provided keys change)
+ *   sessionDelete(id)    -> Promise<boolean>
+ *   sessionRename(id, title) -> Promise<boolean>
+ *   usageSummary()       -> Promise<UsageSummary>  (snake_case, telemetry shape)
+ *   sessionSearch(query, limit) -> Promise<SearchResults> (snake_case)
  */
 (function (global) {
   'use strict';
@@ -77,6 +82,33 @@
         return invoke('turn_abort').then(function (result) {
           return { aborted: !!(result && result.aborted !== false) };
         });
+      },
+
+      settingsSet: function (patch) {
+        var args = {};
+        if (patch.baseUrl !== undefined) args.baseUrl = patch.baseUrl;
+        if (patch.model !== undefined) args.model = patch.model;
+        if (patch.apiKey !== undefined) args.apiKey = patch.apiKey;
+        if (patch.system !== undefined) args.system = patch.system;
+        return invoke('settings_set', args);
+      },
+
+      sessionDelete: function (sessionId) {
+        return invoke('session_delete', { sessionId: sessionId });
+      },
+
+      sessionRename: function (sessionId, title) {
+        return invoke('session_rename', { sessionId: sessionId, title: title });
+      },
+
+      usageSummary: function () {
+        return invoke('usage_summary');
+      },
+
+      sessionSearch: function (query, limit) {
+        var args = { query: query };
+        if (limit != null) args.limit = limit;
+        return invoke('session_search', args);
       }
     };
   }
@@ -270,6 +302,44 @@
     var active = null;
     var runCounter = 0;
     var seqCounter = 1000;
+
+    /* mock settings mirror the shape of the Rust SettingsView, including the
+     * "came from the environment" flags so the preview shows the same UI. */
+    var settings = {
+      dataDir: 'C:\\Users\\you\\.deeprusting',
+      baseUrl: 'https://api.deepseek.com',
+      model: 'deepseek-chat',
+      apiKeySet: true,
+      system: '',
+      baseUrlFromEnv: false,
+      modelFromEnv: false
+    };
+
+    function settingsCopy() {
+      return {
+        dataDir: settings.dataDir,
+        baseUrl: settings.baseUrl,
+        model: settings.model,
+        apiKeySet: settings.apiKeySet,
+        system: settings.system,
+        baseUrlFromEnv: settings.baseUrlFromEnv,
+        modelFromEnv: settings.modelFromEnv
+      };
+    }
+
+    function mockSnippet(text, query) {
+      var lower = String(text || '').toLowerCase();
+      var at = lower.indexOf(query.toLowerCase());
+      if (at < 0) return String(text || '').slice(0, 90);
+      var from = Math.max(0, at - 40);
+      var to = Math.min(text.length, at + query.length + 40);
+      return (from > 0 ? '…' : '') + text.slice(from, to) + (to < text.length ? '…' : '');
+    }
+
+    function mockDay(offsetDays) {
+      var date = new Date(Date.now() - offsetDays * 86400000);
+      return date.toISOString().slice(0, 10);
+    }
 
     function findSession(id) {
       for (var i = 0; i < store.sessions.length; i += 1) {
@@ -562,12 +632,7 @@
       label: 'Mock 数据',
 
       settingsGet: function () {
-        return Promise.resolve({
-          dataDir: 'C:\\Users\\you\\.deeprusting',
-          baseUrl: 'https://api.deepseek.com',
-          model: 'deepseek-chat',
-          apiKeySet: true
-        });
+        return Promise.resolve(settingsCopy());
       },
 
       sessionList: function () {
@@ -641,6 +706,97 @@
         active = null;
         controller.cancel();
         return Promise.resolve({ aborted: true });
+      },
+
+      settingsSet: function (patch) {
+        patch = patch || {};
+        if (typeof patch.baseUrl === 'string') {
+          settings.baseUrl = patch.baseUrl.trim() || settings.baseUrl;
+          settings.baseUrlFromEnv = false;
+        }
+        if (typeof patch.model === 'string') {
+          settings.model = patch.model.trim() || settings.model;
+          settings.modelFromEnv = false;
+        }
+        if (typeof patch.system === 'string') settings.system = patch.system;
+        if (typeof patch.apiKey === 'string' && patch.apiKey.trim() !== '') settings.apiKeySet = true;
+        return Promise.resolve(settingsCopy());
+      },
+
+      sessionDelete: function (sessionId) {
+        var index = -1;
+        for (var i = 0; i < store.sessions.length; i += 1) {
+          if (store.sessions[i].id === sessionId) {
+            index = i;
+            break;
+          }
+        }
+        if (index < 0) return Promise.reject(new Error('unknown session'));
+        store.sessions.splice(index, 1);
+        delete store.messages[sessionId];
+        delete store.compactions[sessionId];
+        return Promise.resolve(true);
+      },
+
+      sessionRename: function (sessionId, title) {
+        var trimmed = String(title == null ? '' : title).trim();
+        if (!trimmed) return Promise.reject(new Error('a session title cannot be empty'));
+        if (Array.from(trimmed).length > 60) {
+          return Promise.reject(new Error('a session title cannot be longer than 60 characters'));
+        }
+        var session = findSession(sessionId);
+        if (!session) return Promise.reject(new Error('unknown session'));
+        session.title = trimmed;
+        return Promise.resolve(true);
+      },
+
+      usageSummary: function () {
+        return Promise.resolve({
+          totals: { runs: 12, input_tokens: 48213, output_tokens: 6412, cost_usd: 0.8312 },
+          by_session: [],
+          by_day: [
+            { date: mockDay(2), runs: 3, input_tokens: 12040, output_tokens: 1512, cost_usd: 0.1988 },
+            { date: mockDay(1), runs: 5, input_tokens: 18890, output_tokens: 2704, cost_usd: 0.3261 },
+            { date: mockDay(0), runs: 4, input_tokens: 17283, output_tokens: 2196, cost_usd: 0.3063 }
+          ],
+          by_model: [],
+          skipped_lines: 0
+        });
+      },
+
+      sessionSearch: function (query, limit) {
+        var needle = String(query == null ? '' : query).trim();
+        var maxHits = limit == null ? 20 : limit;
+        if (!needle) return Promise.resolve({ query: '', sessions_matched: 0, hits: [], truncated: false });
+        var hits = [];
+        var matched = {};
+        for (var i = 0; i < store.sessions.length; i += 1) {
+          var session = store.sessions[i];
+          var list = store.messages[session.id] || [];
+          for (var j = 0; j < list.length && hits.length < maxHits + 1; j += 1) {
+            var message = list[j];
+            var text = String(message.text || '');
+            if (text.toLowerCase().indexOf(needle.toLowerCase()) < 0) continue;
+            if (!matched[session.id]) {
+              matched[session.id] = true;
+            }
+            hits.push({
+              session_id: session.id,
+              title: session.title,
+              seq: message.seq || j + 1,
+              role: message.role,
+              snippet: mockSnippet(text, needle),
+              matches: 1
+            });
+          }
+        }
+        var truncated = hits.length > maxHits;
+        return Promise.resolve({
+          query: needle,
+          sessions_matched: Object.keys(matched).length,
+          hits: truncated ? hits.slice(0, maxHits) : hits,
+          truncated: truncated
+        });
       }
     };
   }

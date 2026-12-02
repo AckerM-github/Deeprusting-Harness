@@ -1,0 +1,6 @@
+# The minimal DeepRusting plugin preset: file tools only, no shell.
+
+[[plugins]]
+id = "tool-fs"
+plugin = "fs"
+critical = true

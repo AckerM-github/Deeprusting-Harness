@@ -186,7 +186,12 @@
       status: 'idle',
       errorBar: null,
       collapsed: false,
-      lastUsage: null
+      lastUsage: null,
+      renaming: null,
+      searchQuery: '',
+      searchLoading: false,
+      searchResults: null,
+      searchError: ''
     };
   }
 
@@ -334,7 +339,12 @@
         text: '本轮 token 预算（' + reason.limit + '）已用尽，结果可能不完整。'
       };
     } else if (reason.kind === 'aborted') {
+      /* The turn is over, so the window is idle again; one system line records
+       * why so the transcript does not just stop mid-sentence. */
       patch.status = 'idle';
+      patch.blocks = blocks.concat([
+        { kind: 'system', id: 'stop-' + Date.now(), text: '已停止（用户中止本轮）' }
+      ]);
     }
     return withState(next, patch);
   }
@@ -564,6 +574,39 @@
 
       case 'ui/collapsed':
         return withState(state, { collapsed: !!action.collapsed });
+
+      case 'ui/rename':
+        return withState(state, { renaming: action.id || null });
+
+      case 'search/query': {
+        var query = typeof action.query === 'string' ? action.query : '';
+        return withState(state, {
+          searchQuery: query,
+          searchLoading: !!action.loading && query !== '',
+          searchError: '',
+          searchResults: query ? state.searchResults : null
+        });
+      }
+
+      case 'search/result': {
+        if (action.query !== state.searchQuery) return state;
+        var payload = action.results;
+        var hits = Array.isArray(payload) ? payload : payload && Array.isArray(payload.hits) ? payload.hits : [];
+        return withState(state, {
+          searchLoading: false,
+          searchError: '',
+          searchResults: { query: action.query, hits: hits }
+        });
+      }
+
+      case 'search/error': {
+        if (action.query !== state.searchQuery) return state;
+        return withState(state, {
+          searchLoading: false,
+          searchError: action.message || '搜索失败',
+          searchResults: []
+        });
+      }
 
       default:
         return state;

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-use drust_headless::{CancelToken, HeadlessConfig, OutputMode};
+use drust_headless::{CancelToken, CompactionPolicy, HeadlessConfig, OutputMode};
 
 use crate::settings::Settings;
 
@@ -108,20 +108,31 @@ fn build_config(data_dir: &std::path::Path, settings: &Settings) -> HeadlessConf
         model: settings
             .model
             .clone()
-            .or_else(|| std::env::var("DRUST_MODEL").ok())
+            .or_else(|| crate::settings::env_value("DRUST_MODEL"))
             .unwrap_or_else(|| "deepseek-chat".to_string()),
         base_url: settings
             .base_url
             .clone()
-            .or_else(|| std::env::var("DRUST_BASE_URL").ok()),
+            .or_else(|| crate::settings::env_value("DRUST_BASE_URL")),
         api_key: settings
             .api_key
             .clone()
-            .or_else(|| std::env::var("DRUST_API_KEY").ok()),
+            .or_else(|| crate::settings::env_value("DRUST_API_KEY")),
         system: settings.system.clone(),
         limits: Default::default(),
         // The window draws progress; stdout must stay clean.
         mode: OutputMode::Quiet,
-        compaction: None,
+        // Long sessions compact on the loop default threshold instead of growing
+        // until the provider rejects the prompt.
+        compaction: Some(CompactionPolicy::default()),
+        // Naming a session costs one small model call after its first run, and
+        // it is what puts a title in the sidebar instead of a derived first line.
+        auto_title: true,
+        // The window has no approval UI yet, so tools that ask for it run
+        // unattended; a read-only registry is still the safer default later.
+        approval: drust_headless::ApprovalMode::Allow,
+        subagents: true,
+        mcp: true,
+        preset: None,
     }
 }

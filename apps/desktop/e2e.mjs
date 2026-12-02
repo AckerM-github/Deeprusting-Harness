@@ -1,9 +1,92 @@
-import { writeFileSync } from 'node:fs';
+// End-to-end checks for the desktop window over CDP.
+//
+// The window is a WebView2, so synthetic mouse/keyboard input does not reach it;
+// every interaction here goes through Runtime.evaluate against the real DOM.
+//
+// Prerequisites:
+//   1. a provider is reachable (a real one, or apps/desktop/fake-provider.mjs)
+//   2. the app was started with CDP enabled:
+//        $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=9222'
+//        Start-Process target\debug\drust-desktop.exe
+//   3. the data directory pointed at by DRUST_HOME was seeded with a
+//      settings.json that points at that provider.
+//
+// Usage:
+//   node e2e.mjs                                  # every scenario, screenshots in ./shots
+//   node e2e.mjs --scenario normal,abort
+//   node e2e.mjs --out D:/tmp/shots --prompt "hello"
+//
+// Scenarios: normal, abort, rename, search, settings, usage.
 
-const PORT = Number(process.env.CDP_PORT || 9222);
-const PROMPT = process.argv[2] || 'list the files in this directory, then summarize in one line';
-const OUT = process.argv[3] || 'D:/Code/deeprusting/apps/desktop/e2e';
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const args = process.argv.slice(2);
+
+function flag(name, fallback) {
+  const index = args.indexOf(name);
+  return index >= 0 && index + 1 < args.length ? args[index + 1] : fallback;
+}
+
+const PORT = Number(flag('--port', process.env.CDP_PORT || 9222));
+const OUT = flag('--out', 'D:/Code/deeprusting/apps/desktop/shots').replace(/\\/g, '/').replace(/\/+$/, '');
+const PROMPT = flag('--prompt', '请用一句中文说明这个仓库的 e2e 检查点 zeta');
+const DATA_DIR = flag('--data-dir', process.env.DRUST_HOME || 'D:/Code/deeprusting/apps/desktop/.e2e-data')
+  .replace(/\\/g, '/')
+  .replace(/\/+$/, '');
+const SCENARIOS = flag('--scenario', 'normal,abort,rename,search,settings,usage')
+  .split(',')
+  .map((name) => name.trim())
+  .filter(Boolean);
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/* The persisted event log is the source of truth for a finished run: the UI
+ * assertion alone cannot tell whether the backend really cancelled it. */
+function newestSessionEvents() {
+  const dir = join(DATA_DIR, 'sessions');
+  let files = [];
+  try {
+    files = readdirSync(dir).filter((name) => name.endsWith('.jsonl'));
+  } catch (err) {
+    return [];
+  }
+  if (files.length === 0) return [];
+  files.sort((a, b) => statSync(join(dir, b)).mtimeMs - statSync(join(dir, a)).mtimeMs);
+  return readFileSync(join(dir, files[0]), 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => {
+      try {
+        return JSON.parse(line);
+      } catch (err) {
+        return null;
+      }
+    })
+    .filter(Boolean);
+}
+
+async function waitForRunStatus(statuses, timeoutMs) {
+  const deadline = Date.now() + (timeoutMs || 15000);
+  for (;;) {
+    const events = newestSessionEvents();
+    const hit = events.find(
+      (event) => event.type === 'run.finished' && statuses.indexOf(event.data && event.data.status) >= 0
+    );
+    if (hit) return hit;
+    if (Date.now() > deadline) {
+      throw new Error(
+        'timeout waiting for run.finished in [' + statuses.join(',') + ']; saw ' +
+          JSON.stringify(
+            events
+              .filter((event) => event.type === 'run.finished')
+              .map((event) => event.data && event.data.status)
+          )
+      );
+    }
+    await sleep(200);
+  }
+}
 
 async function findPage() {
   for (let i = 0; i < 60; i += 1) {
@@ -64,59 +147,402 @@ await cdp.send('Runtime.enable');
 await cdp.send('Log.enable');
 await cdp.send('Page.enable');
 
+mkdirSync(OUT, { recursive: true });
+
 async function ev(expr) {
-  const out = await cdp.send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true });
-  if (out.exceptionDetails) throw new Error('evaluate failed: ' + JSON.stringify(out.exceptionDetails.text || out.exceptionDetails));
+  const out = await cdp.send('Runtime.evaluate', {
+    expression: expr,
+    returnByValue: true,
+    awaitPromise: true,
+  });
+  if (out.exceptionDetails) {
+    const details = out.exceptionDetails;
+    const described = (details.exception && (details.exception.description || details.exception.value)) ||
+      details.text ||
+      JSON.stringify(details);
+    throw new Error('evaluate failed: ' + String(described));
+  }
   return out.result.value;
 }
 
 async function shot(name) {
   const out = await cdp.send('Page.captureScreenshot', { format: 'png' });
-  const path = OUT + '-' + name + '.png';
+  const path = OUT + '/' + name + '.png';
   writeFileSync(path, Buffer.from(out.data, 'base64'));
   return path;
 }
 
-const probe = 'JSON.stringify({mode: (document.getElementById("modeBadge")||{}).textContent, title: (document.getElementById("sessionTitle")||{}).textContent, model: (document.getElementById("modelChip")||{}).textContent, status: (document.getElementById("statusLabel")||{}).textContent, state: (document.getElementById("statusPill")||{dataset:{}}).dataset.state, tokens: (document.getElementById("tokenCount")||{}).textContent, error: (document.getElementById("errorBar") && !document.getElementById("errorBar").hidden) ? document.getElementById("errorBarText").textContent : null, flowChars: (document.getElementById("flow")||{innerText:""}).innerText.length, sessions: document.querySelectorAll("#sessionList .session-item").length})';
-
-const before = JSON.parse(await ev(probe));
-await shot('1-boot');
-
-const setPrompt = '(function(){var t=document.getElementById("promptInput");var d=Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype,"value");d.set.call(t,' + JSON.stringify(PROMPT) + ');t.dispatchEvent(new Event("input",{bubbles:true}));t.focus();return t.value;})()';
-const typed = await ev(setPrompt);
-await shot('2-typed');
-const clicked = await ev('(function(){var b=document.getElementById("sendBtn");if(!b) return "no-button";if(b.disabled) return "disabled";b.click();return "clicked";})()');
-
-let mid = null;
-let done = null;
-const started = Date.now();
-for (let i = 0; i < 240; i += 1) {
-  await sleep(500);
-  const now = JSON.parse(await ev(probe));
-  if (!mid && now.state === 'running') {
-    mid = now;
-    await shot('3-running');
+async function waitFor(label, expr, timeoutMs, intervalMs) {
+  const deadline = Date.now() + (timeoutMs || 60000);
+  let last = null;
+  while (Date.now() < deadline) {
+    last = await ev(expr);
+    if (last) return last;
+    await sleep(intervalMs || 150);
   }
-  if (now.state !== 'running' && (now.flowChars > before.flowChars || now.error)) {
-    done = now;
-    break;
-  }
+  throw new Error('timeout waiting for ' + label + ' (last=' + JSON.stringify(last) + ')');
 }
-await sleep(1200);
-done = done || JSON.parse(await ev(probe));
-await shot('4-done');
 
-const settingsDialogOpen = await ev('(function(){document.getElementById("settingsBtn").click();var d=document.getElementById("settingsDialog");return !!(d && d.open);})()');
-await sleep(400);
-const settings = JSON.parse(await ev('JSON.stringify({dir:(document.getElementById("setDataDir")||{}).textContent, baseUrl:(document.getElementById("setBaseUrl")||{}).textContent, model:(document.getElementById("setModel")||{}).textContent, apiKey:(document.getElementById("setApiKey")||{}).textContent, note:(document.getElementById("settingsNote")||{}).textContent})'));
-await shot('5-settings');
-await ev('(function(){var c=document.getElementById("settingsClose");if(c) c.click();return true;})()');
+function check(condition, message) {
+  if (!condition) throw new Error('assertion failed: ' + message);
+}
 
-const tail = await ev('(document.getElementById("flow")||{innerText:""}).innerText.slice(-700)');
-const errors = cdp.events
-  .filter((e) => e.method === 'Runtime.exceptionThrown' || (e.method === 'Log.entryAdded' && e.params.entry.level === 'error') || (e.method === 'Runtime.consoleAPICalled' && e.params.type === 'error'))
+const FLOW = "(document.getElementById('flow') || {innerText:''}).innerText";
+
+const PROBE =
+  'JSON.stringify({' +
+  "  mode: (document.getElementById('modeBadge') || {}).textContent," +
+  "  title: (document.getElementById('sessionTitle') || {}).textContent," +
+  "  model: (document.getElementById('modelChip') || {}).textContent," +
+  "  status: (document.getElementById('statusLabel') || {}).textContent," +
+  "  state: (document.getElementById('statusPill') || {dataset:{}}).dataset.state," +
+  "  tokens: (document.getElementById('tokenCount') || {}).textContent," +
+  "  stopVisible: !!(document.getElementById('stopBtn') && !document.getElementById('stopBtn').hidden)," +
+  "  error: (document.getElementById('errorBar') && !document.getElementById('errorBar').hidden)" +
+  "    ? document.getElementById('errorBarText').textContent : null," +
+  "  flowChars: (document.getElementById('flow') || {innerText:''}).innerText.length," +
+  "  blocks: (document.getElementById('flow') || {children:[]}).children.length," +
+  "  sessions: document.querySelectorAll('#sessionList .session-item').length," +
+  "  dialog: !!(document.getElementById('settingsDialog') || {}).open," +
+  "  hits: document.querySelectorAll('#searchResults .search-hit').length" +
+  '})';
+
+function inputExpr(selector, value) {
+  return (
+    '(function(){var input=document.querySelector(' + JSON.stringify(selector) + ');' +
+    "if(!input) return 'missing';" +
+    "var proto=input.tagName==='TEXTAREA'?window.HTMLTextAreaElement.prototype:window.HTMLInputElement.prototype;" +
+    "var d=Object.getOwnPropertyDescriptor(proto,'value');" +
+    'd.set.call(input,' + JSON.stringify(value) + ');' +
+    "input.dispatchEvent(new Event('input',{bubbles:true}));input.focus();return 'set';})()"
+  );
+}
+
+function clickExpr(selector) {
+  return (
+    '(function(){var el=document.querySelector(' + JSON.stringify(selector) + ');' +
+    "if(!el) return 'missing';if(el.disabled) return 'disabled';el.click();return 'clicked';})()"
+  );
+}
+
+const RUNNING_EXPR =
+  '(function(){var pill=document.getElementById("statusPill");' +
+  'var stop=document.getElementById("stopBtn");' +
+  'return (pill && pill.dataset.state === "running" && stop && !stop.hidden) ? "running" : null;})()';
+
+function settledExpr(flowBefore) {
+  return (
+    '(function(){var state=(document.getElementById("statusPill")||{dataset:{}}).dataset.state;' +
+    'var text=' + FLOW + ';' +
+    "if (state === 'running') return null;" +
+    'if (text.length > ' + flowBefore + " && text.indexOf('假 provider') >= 0) return JSON.stringify({state:state,flowChars:text.length,status:(document.getElementById('statusLabel')||{}).textContent});" +
+    "var error=document.getElementById('errorBar');" +
+    "if (error && !error.hidden) return JSON.stringify({state:state,error:document.getElementById('errorBarText').textContent});" +
+    'return null;})()'
+  );
+}
+
+async function sendPrompt(prompt) {
+  await ev(inputExpr('#promptInput', prompt));
+  const clicked = await ev(clickExpr('#sendBtn'));
+  check(clicked === 'clicked', 'send button must be clickable, got ' + clicked);
+}
+
+async function waitTurnSettled(flowBefore, timeoutMs) {
+  const raw = await waitFor('turn to settle', settledExpr(flowBefore), timeoutMs || 120000, 200);
+  return JSON.parse(raw);
+}
+
+/* ---------------------------------------------------------------- normal -- */
+
+async function scenarioNormal() {
+  const started = Date.now();
+  const before = JSON.parse(await ev(PROBE));
+  await sendPrompt(PROMPT);
+  await waitFor('turn to start', RUNNING_EXPR, 30000, 100);
+  const done = await waitTurnSettled(before.flowChars);
+  const elapsedMs = Date.now() - started;
+  const after = JSON.parse(await ev(PROBE));
+  await sleep(300);
+  await shot('e2e-normal');
+  check(!done.error, 'the turn must not end in an error: ' + JSON.stringify(done));
+  check(after.flowChars > before.flowChars, 'the conversation must grow');
+  check(after.stopVisible === false, 'stop button must hide after the turn ends');
+  return { elapsedMs, done, before, after };
+}
+
+/* ----------------------------------------------------------------- abort -- */
+
+async function scenarioAbort() {
+  const started = Date.now();
+  await sendPrompt('这是一轮用于验证停止按钮的长回复 zeta');
+  await waitFor('turn to start', RUNNING_EXPR, 30000, 100);
+  await sleep(800);
+  const clicked = await ev(clickExpr('#stopBtn'));
+  check(clicked === 'clicked', 'stop button must be clickable, got ' + clicked);
+  const aborted = JSON.parse(
+    await waitFor(
+      'abort to settle',
+      '(function(){var pill=document.getElementById("statusPill");' +
+        'var text=' + FLOW + ';' +
+        "if (!pill || pill.dataset.state === 'running') return null;" +
+        "if (text.indexOf('已停止') < 0) return null;" +
+        "return JSON.stringify({state:pill.dataset.state,stoppedAt:text.indexOf('已停止')});})()",
+      30000,
+      100
+    )
+  );
+  const elapsedMs = Date.now() - started;
+  const finished = await waitForRunStatus(['cancelled', 'aborted'], 15000);
+  check(
+    finished.data.reason && finished.data.reason.kind === 'aborted',
+    'the cancelled run must record reason kind aborted: ' + JSON.stringify(finished.data)
+  );
+  const mid = JSON.parse(await ev(PROBE));
+  await sleep(300);
+  const shotPath = await shot('e2e-d1-abort');
+  check(mid.stopVisible === false, 'stop button must hide after the abort');
+  check(mid.state !== 'running', 'UI must leave the running state after the abort');
+  /* The abort must release the single-turn slot: a follow-up turn has to run. */
+  const beforeNext = JSON.parse(await ev(PROBE));
+  await sendPrompt('停止之后再来一轮');
+  const next = await waitTurnSettled(beforeNext.flowChars);
+  const afterNext = JSON.parse(await ev(PROBE));
+  check(!next.error, 'the turn after an abort must succeed: ' + JSON.stringify(next));
+  check(afterNext.state !== 'running', 'second turn must settle too');
+  return { elapsedMs, aborted, runFinished: finished.data, mid, shotPath, next };
+}
+
+/* ---------------------------------------------------------------- rename -- */
+
+async function scenarioRename() {
+  const title = 'E2E 重命名会话';
+  const clicked = await ev(
+    '(function(){var button=document.querySelector(\'#sessionList .session-item [data-act="rename"]\');' +
+      "if (!button) return 'missing';button.click();return 'clicked';})()"
+  );
+  check(clicked === 'clicked', 'rename button must exist on a session item');
+  await waitFor('inline rename input', "!!document.querySelector('.session-rename-input')", 5000, 100);
+  await ev(inputExpr('.session-rename-input', title));
+  await sleep(200);
+  const shotPath = await shot('e2e-d3-rename');
+  const committed = await ev(
+    "(function(){var input=document.querySelector('.session-rename-input');" +
+      "if (!input) return 'missing';" +
+      "input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));" +
+      "return 'sent';})()"
+  );
+  check(committed === 'sent', 'rename input must accept Enter');
+  await waitFor(
+    'renamed title in the sidebar',
+    '(function(){var first=document.querySelector("#sessionList .session-item .session-item-title");' +
+      'return (first && first.textContent.trim() === ' + JSON.stringify(title) + ') ? first.textContent : null;})()',
+    15000,
+    200
+  );
+  const topbar = await waitFor(
+    'renamed title in the topbar',
+    '(function(){var title=document.getElementById("sessionTitle");' +
+      'return (title && title.textContent.trim() === ' + JSON.stringify(title) + ') ? title.textContent : null;})()',
+    15000,
+    200
+  );
+  const inputGone = await ev("!document.querySelector('.session-rename-input')");
+  check(inputGone, 'the inline rename input must close after Enter');
+  return { title, shotPath, topbar };
+}
+
+/* ---------------------------------------------------------------- search -- */
+
+async function scenarioSearch() {
+  const query = 'zeta';
+  const setResult = await ev(inputExpr('#searchInput', query));
+  check(setResult === 'set', 'search input must exist');
+  await waitFor(
+    'search results',
+    '(function(){var hits=document.querySelectorAll("#searchResults .search-hit");' +
+      "if (!hits.length) return null;" +
+      'return JSON.stringify({hits:hits.length,first:hits[0].innerText.slice(0,120)});})()',
+    15000,
+    100
+  );
+  const marks = await ev("document.querySelectorAll('#searchResults .search-hit mark').length");
+  check(marks > 0, 'search snippets must highlight the query with <mark>');
+  await sleep(250);
+  const shotPath = await shot('e2e-l3-search');
+  const hit = JSON.parse(
+    await waitFor(
+      'a search hit to open',
+      "(function(){var hit=document.querySelector('#searchResults .search-hit');" +
+        "if (!hit) return null;hit.click();" +
+        'return JSON.stringify({sessionId:hit.getAttribute("data-session-id"),seq:hit.getAttribute("data-seq")});})()',
+      10000,
+      100
+    )
+  );
+  await waitFor(
+    'search to clear after opening a hit',
+    '(function(){var input=document.getElementById("searchInput");' +
+      'var results=document.getElementById("searchResults");' +
+      'return (input && input.value === "" && results && results.hidden) ? "cleared" : null;})()',
+    10000,
+    100
+  );
+  const probeAfter = JSON.parse(await ev(PROBE));
+  check(probeAfter.flowChars > 0, 'the opened session must render its conversation');
+  return { query, marks, hit, shotPath };
+}
+
+/* ---------------------------------------------------------------- delete -- */
+
+async function scenarioDelete() {
+  let probe = JSON.parse(await ev(PROBE));
+  if (probe.sessions === 0) {
+    await sendPrompt(PROMPT);
+    await waitFor('turn to start', RUNNING_EXPR, 30000, 100);
+    await waitTurnSettled(probe.flowChars);
+  }
+  const sessions = JSON.parse(await ev("window.__TAURI__.core.invoke('session_list').then(JSON.stringify)"));
+  check(sessions.length > 0, 'a session must exist before the delete scenario');
+  const id = sessions[0].id;
+
+  const unknown = await ev(
+    "window.__TAURI__.core.invoke('session_delete',{sessionId:'session-00000000-0000-4000-8000-000000000000'})" +
+      ".then(function(){return 'resolved';},function(err){return String(err);})"
+  );
+  check(/unknown session/.test(unknown), 'deleting an unknown session must fail: ' + unknown);
+
+  /* A live writer lock must block deletion instead of corrupting the log. */
+  const lockPath = join(DATA_DIR, 'sessions', id + '.jsonl.lock');
+  writeFileSync(lockPath, '');
+  const locked = await ev(
+    "window.__TAURI__.core.invoke('session_delete',{sessionId:" + JSON.stringify(id) + '})' +
+      ".then(function(){return 'resolved';},function(err){return String(err);})"
+  );
+  rmSync(lockPath, { force: true });
+  check(/session is being written/.test(locked), 'a locked session must not be deleted: ' + locked);
+
+  const clicked = await ev(
+    '(function(){var button=document.querySelector(\'#sessionList .session-item [data-act="delete"]\');' +
+      "if (!button) return 'missing';button.click();return 'clicked';})()"
+  );
+  check(clicked === 'clicked', 'delete button must exist on a session item');
+  await waitFor('delete confirmation', "!!(document.getElementById('confirmDialog') || {}).open", 5000, 100);
+  const confirmText = await ev("(document.getElementById('confirmText') || {}).textContent || ''");
+  check(confirmText.length > 0, 'the confirmation must describe what gets deleted');
+  const ok = await ev(clickExpr('#confirmOk'));
+  check(ok === 'clicked', 'the delete confirmation must be accepted');
+  await waitFor('session list to empty', "document.querySelectorAll('#sessionList .session-item').length === 0", 15000, 200);
+  const after = JSON.parse(await ev(PROBE));
+  check(after.sessions === 0, 'the deleted session must leave the sidebar');
+  check(after.flowChars === 0, 'deleting the open session must reset the flow');
+  let remaining = [];
+  try {
+    remaining = readdirSync(join(DATA_DIR, 'sessions'));
+  } catch (err) {
+    remaining = [];
+  }
+  check(remaining.indexOf(id + '.jsonl') < 0, 'the session file must be gone from disk');
+  return { deleted: id, confirmText };
+}
+
+/* -------------------------------------------------------------- settings -- */
+
+async function scenarioSettings() {
+  const open = await ev(clickExpr('#settingsBtn'));
+  check(open === 'clicked', 'settings button must open the dialog');
+  await waitFor('settings dialog', "!!(document.getElementById('settingsDialog') || {}).open", 5000, 100);
+  const original = await ev("(document.getElementById('setModelInput') || {}).value");
+  check(typeof original === 'string', 'the model field must be an editable input');
+  const changed = 'fake-chat-e2e';
+  await ev(inputExpr('#setModelInput', changed));
+  await sleep(200);
+  const shotPath = await shot('e2e-d2-settings');
+  const saved = await ev(clickExpr('#settingsSave'));
+  check(saved === 'clicked', 'save button must be clickable');
+  await waitFor('settings dialog to close', "!(document.getElementById('settingsDialog') || {}).open", 10000, 100);
+  const view = await waitFor(
+    'settings_get to report the new model',
+    "window.__TAURI__.core.invoke('settings_get').then(function(view){" +
+      'return view && view.model === ' + JSON.stringify(changed) + ' ? view : null;})',
+    15000,
+    200
+  );
+  check(view.model === changed, 'settings_get must report the saved model');
+  /* Restore whatever the data directory had before the test. */
+  await ev(clickExpr('#settingsBtn'));
+  await waitFor('settings dialog to reopen', "!!(document.getElementById('settingsDialog') || {}).open", 5000, 100);
+  await ev(inputExpr('#setModelInput', original));
+  await ev(clickExpr('#settingsSave'));
+  await waitFor('settings dialog to close again', "!(document.getElementById('settingsDialog') || {}).open", 10000, 100);
+  const restored = await waitFor(
+    'settings_get to report the original model',
+    "window.__TAURI__.core.invoke('settings_get').then(function(view){" +
+      'return view && view.model === ' + JSON.stringify(original) + ' ? view : null;})',
+    15000,
+    200
+  );
+  return { original, changed, savedModel: view.model, restored: restored.model, shotPath };
+}
+
+/* ----------------------------------------------------------------- usage -- */
+
+async function scenarioUsage() {
+  const open = await ev(clickExpr('#settingsBtn'));
+  check(open === 'clicked', 'settings button must open the dialog for the usage block');
+  await waitFor('settings dialog', "!!(document.getElementById('settingsDialog') || {}).open", 5000, 100);
+  const usage = JSON.parse(
+    await waitFor(
+      'usage summary to render',
+      '(function(){var totals=document.getElementById("usageTotals");' +
+        'var days=document.getElementById("usageDays");' +
+        'if (!totals || !totals.innerText.trim()) return null;' +
+        'return JSON.stringify({totals:totals.innerText.replace(/\\n+/g," | "),' +
+        'days:days ? days.innerText.replace(/\\n+/g," | ") : "",' +
+        'state:(document.getElementById("usageState")||{}).textContent});})()',
+      15000,
+      150
+    )
+  );
+  await sleep(250);
+  const shotPath = await shot('e2e-s4-usage');
+  await ev(clickExpr('#settingsCancel'));
+  await waitFor('settings dialog to close after usage', "!(document.getElementById('settingsDialog') || {}).open", 5000, 100);
+  return { usage, shotPath };
+}
+
+/* -------------------------------------------------------------- scenario -- */
+
+const runners = {
+  normal: scenarioNormal,
+  abort: scenarioAbort,
+  rename: scenarioRename,
+  search: scenarioSearch,
+  delete: scenarioDelete,
+  settings: scenarioSettings,
+  usage: scenarioUsage,
+};
+
+const results = {};
+for (const name of SCENARIOS) {
+  const runner = runners[name];
+  if (!runner) throw new Error('unknown scenario: ' + name);
+  results[name] = await runner();
+}
+
+await sleep(300);
+const tail = await ev(FLOW + '.slice(-500)');
+const pageErrors = cdp.events
+  .filter(
+    (e) =>
+      e.method === 'Runtime.exceptionThrown' ||
+      (e.method === 'Log.entryAdded' && e.params.entry.level === 'error') ||
+      (e.method === 'Runtime.consoleAPICalled' && e.params.type === 'error')
+  )
   .map((e) => JSON.stringify(e.params).slice(0, 400));
 
-const report = { prompt: PROMPT, typed, clicked, elapsedMs: Date.now() - started, before, mid, done, settingsDialogOpen, settings, tail, errors };
-console.log(JSON.stringify(report, null, 2));
+console.log(
+  JSON.stringify({ scenarios: SCENARIOS, out: OUT, prompt: PROMPT, tail, results, pageErrors }, null, 2)
+);
 cdp.ws.close();
+if (pageErrors.length) process.exitCode = 2;

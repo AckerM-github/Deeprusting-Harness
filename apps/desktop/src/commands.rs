@@ -1,15 +1,24 @@
 //! The window's only way in: a handful of narrow commands, no generic escape
 //! hatch. Nothing here can read a file or run a program on behalf of a document.
 
+use drust_core::SessionId;
 use drust_headless::{
-    list_rows, load_view, run_turn_streaming, CancelToken, SessionRow, SessionViewDto, TurnEvent,
+    list_rows, load_view, run_turn_streaming, search_sessions, CancelToken, SearchResults,
+    SessionRow, SessionViewDto, TurnEvent,
 };
+use drust_session::event::TitleData;
+use drust_session::paths::{lock_file, session_file, sessions_dir};
+use drust_session::{EventIds, EventKind, SessionWriter};
+use drust_telemetry::UsageSummary;
 use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::State;
 
 use crate::settings::SettingsView;
 use crate::state::AppState;
+
+/// Longest title a rename accepts, in characters.
+const MAX_TITLE_CHARS: usize = 60;
 
 /// What a finished turn reports back.
 #[derive(Debug, Clone, Serialize)]
@@ -75,6 +84,77 @@ pub fn session_load(
     session_id: String,
 ) -> Result<SessionViewDto, String> {
     load_view(state.data_dir(), &session_id).map_err(|err| err.to_string())
+}
+
+/// Delete one session log, unless a live writer holds its lock.
+#[tauri::command]
+pub fn session_delete(state: State<'_, AppState>, session_id: String) -> Result<bool, String> {
+    let id = SessionId::parse(&session_id).map_err(|err| err.to_string())?;
+    let dir = sessions_dir(state.data_dir());
+    if lock_file(&dir, &id).exists() {
+        return Err("session is being written: try again after the current turn".to_string());
+    }
+    let path = session_file(&dir, &id);
+    if !path.exists() {
+        return Err("unknown session".to_string());
+    }
+    std::fs::remove_file(&path).map_err(|err| err.to_string())?;
+    eprintln!("[drust-desktop] session_delete {session_id}");
+    Ok(true)
+}
+
+/// Rename a session by appending a `session.title` event.
+///
+/// The header is immutable, so a title is just another fact in the log. The
+/// writer holds the session lock for the append, which keeps a rename from
+/// interleaving with a running turn.
+#[tauri::command]
+pub fn session_rename(
+    state: State<'_, AppState>,
+    session_id: String,
+    title: String,
+) -> Result<bool, String> {
+    let id = SessionId::parse(&session_id).map_err(|err| err.to_string())?;
+    let title = title.trim().to_string();
+    if title.is_empty() {
+        return Err("a session title cannot be empty".to_string());
+    }
+    if title.chars().count() > MAX_TITLE_CHARS {
+        return Err(format!(
+            "a session title cannot be longer than {MAX_TITLE_CHARS} characters"
+        ));
+    }
+    let dir = sessions_dir(state.data_dir());
+    let mut writer = SessionWriter::open(&dir, id).map_err(|err| err.to_string())?;
+    writer
+        .append(
+            // `session.title` is a free event: it belongs to the session, not a step.
+            EventIds::default(),
+            EventKind::SessionTitle(TitleData {
+                title,
+                source: "user".to_string(),
+            }),
+        )
+        .map_err(|err| err.to_string())?;
+    drop(writer);
+    eprintln!("[drust-desktop] session_rename {session_id}");
+    Ok(true)
+}
+
+/// Lifetime usage totals, by session, day, and model.
+#[tauri::command]
+pub fn usage_summary(state: State<'_, AppState>) -> Result<UsageSummary, String> {
+    drust_telemetry::summarize(state.data_dir()).map_err(|err| err.to_string())
+}
+
+/// Full-text search across every readable session log.
+#[tauri::command]
+pub fn session_search(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<SearchResults, String> {
+    search_sessions(state.data_dir(), &query, limit).map_err(|err| err.to_string())
 }
 
 /// Run one turn, streaming progress to the window.

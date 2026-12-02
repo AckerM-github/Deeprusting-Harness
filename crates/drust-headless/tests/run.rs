@@ -99,6 +99,11 @@ fn config(root: &Path, base_url: &str) -> HeadlessConfig {
         limits: BudgetLimits::default(),
         mode: OutputMode::Quiet,
         compaction: None,
+        auto_title: false,
+        approval: drust_headless::ApprovalMode::Allow,
+        subagents: true,
+        mcp: true,
+        preset: None,
     }
 }
 

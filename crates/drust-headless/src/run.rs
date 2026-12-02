@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedSender;
 
-use drust_agent::{AgentLoop, RunHooks};
+use drust_agent::{AgentLoop, ApprovalPolicy, RunHooks};
 use drust_core::{now_ms, SessionId};
 use drust_llm::LlmProvider;
 use drust_session::{Origin, RunStatus, SessionHeader, SessionWriter};
@@ -134,7 +134,7 @@ pub async fn run_turn_with(
 ) -> Result<TurnOutcome> {
     check(config, Some(prompt), session)?;
     let mut writer = open_writer(config, session)?;
-    let agent = build_agent(config, writer.session_id().as_str(), observer)?;
+    let agent = build_agent(config, writer.session_id().as_str(), observer).await?;
     let result = agent.run(&mut writer, prompt).await?;
     Ok(outcome(&writer, result))
 }
@@ -154,7 +154,7 @@ pub async fn run_turn_streaming(
     let mut writer = open_writer(config, session)?;
     let stream = Arc::new(StreamHooks::new(writer.session_id().as_str(), tx));
     let observer: Arc<dyn RunHooks> = stream.clone();
-    let agent = build_agent(config, writer.session_id().as_str(), Some(observer))?;
+    let agent = build_agent(config, writer.session_id().as_str(), Some(observer)).await?;
     cancel.bind(agent.cancel_handle());
     match agent.run(&mut writer, prompt).await {
         Ok(result) => {
@@ -203,7 +203,7 @@ pub async fn resume_turn_with(
 ) -> Result<TurnOutcome> {
     check(config, None, Some(session))?;
     let mut writer = open_writer(config, Some(session))?;
-    let agent = build_agent(config, writer.session_id().as_str(), observer)?;
+    let agent = build_agent(config, writer.session_id().as_str(), observer).await?;
     let result = agent.resume(&mut writer).await?;
     Ok(outcome(&writer, result))
 }
@@ -228,14 +228,16 @@ fn open_writer(config: &HeadlessConfig, session: Option<&str>) -> Result<Session
     }
 }
 
-fn build_agent(
+async fn build_agent(
     config: &HeadlessConfig,
     session_id: &str,
     observer: Option<Arc<dyn RunHooks>>,
 ) -> Result<AgentLoop> {
-    let tools = drust_tools_builtin::builtin_registry()?;
+    let mut tools = base_tools(config)?;
     let provider = Arc::new(config.provider()?);
     let model = config.default_model().to_string();
+    let provider_dyn: Arc<dyn LlmProvider> = provider.clone();
+    extend_tools(config, session_id, &provider_dyn, &model, &mut tools).await?;
     let telemetry: Arc<dyn RunHooks> = Arc::new(TelemetryHooks::new(
         OutputHooks::new(config.mode),
         &config.data_dir,
@@ -255,7 +257,73 @@ fn build_agent(
     if let Some(policy) = config.compaction {
         agent = agent.with_compaction(policy);
     }
+    if config.auto_title {
+        agent = agent.with_auto_title(drust_agent::TitlePolicy::default());
+    }
+    let approval = match config.approval {
+        crate::config::ApprovalMode::Allow => ApprovalPolicy::Allow,
+        crate::config::ApprovalMode::Deny => ApprovalPolicy::Deny,
+    };
+    agent = agent.with_approval(approval);
     Ok(agent)
+}
+
+/// The base registry: a preset's tools, or the built-in four.
+///
+/// Loading the preset is the first thing a run does that can fail, so a typo in
+/// `--preset` is reported as a preset error rather than as a missing API key.
+fn base_tools(config: &HeadlessConfig) -> Result<drust_tools::Registry> {
+    match &config.preset {
+        Some(name) => Ok(drust_presets::load(Some(&config.data_dir), name)
+            .map_err(|err| HeadlessError::Preset(err.to_string()))?
+            .tools()),
+        None => Ok(drust_tools_builtin::builtin_registry()?),
+    }
+}
+
+/// Add MCP servers and the subagent tool on top of a base registry.
+///
+/// The subagent tool is registered last and receives a snapshot of the registry
+/// taken before it existed, so a subagent can use every ordinary tool but can
+/// never spawn another subagent.
+async fn extend_tools(
+    config: &HeadlessConfig,
+    session_id: &str,
+    provider: &Arc<dyn LlmProvider>,
+    model: &str,
+    tools: &mut drust_tools::Registry,
+) -> Result<()> {
+    if config.mcp {
+        let path = config.data_dir.join("mcp.toml");
+        if path.exists() {
+            let text = std::fs::read_to_string(&path)?;
+            let settings = drust_mcp::McpSettings::parse(&text)
+                .map_err(|err| HeadlessError::Mcp(format!("{}: {err}", path.display())))?;
+            drust_mcp::connect_all(&settings, tools)
+                .await
+                .map_err(|err| HeadlessError::Mcp(format!("{}: {err}", path.display())))?;
+        }
+    }
+    if config.subagents {
+        let parent = SessionId::parse(session_id)
+            .map_err(|_| HeadlessError::InvalidSessionId(session_id.to_string()))?;
+        let host = Arc::new(
+            drust_team::SubagentHost::new(
+                provider.clone(),
+                model.to_string(),
+                tools.clone(),
+                config.sessions_dir(),
+            )
+            .with_max_depth(2),
+        );
+        let tool = host.tool(drust_team::ParentInfo {
+            session_id: parent,
+            depth: 0,
+            cwd: std::env::current_dir()?,
+        });
+        tools.register(tool)?;
+    }
+    Ok(())
 }
 
 fn outcome(writer: &SessionWriter, result: drust_agent::RunResult) -> TurnOutcome {

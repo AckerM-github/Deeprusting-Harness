@@ -33,11 +33,27 @@ cargo run -p drust-cli -- --model deepseek-chat run "解释一下这个仓库的
 drust sessions                      # 列出会话（--json 机器可读）
 drust run --session <ID> "接着上面那个继续说"   # 在已有会话里再加一轮
 drust run --session <ID> --resume   # 续跑上次中断的 run（不带新 prompt）
+drust usage                         # token 与成本汇总（按天/按模型/按会话）
+drust search "关键字"                # 扫会话正文，命中带会话 id 与事件 seq
 drust --mode json run ...           # 每行一个 JSON 事件，便于管道处理
 ```
 
 全局参数：`--data-dir`、`--model`、`--base-url`、`--api-key`、`--mode text|json|quiet`、`--verbose`。
 环境变量回退：`DRUST_HOME`、`DRUST_MODEL`、`DRUST_BASE_URL`、`DRUST_API_KEY`。
+
+行为开关（都可用全局参数覆盖）：
+
+| 参数 | 默认 | 作用 |
+|---|---|---|
+| `--compact-threshold` / `--compact-keep-recent` / `--compact-min-messages` | 6000 / 6 / 4 | 上下文压缩；阈值 0 关闭 |
+| `--auto-title` | 关 | 第一轮结束后让模型给会话起标题，写成 `session.title` 事件 |
+| `--approval allow` / `deny` | allow | 声明要确认的工具（`shell`）放行还是直接拒 |
+| `--no-subagents` | 开 | 不注册 `subagent` 工具 |
+| `--no-mcp` | 开 | 不加载 `<data-dir>/mcp.toml` |
+| `--preset standard` / `minimal` | 无（用内置工具表） | 用 bundle 预设决定工具来源；`drust presets` 可列出 |
+
+预设是配置而不是代码分支：`presets/standard.toml` 内嵌在二进制里，运行时可被
+`<data-dir>/presets/<name>.toml` 与 `<data-dir>/plugins.toml` 两层补丁覆盖（同 `id` 即 patch）。
 
 上下文压缩默认开启（估算 token 超过阈值就把最老的一段换成摘要），三个参数都可调：
 
@@ -77,6 +93,8 @@ cargo build --offline          # 独立 workspace，不参与根 workspace 的�
   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=9222'
   Start-Process .\target\debug\drust-desktop.exe
   node e2e.mjs "列一下当前目录" apps/desktop/e2e
+  # 六个场景一起跑（假 provider 就够，不需要真模型）：
+  node e2e.mjs --scenario normal,abort,rename,search,settings,usage
   ```
 
   `e2e.mjs` 用 `Runtime.evaluate` 填输入框、点发送、轮询状态，再用 `Page.captureScreenshot`
@@ -84,13 +102,36 @@ cargo build --offline          # 独立 workspace，不参与根 workspace 的�
   （每步的 title/model/status/tokens/settings，以及 JS 侧所有 error）。
 - 顶栏标题与侧栏标题是**投影**：日志里没有 `session.title` 时，取首条 user 消息的第一行
   （去掉引号/括号、折叠空白、30 字截断加省略号），读的时候算，不落盘。
+- 窗口里能做的事：发送 / **停止本轮**（独立停止按钮或 Esc）、行内**改名**（追加 `session.title` 事件）、
+  **删除**会话（锁被占用时拒绝）、侧栏**搜索**（高亮片段）、设置里改 API 地址/模型/系统提示词/API Key
+  （来自环境变量的字段带徽标且保存时不发送）、设置底部看**累计用量**。
+  一轮进行中可以把 `run.finished` 落成 `cancelled`：取消是每 100ms 轮询的，模型不出字也能停。
 - `settings_get` 回报的是**本轮实际生效**的值（文件 + 环境变量），标了「环境变量」的字段
   来自进程环境 —— 早期版本只报文件值，窗口于是显示 `deepseek-chat` 而实际用的是 `DRUST_MODEL`。
 
+## 能力清单
+
+- **会话**：JSONL 追加、单写者锁、`fold` 投影、续跑（`--resume`）、标题投影与模型起标题、关键词搜索。
+- **循环**：预算（步数/时长/token/成本）、上下文计划、压缩、并行工具批次、取消。
+- **工具**：`read_file` / `write_file` / `list_dir` / `shell`，外加 MCP 服务器与子代理。
+- **审批**：工具声明 `requires_approval`，由 loop 的 `ApprovalPolicy` 决定放行、拒绝还是询问。
+- **遥测**：trace（只有 hash/计数/时延）与 usage 账本，`drust usage` 出汇总。
+- **插件**：`drust-kernel` 的类型化 DI + bundle 层叠（配置即补丁）。
+
+MCP 服务器写在 `<data-dir>/mcp.toml`：
+
+```toml
+[[servers]]
+name = "filesystem"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "D:/work"]
+```
+
+工具名会变成 `mcp__filesystem__<tool>`。
+
 ## 待办
 
-没做完、只做了占位、以及需要先拍板的事都记在 [TODOS.md](TODOS.md)：桌面端的停止/删除/设置编辑，
-运行时的审批策略、presets 与插件运行时、usage 汇总，以及子代理、MCP、会话搜索。
+没做完、只做了占位、以及需要先拍板的事都记在 [TODOS.md](TODOS.md)。
 
 ## 工作区结构
 
@@ -101,8 +142,11 @@ cargo build --offline          # 独立 workspace，不参与根 workspace 的�
 | `drust-telemetry` | trace 与 usage 落盘（只存 hash/计数） |
 | `drust-llm` / `drust-llm-openai` | provider seam 与 OpenAI 兼容实现（SSE 增量解析） |
 | `drust-tools` / `drust-tools-builtin` | 工具 seam 与内置工具（read_file/write_file/list_dir/shell） |
-| `drust-agent` | turn 循环、预算、上下文计划、续跑 |
+| `drust-agent` | turn 循环、预算、上下文计划、续跑、压缩、审批、起标题 |
 | `drust-kernel` | 类型化 DI 与插件装配（bundle / patch） |
+| `drust-presets` | bundle 预设：内置 TOML + 两层用户补丁 → 工具注册表 |
+| `drust-mcp` | MCP 子进程客户端与工具适配 |
+| `drust-team` | 子代理宿主（独立会话、深度上限） |
 | `drust-headless` | 把上面这些组装成"跑一轮"的函数，桌面端复用 |
 | `drust-cli` | `drust` 可执行文件 |
 | `apps/desktop` | Tauri v2 桌面端 |

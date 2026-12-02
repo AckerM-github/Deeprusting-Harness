@@ -16,6 +16,8 @@ serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 drust-headless = { path = "../drust-headless" }
+drust-telemetry = { path = "../drust-telemetry" }
+drust-presets = { path = "../drust-presets" }
 
 [dev-dependencies]
 tempfile.workspace = true

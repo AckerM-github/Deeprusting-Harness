@@ -6,9 +6,10 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use drust_headless::{
-    list_sessions, resume_turn, run_turn, CompactionPolicy, HeadlessConfig, HeadlessError,
-    OutputMode, RunStatus, TurnOutcome,
+    list_sessions, resume_turn, run_turn, search_session, search_sessions, ApprovalMode,
+    CompactionPolicy, HeadlessConfig, HeadlessError, OutputMode, RunStatus, TurnOutcome,
 };
+use drust_telemetry::UsageSummary;
 
 #[derive(Parser)]
 #[command(
@@ -45,6 +46,21 @@ struct Cli {
     /// Message count below which compaction is never attempted.
     #[arg(long, global = true, value_name = "N", default_value_t = 4)]
     compact_min_messages: usize,
+    /// Let the model name a new session once its first turn ends.
+    #[arg(long, global = true)]
+    auto_title: bool,
+    /// How tools that want confirmation are treated.
+    #[arg(long, global = true, value_enum, default_value_t = Approval::Allow)]
+    approval: Approval,
+    /// Do not register the subagent tool.
+    #[arg(long, global = true)]
+    no_subagents: bool,
+    /// Do not load <data-dir>/mcp.toml.
+    #[arg(long, global = true)]
+    no_mcp: bool,
+    /// Assemble the tool set from a preset instead of the built-in registry.
+    #[arg(long, global = true, value_name = "NAME")]
+    preset: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -72,8 +88,31 @@ enum Command {
         #[arg(long, value_name = "N")]
         max_tokens: Option<u64>,
     },
+    /// List the presets compiled into the binary.
+    Presets,
     /// List recorded sessions, newest first.
     Sessions {
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Aggregate the usage ledger written next to the sessions.
+    Usage {
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search message text across sessions.
+    Search {
+        /// Words to look for; joined with spaces.
+        #[arg(value_name = "QUERY", num_args = 1..)]
+        query: Vec<String>,
+        /// Limit the search to one session.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Maximum number of hits.
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
         /// Emit JSON instead of a table.
         #[arg(long)]
         json: bool,
@@ -88,6 +127,14 @@ enum Mode {
     Json,
     /// No progress output.
     Quiet,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
+enum Approval {
+    /// Run tools that want confirmation.
+    Allow,
+    /// Refuse them and record a failed result.
+    Deny,
 }
 
 impl From<Mode> for OutputMode {
@@ -135,6 +182,14 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
         config.api_key = Some(key);
     }
     config.mode = cli.mode.into();
+    config.auto_title = cli.auto_title;
+    config.approval = match cli.approval {
+        Approval::Allow => ApprovalMode::Allow,
+        Approval::Deny => ApprovalMode::Deny,
+    };
+    config.subagents = !cli.no_subagents;
+    config.mcp = !cli.no_mcp;
+    config.preset = cli.preset.clone();
     config.compaction = Some(CompactionPolicy {
         threshold_tokens: cli.compact_threshold,
         keep_recent: cli.compact_keep_recent,
@@ -171,7 +226,14 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
             let outcome = run_turn(&config, &prompt, session.as_deref()).await?;
             Ok(report(&config, &outcome))
         }
+        Command::Presets => {
+            for name in drust_presets::builtin_names() {
+                println!("{name}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Sessions { json } => {
+            let json = json || cli.mode == Mode::Json;
             let sessions = list_sessions(&config.data_dir)?;
             if json {
                 println!(
@@ -189,6 +251,97 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::Usage { json } => {
+            let json = json || cli.mode == Mode::Json;
+            let summary = drust_telemetry::summarize(&config.data_dir)
+                .map_err(|err| HeadlessError::BadUsage(err.to_string()))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string())
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            print_usage(&summary);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Search {
+            query,
+            session,
+            limit,
+            json,
+        } => {
+            let json = json || cli.mode == Mode::Json;
+            let query = query.join(" ");
+            let results = match session {
+                Some(id) => search_session(&config.data_dir, &id, &query, limit)?,
+                None => search_sessions(&config.data_dir, &query, limit)?,
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&results).unwrap_or_else(|_| "{}".to_string())
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            for hit in &results.hits {
+                println!("{}  seq={}  {}", hit.session_id, hit.seq, hit.role);
+                if let Some(title) = &hit.title {
+                    println!("  {title}");
+                }
+                println!("  {}", hit.snippet);
+            }
+            eprintln!(
+                "{} hit(s) in {} session(s){}",
+                results.hits.len(),
+                results.sessions_matched,
+                if results.truncated { ", truncated" } else { "" }
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn print_usage(summary: &UsageSummary) {
+    let totals = &summary.totals;
+    println!(
+        "runs={} input={} output={} cost=${:.4}",
+        totals.runs, totals.input_tokens, totals.output_tokens, totals.cost_usd
+    );
+    if !summary.by_day.is_empty() {
+        println!();
+        for day in summary.by_day.iter().rev().take(14) {
+            println!(
+                "{}  runs={:<3} input={:<8} output={:<7} cost=${:.4}",
+                day.date, day.runs, day.input_tokens, day.output_tokens, day.cost_usd
+            );
+        }
+    }
+    if !summary.by_model.is_empty() {
+        println!();
+        for model in &summary.by_model {
+            println!(
+                "{}/{}  runs={:<3} tokens={}",
+                model.provider,
+                model.model,
+                model.runs,
+                model.input_tokens + model.output_tokens
+            );
+        }
+    }
+    if !summary.by_session.is_empty() {
+        println!();
+        for session in summary.by_session.iter().take(10) {
+            println!(
+                "{}  runs={:<3} tokens={}",
+                session.session_id,
+                session.runs,
+                session.input_tokens + session.output_tokens
+            );
+        }
+    }
+    if summary.skipped_lines > 0 {
+        eprintln!("{} unreadable usage line(s) skipped", summary.skipped_lines);
     }
 }
 

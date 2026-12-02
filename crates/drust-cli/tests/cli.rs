@@ -101,6 +101,102 @@ fn run_without_an_endpoint_says_what_is_missing() {
 }
 
 #[test]
+fn usage_reads_the_ledger_and_can_be_asked_for_json() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ledger = dir.path().join("usage");
+    std::fs::create_dir_all(&ledger).expect("mkdir");
+    std::fs::write(
+        ledger.join("usage.jsonl"),
+        concat!(
+            r#"{"run_id":"run_1","session_id":"session-11111111-1111-4111-8111-111111111111","provider":"p","model":"m","input_tokens":100,"output_tokens":10,"cost_usd":0.5,"ts":1764000000000}"#,
+            "\n"
+        ),
+    )
+    .expect("write ledger");
+
+    let text = drust(&["usage"], dir.path());
+    assert!(text.status.success(), "{}", stderr(&text));
+    let body = stdout(&text);
+    assert!(body.contains("runs=1"), "{body}");
+    assert!(body.contains("input=100"), "{body}");
+
+    // The global mode flag reaches the subcommand, so both spellings work.
+    let spellings: [&[&str]; 2] = [&["--mode", "json", "usage"], &["usage", "--json"]];
+    for args in spellings {
+        let output = drust(args, dir.path());
+        assert!(output.status.success(), "{}", stderr(&output));
+        let body = stdout(&output);
+        assert!(body.trim_start().starts_with('{'), "{body}");
+        assert!(body.contains("\"input_tokens\": 100"), "{body}");
+    }
+}
+
+#[test]
+fn usage_on_a_data_directory_without_a_ledger_is_all_zeros() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let output = drust(&["--mode", "json", "usage"], dir.path());
+    assert!(output.status.success(), "{}", stderr(&output));
+    let body = stdout(&output);
+    assert!(body.contains("\"runs\": 0"), "{body}");
+    assert!(!dir.path().join("usage").exists(), "nothing created");
+}
+
+#[test]
+fn search_says_how_many_hits_it_found() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let output = drust(&["search", "needle"], dir.path());
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output).trim(), "");
+    assert!(
+        stderr(&output).contains("0 hit(s) in 0 session(s)"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn search_refuses_an_empty_query() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let output = drust(&["search"], dir.path());
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("search needs a non-empty query"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn presets_lists_the_built_in_names() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let output = drust(&["presets"], dir.path());
+    assert!(output.status.success(), "{}", stderr(&output));
+    let body = stdout(&output);
+    assert!(body.contains("standard"), "{body}");
+    assert!(body.contains("minimal"), "{body}");
+}
+
+#[test]
+fn an_unknown_preset_is_named_in_the_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // The endpoint is deliberately unreachable: assembling the preset fails
+    // before any request is made, so no server is needed.
+    let output = Command::new(env!("CARGO_BIN_EXE_drust"))
+        .args(["--data-dir", dir.path().to_str().expect("utf8 path")])
+        .args(["--preset", "nope", "run", "hi"])
+        .env("DRUST_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("DRUST_MODEL", "m")
+        .env_remove("DRUST_HOME")
+        .env_remove("DRUST_API_KEY")
+        .output()
+        .expect("run drust");
+    assert_eq!(output.status.code(), Some(1));
+    let message = stderr(&output);
+    assert!(message.contains("unknown preset"), "{message}");
+    assert!(message.contains("nope"), "{message}");
+}
+
+#[test]
 fn a_malformed_session_id_is_reported_as_such() {
     let dir = tempfile::tempdir().expect("tempdir");
     let output = drust(&["run", "--session", "nope", "hello"], dir.path());

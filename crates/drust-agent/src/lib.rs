@@ -6,16 +6,20 @@
 //! session writer. Vocabulary it shares with the rest of the workspace comes
 //! from `drust-core`.
 
+mod approval;
 mod budget;
 mod compact;
 mod context;
 mod error;
 mod hooks;
 mod runner;
+mod title;
 
+pub use approval::{approval_id_for, AllowAll, ApprovalPolicy, ApprovalRequest, Approver, DenyAll};
 pub use budget::{BudgetLimits, BudgetStop, BudgetUsage};
 pub use compact::{compaction_id, select_range, Compaction, CompactionPolicy};
 pub use context::{estimate_tokens, plan, ContextPlan};
 pub use error::{AgentError, Result};
 pub use hooks::{NoopHooks, RunHooks};
 pub use runner::{AgentLoop, RunResult};
+pub use title::{normalize_title, TitlePolicy};

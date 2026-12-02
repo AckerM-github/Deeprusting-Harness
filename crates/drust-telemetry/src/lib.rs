@@ -16,13 +16,19 @@
 //!    正文；混写会拖慢正文的回放与检索。
 //!
 //! 本 crate 只负责写入这两类旁路文件，不依赖 provider、工具或异步运行时。
+//!
+//! The usage ledger written by [`append_usage`] is the billing source of
+//! truth. [`summarize`] only reads that ledger (a pure projection of it) and
+//! never writes to it or creates any file.
 
 mod error;
 mod hash;
+mod summary;
 mod trace;
 mod usage;
 
 pub use error::{Result, TelemetryError};
 pub use hash::hash_text;
+pub use summary::{summarize, DayUsage, ModelUsage, SessionUsage, UsageSummary, UsageTotals};
 pub use trace::{TraceEvent, TraceWriter};
 pub use usage::{append_usage, UsageRecord};
