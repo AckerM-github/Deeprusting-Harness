@@ -104,6 +104,8 @@ fn config(root: &Path, base_url: &str) -> HeadlessConfig {
         subagents: true,
         mcp: true,
         preset: None,
+        approver: None,
+        sandbox: drust_headless::SandboxMode::DangerFullAccess,
     }
 }
 

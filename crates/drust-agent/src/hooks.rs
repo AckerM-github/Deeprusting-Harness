@@ -59,3 +59,8 @@ pub trait RunHooks: Send + Sync {
 pub struct NoopHooks;
 
 impl RunHooks for NoopHooks {}
+
+/// Never let an observer break a run: a panicking callback is swallowed.
+pub(crate) fn notify(action: impl FnOnce()) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(action));
+}

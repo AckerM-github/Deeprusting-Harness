@@ -207,3 +207,74 @@ fn a_malformed_session_id_is_reported_as_such() {
         stderr(&output)
     );
 }
+
+fn write_fixture(dir: &std::path::Path, cases: &str, recordings: &str) -> (String, String) {
+    let cases_path = dir.join("cases.json");
+    let recordings_path = dir.join("recordings.jsonl");
+    std::fs::write(&cases_path, cases).expect("write cases");
+    std::fs::write(&recordings_path, recordings).expect("write recordings");
+    (
+        cases_path.display().to_string(),
+        recordings_path.display().to_string(),
+    )
+}
+
+#[test]
+fn eval_replays_a_recording_and_reports_success() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (cases, recordings) = write_fixture(
+        dir.path(),
+        r#"[{"name":"greets","prompt":"hi","expect":{"must_contain":["hello"],"max_steps":1,"final_status":"completed"}}]"#,
+        "{\"text\":\"hello there\",\"finish_reason\":\"stop\",\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}\n",
+    );
+    let output = drust(
+        &["eval", "--cases", &cases, "--recordings", &recordings],
+        dir.path(),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("ok"), "{text}");
+    assert!(text.contains("greets"), "{text}");
+    assert!(stderr(&output).contains("1/1 case(s) passed"), "{text}");
+}
+
+#[test]
+fn a_failing_expectation_fails_the_suite() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (cases, recordings) = write_fixture(
+        dir.path(),
+        r#"[{"name":"nope","prompt":"hi","expect":{"must_contain":["not in the reply"]}}]"#,
+        "{\"text\":\"hello there\",\"finish_reason\":\"stop\"}\n",
+    );
+    let output = drust(
+        &[
+            "eval",
+            "--cases",
+            &cases,
+            "--recordings",
+            &recordings,
+            "--json",
+        ],
+        dir.path(),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let report = stdout(&output);
+    assert!(report.contains("\"failed\": 1"), "{report}");
+    assert!(report.contains("missing text"), "{report}");
+}
+
+#[test]
+fn a_broken_recording_file_is_rejected_before_replay() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (cases, recordings) = write_fixture(dir.path(), r#"[]"#, "not json\n");
+    let output = drust(
+        &["eval", "--cases", &cases, "--recordings", &recordings],
+        dir.path(),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("bad recordings"),
+        "{}",
+        stderr(&output)
+    );
+}

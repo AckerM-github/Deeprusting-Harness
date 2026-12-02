@@ -69,10 +69,12 @@ trace 里的 `request_hash` 是对"system + 每条消息 + 工具名"逐行拼�
 
 压缩是"会话里新增一条事实"，不是改写历史：
 
-- 策略 `CompactionPolicy { threshold_tokens, keep_recent, min_messages }`，默认 6000/6/4，
-  `threshold_tokens == 0` 即关闭（CLI：`--compact-threshold` / `--compact-keep-recent` / `--compact-min-messages`）。
-- 选取区间是纯函数 `select_range`：起点固定为 0，终点取 `len - keep_recent`；
+- 策略 `CompactionPolicy { threshold_tokens, keep_recent, min_messages, target_tokens }`，默认 6000/6/4/None，
+  `threshold_tokens == 0` 即关闭（CLI：`--compact-threshold` / `--compact-keep-recent` / `--compact-min-messages` / `--compact-target`）。
+- 选取区间是纯函数 `select_range_by_budget`：起点固定为 0，终点取 `len - keep_recent`；
   若切点前紧邻"带 tool_call 的 assistant"且其后紧跟 tool 结果，终点前移——宁可少压，也不制造悬空配对。
+  设了 `target_tokens` 时只在**安全刀**（不切开工具配对的位置）里挑，使"剩余估算 + 512 预留"最接近目标；
+  平局取压得更多的一侧，目标不可达则退回按条数选的 `select_range`。
 - 摘要由同一个 provider 发一次**旁路请求**（无工具、temperature 0），**先拿到文本再写事件**；
   摘要为空则什么都不写（绝不写占位事件）。旁路请求不计入 `BudgetUsage`，也不触发 step 钩子。
 - 摘要消息的 `source` 是 `compaction { compaction_id }`，id 由 `session_id + 首条 id + 末条 id` 的 sha256 决定，
@@ -108,6 +110,10 @@ trace 里的 `request_hash` 是对"system + 每条消息 + 工具名"逐行拼�
 - `Deny`：不执行，写一条失败的 `tool.result`（`error_code = "approval_rejected"`）。
 - `Ask { approver, timeout }`：写 `approval.requested` → 询问 → 写 `approval.decided`，
   超时按 `unavailable` 记，调用不执行。
+
+headless 的 `ApprovalMode` 也是三档（Allow / Deny / Ask）：`Ask` 必须由嵌入方给
+`HeadlessConfig::approver`，**没给就按 `DenyAll` 处理**——缺 UI 时失败关闭，绝不静默执行命令。
+桌面端把自己的 Tauri approver 塞进去，等待上限 300 秒（`APPROVAL_TIMEOUT`）。
 
 三条不变量：**每个 tool.call 一定配一条 tool.result**（拒绝也要写，否则 fold 会派生 repair 消息）；
 审批段在全部 `tool.call` 与 `run.checkpoint(running)` 之后、执行之前，**串行**发生；
@@ -159,6 +165,81 @@ trace 里的 `request_hash` 是对"system + 每条消息 + 工具名"逐行拼�
 - **半截的工具调用丢弃**：参数可能没传完，执行它等于让模型"说了一半就动手"；
 - 终态恒为 `run.finished { status: "cancelled" }` + `turn.ended { reason: { kind: "aborted", by: "user" } }`。
 
+### 2.11 系统提示：装配出来的，不是拼出来的
+
+`drust-prompt` 把系统提示拆成按 `priority` 排序的段落：
+
+- 人格（10）→ 工作环境（20，本地时间 + 工作目录）→ 项目指令（30，沿途 `AGENTS.md`）→ 调用方追加（90）。
+- `AGENTS.md` 从工作目录向上最多找 8 层，每份最多读 8 KiB，超长截断并标 `[truncated]`；
+  读不到就跳过，不报错；多份时标题带父目录名去重。
+- 时间由 `TimeParts::from_unix_ms(now_ms, tz_offset_minutes)` 算，**不引入 chrono**；
+  时区偏移由 headless 的 `tz.rs` 问 `GetTimeZoneInformation`（非 Windows 回落 UTC）。
+- headless 只在调用方**没有**给 `config.system` 时才装配默认提示——显式给的提示永远优先，
+  所以既有测试与会话不受影响。
+
+### 2.12 投影：界面读到的是注册表算出来的
+
+`drust-projection` 把"日志 → 某个界面要的形状"做成可注册的纯函数：
+
+```rust
+pub trait Projection { fn key(&self) -> &'static str; fn version(&self) -> u32 { 1 } fn project(&self, view: &SessionView) -> Value; }
+```
+
+- 注册表按 key 排序（BTreeMap），同 key 后注册覆盖先注册——宿主想改界面的字段，不用改内核。
+- 内置七个：`transcript`（camelCase 的 parts）、`todos`、`approvals`、`deliverables`、`session`、
+  `goal`、`planMode`。`planMode` 的 key 是驼峰，因为它是前端的变量名，不是 Rust 的标识符。
+- `session_load` 一次返回 `projections` 对象（全部 key），桌面端直接渲染，不再自己解析事件。
+- 投影**不落盘**：它跟 `derive_title` 一样是 fold 之后的一次计算，日志里没有它的副本。
+
+### 2.13 执行器：并发策略是换实现，不是改循环
+
+`drust-agent` 的循环只管"什么时候该调工具"，"怎么调"在 `ToolExecutor`：
+
+```rust
+async fn execute(&self, calls: &[(CallId, ToolCall)], ctx: &ToolContext, cancel: &AtomicBool) -> Vec<Option<ToolRun>>;
+```
+
+- 默认 `NativeExecutor`：按 `parallel_safe` 切连续批次，批内并发，批间串行；`tool_call_finished`
+  在 executor 内按批发出，所以跨批的交错顺序**不再按调用顺序**（语义不变，时间线更真实）。
+- 审批被拒的调用不经过 executor，由循环补一条失败结果，保证"每个 tool.call 必有 tool.result"。
+- 换成 PTC（只给模型一个 `run_code`）或远端执行，只要实现这个 trait，循环一行不动。
+
+### 2.14 离线评测：把"一次真实对话"变成可重放的断言
+
+`drust-eval` 记下模型回复（`Recording`），回放时用 `ReplayProvider` 顶替 provider：
+
+- `request_digest` 忽略消息 id / 创建时间 / 工具调用 id，只对"真正影响模型的内容"做 sha256，
+  所以同一段对话重录一次 hash 不变。
+- `Case { name, prompt, expect }`，`Expectation` 只有五件事：必含、禁含、步数上限、工具调用上限、终态。
+- `drust eval --cases cases.json --recordings run.jsonl [--json]`：全部通过退出码 0，否则 1；
+  每个 case 在临时目录里真跑一遍 loop、写真实会话日志，跑完删掉。
+- 没有网络也能跑，所以它可以进 CI；`manifest_hash` 用来确认"回放的是同一份 fixture"。
+
+### 2.15 沙箱：策略在 seam，强制在平台
+
+`drust-sandbox` 只定义"允许什么"和"怎么起一个受控的子进程"，不含任何 OS 调用：
+
+- `SandboxMode`：`read-only` / `workspace-write{root}` / `danger-full-access`（kebab-case，可直接写进事件）。
+- `Sandbox::{check_path, run}`：`run` 同步阻塞，调用方决定放不放 worker 线程；
+  失败一律返回 `SandboxError`，**绝不静默降级成不受限启动**。
+- `drust-sandbox-windows`：受限 token（DISABLE_MAX_PRIVILEGE | LUA_TOKEN | WRITE_RESTRICTED）
+  + 合成 workspace SID 的 ACL 授权 + `KILL_ON_JOB_CLOSE` 的 job object。
+  超时返回 `CommandOutput{timed_out:true, status:None}` 并保留已捕获输出。
+
+接入方式（三处，职责不重叠）：
+
+1. `AgentLoop::with_sandbox` 把 sandbox 放进每次工具调用的 `ToolContext`；
+   `ToolContext::sandbox()` 是工具唯一能看到的口子。
+2. `fs` 三个工具先 `check_path`（读用 Read、写用 Write）——**写新文件时查最近的存在祖先**，
+   否则不存在的路径一律被拒（`drust-sandbox` 的语义），这也是"不能在 workspace 外新建文件"的来源。
+3. `shell` 在有 sandbox 时改走 `Sandbox::run`（在 `spawn_blocking` 里，因为它是阻塞的），
+   按候选壳表逐个尝试；非零退出仍是 `is_error`，不是 loop 失败。
+
+默认是 `danger-full-access`，即与引入沙箱之前完全一致；CLI 用 `--sandbox read-only|workspace-write|danger-full-access`
+打开，`workspace-write` 的根取进程当前目录。实测（Windows 11，release 级代码路径）：
+`--sandbox workspace-write` 下 shell 往 `%USERPROFILE%` 写文件得到
+`Access to the path 'C:\Users\...' is denied.` + `exit code: 1`，往 cwd 写得到 `exit code: 0`。
+
 ## 3. 事件与关联
 
 - envelope：`seq / ts / run_id? / turn_id? / step_id? / trace_id?` + `type` + `data`。
@@ -202,18 +283,44 @@ trace 里的 `request_hash` 是对"system + 每条消息 + 工具名"逐行拼�
 headless 的 `base_tools` 是唯一的使用点：有 `--preset` 就用预设的工具集，否则用内置四件套。
 **预设加载先于 provider 构造**，所以 `--preset nope` 报的是"未知预设"而不是"缺少 API Key"。
 
+### 4.2 生命周期：清理是登记出来的，不是猜出来的
+
+`Ctx` 现在带作用域（`Scope`），插件的 `apply` 可以登记反向清理：
+
+```rust
+ctx.effect(move || { /* 撤销注册的东西 */ });
+```
+
+- `Kernel::dispose()` 按**注册顺序的逆序**执行全部清理，幂等；Kernel 被 drop 时同样触发。
+- `Scope` 句柄共享同一个内部状态，只有**最后一个句柄** drop 时才真正执行——
+  否则 `Ctx` 的每个克隆都会提前清理。
+- dispose 之后服务表清空（`Services::clear`），所以"卸载"之后 `ctx.require` 会如实报缺失。
+- `Kernel::plugin_schemas()` 是 `Plugin::schema()` 的第一个消费者：按执行顺序给出
+  `(id, JSON Schema)`，桌面设置页可以据此渲染表单，不用再手写一份 schema。
+- 粒度说明：一次 `build` 共用一个内核级 Scope，所以 `dispose` 是**整内核卸载**；
+  单插件热更需要 per-plugin Scope，暂未做（TODOS 里记着）。
+
 ## 5. 工具
 
 - `drust-tools` 只有 trait + registry：名字、描述、JSON Schema、`parallel_safe`、`requires_approval`。
-- 具体工具在 `drust-tools-builtin`（read_file / write_file / list_dir / shell）。
-- 工具返回 `ToolOutcome{content, is_error}`，loop 把它写成 `tool.result` 事件；
-  工具层永远不写日志。
+- 具体工具在 `drust-tools-builtin`，共十个：read_file / write_file / list_dir / shell /
+  working_directory / skill / memory / jobs，加上任务清单两件套 `todo_write` / `present`。
+  - `skill` 读 `<cwd>/.drust/skills/<name>/SKILL.md`（回退 `<cwd>/skills/...`），只读不执行；
+    `memory` 读写 `<cwd>/.drust/MEMORY.md`（append-only 追加，`parallel_safe = false`）。
+  - `jobs` 是**进程级**后台命令表（`OnceLock<Mutex<BTreeMap>>`）：start 立即返回 job id，
+    output 可 `wait_ms` 轮询，kill 置取消标志后由持有 child 的任务 `child.kill()`；
+    输出缓冲上限 256 KiB 且保留尾部。它不是事实来源——会话日志里只有 start/kill 的 tool.result。
+- 工具返回 `ToolOutcome{content, is_error, effects}`，loop 把它写成 `tool.result` 事件；
+  工具层永远不写日志。需要产生**状态事件**的工具（任务清单、交付物）不自己写盘，
+  而是返回 `ToolEffect{kind, data}`，由 loop 在 `tool.result` 落盘之后追加对应事件：
+  `todo.written` / `deliverable.presented`。这样"工具结果"与"状态变化"顺序固定、都可重放。
 
 ### 5.1 工具从哪来：三处，都不写日志
 
 `drust-headless::build_tools` 是唯一的装配点，顺序固定：
 
-1. **内置**：`drust-tools-builtin` 的 read_file / write_file / list_dir / shell（shell 声明需要确认）。
+1. **内置**：`drust-tools-builtin` 的十个工具（shell 与 jobs start 声明需要确认）；走 preset 时由
+   `tool-fs` / `tool-shell` / `tool-agent` 三个插件组分别注册，组可单独禁用。
 2. **MCP**（`config.mcp` 且 `<data_dir>/mcp.toml` 存在）：`drust-mcp` 拉起 stdio 服务器、
    握手、`tools/list`，每个上游工具适配成 `mcp__<server>__<tool>`（名字超 64 字符截断）。
 3. **子代理**（`config.subagents`）：`drust-team` 的 `subagent` 工具，**拿的是注册前的 registry 快照**，
@@ -227,7 +334,8 @@ headless 的 `base_tools` 是唯一的使用点：有 `--preset` 就用预设的
 |---|---|---|
 | M0 ✅ | core + session + tools + llm + agent + cli(headless)、run/resume | 真实模型两轮对话落盘（loopback llama.cpp），fold 一致，事件序与关联合规，`resume` 不重写历史 |
 | M1 完成 | 续跑 ✅、trace/usage ✅、compaction ✅、自动标题 ✅、审批策略 ✅、用量汇总 ✅、会话搜索 ✅、MCP ✅、子代理 ✅、bundle 装配 ✅ | 长会话自动压缩；traces 只存 hash/计数；崩溃后 `drust run --resume` 续跑；`drust usage` / `drust search` 可查 |
-| M2 完成 | Tauri 桌面 + 复用 dsh-ui-reference 组件 | 桌面端能流式显示、能取消（文本流也即时停）、能回放、能改名/删除/搜索会话、能看累计用量 |
+| M2 完成 | Tauri 桌面 + 复用 dsh-ui-reference 组件 | 桌面端能流式显示、能取消（文本流也即时停）、能回放、能改名/删除/搜索会话、能看累计用量、能审批、能看任务面板 |
+| M3 进行中 | 架构对齐（投影注册表 ✅、执行器 seam ✅、离线评测 ✅、提示词装配 ✅、生命周期 ✅、task.* 事件链 ✅、skill/memory/jobs 工具 ✅）、Windows 沙箱 ✅ | `drust eval` 可离线回放；沙箱拒绝时工具 fail-closed |
 
 ## 7. 数据目录
 
@@ -274,7 +382,8 @@ headless 的 `base_tools` 是唯一的使用点：有 `--preset` 就用预设的
   用 `Runtime.evaluate` 填输入框并点发送，用 `Page.captureScreenshot` 留证，
   最后打印每一步的 title/model/status/token 与 JS 侧全部 error。
   合成键鼠（`SendKeys` / `SetCursorPos`）打不进 WebView2，别再试了。
-- 截图留在 `apps/desktop/shots/`：boot / typed / running / done / settings 各一张。
+- 截图留在 `apps/desktop/shots/`：e2e 六场景（normal/abort/rename/search/settings/usage）
+  加审批允许/拒绝、设置开关、任务面板，均由 release 二进制采集。
 - **草稿会话不是会话**：新建会话在前端只是个 `draft-<ms>` 占位对象（`bridge.js` 的
   `draftSession`），真正的 `session-<uuid>` 要等第一轮提交时由 Rust 侧建出来。
   所以 `send()` 必须把 draft 当作"没有会话"，给 `turn_submit` 传 `sessionId: null`，

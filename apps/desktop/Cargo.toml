@@ -20,10 +20,12 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = "2"
+drust-agent = { path = "../../crates/drust-agent" }
 drust-core = { path = "../../crates/drust-core" }
 drust-session = { path = "../../crates/drust-session" }
 drust-headless = { path = "../../crates/drust-headless" }
 drust-telemetry = { path = "../../crates/drust-telemetry" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["sync"] }
+async-trait = "0.1"
+tokio = { version = "1", features = ["sync", "time"] }

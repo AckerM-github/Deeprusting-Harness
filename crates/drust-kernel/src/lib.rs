@@ -13,7 +13,7 @@ mod plugin;
 
 pub use bundle::{assemble, Assembly, Bundle, BundleEntry, Factory, Registry};
 pub use config::{merge_patch, ConfigLayers};
-pub use ctx::{Ctx, Services};
+pub use ctx::{Ctx, Scope, Services};
 pub use error::{BundleError, KernelError, Result};
 pub use kernel::{build, valid_plugin_id, Builder, Kernel};
 pub use plugin::{Mounted, Plugin};

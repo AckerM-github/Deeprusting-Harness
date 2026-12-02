@@ -17,7 +17,7 @@ enum Field {
 }
 
 /// What the settings dialog can change.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     /// OpenAI-compatible base URL.
@@ -28,6 +28,21 @@ pub struct Settings {
     pub api_key: Option<String>,
     /// System prompt for new turns.
     pub system: Option<String>,
+    /// Whether shell-ish tool calls need a confirmation in the window.
+    pub ask_shell: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            base_url: None,
+            model: None,
+            api_key: None,
+            system: None,
+            // Confirm before executing a command unless the user turns it off.
+            ask_shell: true,
+        }
+    }
 }
 
 impl Settings {
@@ -92,6 +107,7 @@ impl Settings {
             model,
             system: self.system.clone(),
             api_key_set: api_key.is_some_and(|key| !key.is_empty()),
+            ask_shell: self.ask_shell,
         }
     }
 
@@ -140,5 +156,7 @@ pub struct SettingsView {
     pub system: Option<String>,
     /// Whether a key is available. The key itself is never sent to the window.
     pub api_key_set: bool,
+    /// Whether tool calls must be confirmed in the window first.
+    pub ask_shell: bool,
 }
 

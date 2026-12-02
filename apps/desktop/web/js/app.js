@@ -17,6 +17,9 @@
   var lastSettings = null;
   var confirmAction = null;
   var committingRename = false;
+  var taskPanelOpen = true;
+  var approvalQueue = [];
+  var activeApproval = null;
 
   function messageOf(err) {
     if (!err) return '未知错误';
@@ -197,6 +200,61 @@
     }
   }
 
+  /* ----------------------------------------------------------- approval -- */
+
+  /* A shell tool call is blocked in Rust until this window answers. Requests
+   * are serialized: the backend can emit several at once, but the user should
+   * only ever face one dialog. Every exit path (allow, deny, close, backdrop,
+   * Escape) resolves exactly once; anything unanswered is refused by the
+   * backend timeout, which keeps the whole flow fail-closed. */
+  function showNextApproval() {
+    activeApproval = approvalQueue.length ? approvalQueue.shift() : null;
+    if (!activeApproval) return;
+    DR.render.fillApproval(activeApproval);
+    openModal(refs.approvalDialog);
+    /* showModal() focuses the first focusable child, which is the close button;
+     * focus the deny button instead so Enter is also fail-closed. */
+    if (refs.approvalDeny) refs.approvalDeny.focus();
+  }
+
+  function handleApprovalRequest(payload) {
+    if (!payload || !payload.approvalId) return;
+    approvalQueue.push(payload);
+    if (!activeApproval) showNextApproval();
+  }
+
+  function resolveApproval(allowed) {
+    var request = activeApproval;
+    activeApproval = null;
+    closeModal(refs.approvalDialog);
+    if (request) {
+      bridge
+        .decideApproval(request.approvalId, allowed)
+        .then(function (found) {
+          if (!found) DR.render.toast('确认已超时，调用按拒绝处理', 'warn');
+        })
+        .catch(function (err) {
+          DR.render.toast('确认失败：' + messageOf(err), 'error');
+        });
+    }
+    showNextApproval();
+  }
+
+  /* --------------------------------------------------------- task panel -- */
+
+  function applyTaskPanelOpen() {
+    refs.taskPanel.dataset.open = taskPanelOpen ? 'true' : 'false';
+    refs.taskPanelToggle.setAttribute('aria-expanded', taskPanelOpen ? 'true' : 'false');
+  }
+
+  function bindTaskPanel() {
+    refs.taskPanelToggle.addEventListener('click', function () {
+      taskPanelOpen = !taskPanelOpen;
+      applyTaskPanelOpen();
+    });
+    applyTaskPanelOpen();
+  }
+
   function cancelRename() {
     store.dispatch({ type: 'ui/rename', id: null });
   }
@@ -276,6 +334,30 @@
     }
   }
 
+  /* The task panel reads the projections block of session_load. Re-read just
+   * that block after a turn so newly created todos / deliverables show up
+   * without reloading the transcript (and possibly racing the live turn).
+   * Call it only once the turn resolved: the first turn of a new window adopts
+   * the real session id in .then(), and a draft id cannot be loaded. */
+  function refreshProjections() {
+    var current = store.get().session;
+    if (!current || current.draft) return;
+    var id = current.id;
+    global.setTimeout(function () {
+      var live = store.get().session;
+      if (!live || live.id !== id) return;
+      bridge
+        .sessionLoad(id)
+        .then(function (load) {
+          var now = store.get().session;
+          if (load && load.id === id && now && now.id === id) {
+            store.dispatch({ type: 'session/projections', load: load });
+          }
+        })
+        .catch(function () {});
+    }, 200);
+  }
+
   function handleTurnEvent(event) {
     if (!event || typeof event.type !== 'string') return;
     store.dispatch({ type: 'run/event', event: event });
@@ -326,6 +408,7 @@
         settled = true;
         adoptRunResult(result);
         refreshSessions();
+        refreshProjections();
       })
       .catch(function (err) {
         if (settled) return;
@@ -575,6 +658,10 @@
     if (!(prev.modelFromEnv && model === (prev.model || ''))) patch.model = model;
     if (system !== (prev.system || '')) patch.system = system;
     if (apiKey) patch.apiKey = apiKey;
+    /* askShell defaults to on, so compare against the default rather than an
+     * undefined field to avoid pinning it on every save. */
+    var askShell = !!refs.setAskShellInput.checked;
+    if (askShell !== (prev.askShell !== false)) patch.askShell = askShell;
     return patch;
   }
 
@@ -652,6 +739,36 @@
       });
     }
 
+    refs.setAskShellInput.addEventListener('change', function () {
+      var on = refs.setAskShellInput.checked;
+      refs.setAskShellCheck.dataset.on = on ? 'true' : 'false';
+      refs.setAskShellValue.textContent = on ? '开启' : '关闭';
+    });
+
+    refs.approvalAllow.addEventListener('click', function () {
+      resolveApproval(true);
+    });
+
+    refs.approvalDeny.addEventListener('click', function () {
+      resolveApproval(false);
+    });
+
+    refs.approvalClose.addEventListener('click', function () {
+      resolveApproval(false);
+    });
+
+    refs.approvalDialog.addEventListener('click', function (event) {
+      if (event.target !== refs.approvalDialog) return;
+      resolveApproval(false);
+    });
+
+    /* Escape inside a modal dialog fires "cancel"; treat it as deny like the
+     * explicit button, never as "no answer". */
+    refs.approvalDialog.addEventListener('cancel', function (event) {
+      event.preventDefault();
+      resolveApproval(false);
+    });
+
     refs.errorBarClose.addEventListener('click', function () {
       store.dispatch({ type: 'error/dismiss' });
     });
@@ -675,6 +792,10 @@
       }
       if (event.key === 'Escape') {
         if (refs.confirmDialog.open || refs.settingsDialog.open) return;
+        if (refs.approvalDialog && refs.approvalDialog.open) {
+          /* The dialog's own "cancel" listener turns this into a deny. */
+          return;
+        }
         if (store.get().renaming) {
           event.preventDefault();
           cancelRename();
@@ -722,9 +843,14 @@
     bindSidebar();
     bindHero();
     bindSettings();
+    bindTaskPanel();
     bindShortcuts();
     DR.render.autoGrow(input);
     DR.render.touchComposer(store.get());
+
+    /* Subscribe before the first session loads so an early approval request
+     * cannot be dropped while boot is still awaiting settings. */
+    bridge.onApprovalRequested(handleApprovalRequest);
 
     Promise.all([
       bridge.settingsGet().catch(function () {

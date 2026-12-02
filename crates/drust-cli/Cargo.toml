@@ -18,6 +18,9 @@ tracing-subscriber.workspace = true
 drust-headless = { path = "../drust-headless" }
 drust-telemetry = { path = "../drust-telemetry" }
 drust-presets = { path = "../drust-presets" }
+drust-eval = { path = "../drust-eval" }
+drust-llm = { path = "../drust-llm" }
+drust-tools-builtin = { path = "../drust-tools-builtin" }
 
 [dev-dependencies]
 tempfile.workspace = true

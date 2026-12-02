@@ -10,6 +10,7 @@ drust-core = { path = "../drust-core" }
 drust-session = { path = "../drust-session" }
 drust-llm = { path = "../drust-llm" }
 drust-tools = { path = "../drust-tools" }
+drust-sandbox = { path = "../drust-sandbox" }
 serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true

@@ -187,6 +187,7 @@
       errorBar: null,
       collapsed: false,
       lastUsage: null,
+      projections: {},
       renaming: null,
       searchQuery: '',
       searchLoading: false,
@@ -497,6 +498,7 @@
             draft: !!load.draft
           },
           blocks: blocksFrom(load.messages, load.compactions),
+          projections: load.projections || {},
           sessionLoaded: true,
           run: null,
           status: 'idle',
@@ -516,12 +518,18 @@
             draft: true
           },
           blocks: [],
+          projections: {},
           sessionLoaded: true,
           run: null,
           status: 'idle',
           errorBar: null
         });
       }
+
+      case 'session/projections':
+        return withState(state, {
+          projections: (action.load && action.load.projections) || {}
+        });
 
       case 'session/title':
         if (!state.session) return state;

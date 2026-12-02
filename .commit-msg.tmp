@@ -1,0 +1,24 @@
+arch: 对齐 deeppyro / DSH 的投影、执行器、生命周期、沙箱
+
+按 m02200 的拍板（投影上注册表、现在抽 executor、本轮动 Windows 沙箱）把
+docs/ALIGNMENT.md 的 P0/P1/P2 全部落地：
+
+- drust-projection：Projection{key,version,project} + Registry，内置八个投影
+  （transcript/todos/approvals/deliverables/session/goal/planMode/tasks），
+  SessionViewDto.projections 给整值快照。
+- drust-agent::executor：ToolExecutor seam + NativeExecutor（分批/并行/超时/截断），
+  runner 只留状态机；幂等键与崩溃后对账，resume 不重复执行、不绕过审批。
+- 审批：Ask 接桌面弹框（TauriApprover + approval-requested + approval_decide），
+  Esc/超时/前端丢失一律拒绝（fail-closed）。
+- 生命周期：Ctx/Scope 的 effect 逆序清理与 Kernel::dispose，plugin_schemas() 可消费。
+- 压缩改为按预算选段（select_range_by_budget）；提示词装配（drust-prompt）。
+- 离线评测 drust-eval + drust eval 子命令。
+- drust-sandbox / drust-sandbox-windows：受限 token + 合成 workspace SID + Job Object，
+  接进 fs/shell 与 ToolContext；--sandbox 实测能挡住越界写入。
+- 事件补 task.state/handoff/handoff.result（共 30 个），子代理写终态 task.state。
+- 工具补到十个：working_directory/skill/memory/jobs/todo_write/present 等，
+  ToolEffect 让工具产生状态事件而不自己写日志。
+- 桌面：任务面板（todo 三态 + 交付文件）、审批弹框、设置开关、capabilities ACL。
+
+门禁：cargo test --workspace --offline（50 suites 全绿）、clippy -D warnings、fmt --check；
+desktop release 构建通过，e2e 六场景 + 审批允许/拒绝 + 任务面板均由 release 二进制验证。

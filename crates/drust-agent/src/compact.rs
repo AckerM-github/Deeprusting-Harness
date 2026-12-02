@@ -1,12 +1,15 @@
 //! Compaction: replacing an old stretch of the transcript with a summary.
 //!
 //! The decision half of this module is pure: [`select_range`] says which
-//! messages a summary may replace, and [`compaction_id`] derives the id the
-//! log will record. The execution half, [`compact`], asks the same provider for
-//! one tool-free summarisation call and returns a ready-to-append value. Nothing
+//! messages a summary may replace, [`select_range_by_budget`] narrows that
+//! choice to a target size, [`estimate_tokens`] is the one message-only
+//! estimator both use, and [`compaction_id`] derives the id the log will
+//! record. The execution half, [`compact`], asks the same provider for one
+//! tool-free summarisation call and returns a ready-to-append value. Nothing
 //! here writes to the log; the loop only records the event after the summary
 //! text actually arrived, so a failed summarisation leaves no trace.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -14,10 +17,16 @@ use sha2::{Digest, Sha256};
 
 use drust_core::{now_ms, Message, MessageId, MessageSource, Role};
 use drust_llm::{LlmError, LlmProvider, ModelRequest};
-use drust_tools::ToolSpecView;
 
-use crate::context::estimate_tokens;
 use crate::error::{AgentError, Result};
+
+/// Tokens set aside for the summary message when a block is chosen by budget.
+///
+/// The post-compaction request is the retained tail plus one summary whose
+/// real size is only known after the provider replies. A generous constant
+/// keeps the selection from over-compacting just because the summary happened
+/// to come back long.
+pub const SUMMARY_RESERVE_TOKENS: u64 = 512;
 
 /// When to compact, and how much of the transcript to keep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +38,11 @@ pub struct CompactionPolicy {
     pub keep_recent: usize,
     /// A block is only worth a summary at this size or larger.
     pub min_messages: usize,
+    /// Desired size of the request after compaction, summary included.
+    ///
+    /// `None` keeps the message-count-only behaviour of [`select_range`];
+    /// `Some` opts into [`select_range_by_budget`].
+    pub target_tokens: Option<u64>,
 }
 
 impl Default for CompactionPolicy {
@@ -37,6 +51,7 @@ impl Default for CompactionPolicy {
             threshold_tokens: 6000,
             keep_recent: 6,
             min_messages: 4,
+            target_tokens: None,
         }
     }
 }
@@ -46,6 +61,17 @@ impl CompactionPolicy {
     pub fn is_disabled(&self) -> bool {
         self.threshold_tokens == 0
     }
+}
+
+/// Rough token estimate for a message list: four characters per token, 256
+/// tokens per image, and four tokens of per-message framing.
+///
+/// This is the message-only view of the crate's one estimator:
+/// [`crate::context::estimate_tokens`] applies the same rule and adds tool and
+/// system-prompt overhead. Selection and the recorded summary size both use it
+/// so the loop never compares two different estimates.
+pub fn estimate_tokens(messages: &[Message]) -> u64 {
+    crate::context::estimate_tokens(messages, &[], None)
 }
 
 /// The contiguous block a summary would replace, as a half-open range.
@@ -58,6 +84,9 @@ impl CompactionPolicy {
 /// that answer it must stay together. If the boundary would fall between such
 /// an assistant message and its following tool message, the boundary moves
 /// earlier, giving up one more message rather than producing a dangling pair.
+///
+/// This is the count-based boundary. [`select_range_by_budget`] narrows it
+/// further when a target size is configured.
 pub fn select_range(messages: &[Message], policy: &CompactionPolicy) -> Option<(usize, usize)> {
     if policy.is_disabled() {
         return None;
@@ -77,6 +106,87 @@ pub fn select_range(messages: &[Message], policy: &CompactionPolicy) -> Option<(
     }
     if end == 0 {
         return None;
+    }
+    Some((0, end))
+}
+
+/// Tool-pair safety for every cut position in `messages`.
+///
+/// `safe[i]` describes the cut immediately before `messages[i]`, so the
+/// returned vector has `messages.len() + 1` entries and the last one is the
+/// cut after the final message. A cut is safe when every tool call opened
+/// before it has already been answered and when the message right after the cut
+/// is not a tool result: a summary range may begin neither inside nor on a
+/// dangling tool exchange.
+fn tool_safe_cuts(messages: &[Message]) -> Vec<bool> {
+    let mut safe = Vec::with_capacity(messages.len() + 1);
+    let mut open: HashSet<&str> = HashSet::new();
+    for (index, message) in messages.iter().enumerate() {
+        safe.push(open.is_empty() && (index == 0 || message.role != Role::Tool));
+        for (id, _, _) in message.tool_calls() {
+            open.insert(id);
+        }
+        if message.role == Role::Tool {
+            if let Some(call_id) = message.tool_call_id.as_deref() {
+                open.remove(call_id);
+            }
+        }
+    }
+    safe.push(open.is_empty());
+    safe
+}
+
+/// Select the oldest block by token budget instead of by message count.
+///
+/// The block still starts at the oldest message and keeps every cut safe: it
+/// never splits a tool call from its result and never ends past the boundary
+/// [`select_range`] allows, so the newest `keep_recent` messages stay
+/// verbatim. Among the allowed cuts the function picks the one whose estimate
+/// for the retained tail plus [`SUMMARY_RESERVE_TOKENS`] is closest to
+/// `policy.target_tokens`; on a tie it prefers the larger prefix, i.e. the
+/// cut that compacts more.
+///
+/// With `target_tokens = None` the result is exactly [`select_range`]. If the
+/// target sits outside the estimates the allowed cuts can produce, no cut can
+/// approach it and the count-based [`select_range`] is returned unchanged.
+pub fn select_range_by_budget(
+    messages: &[Message],
+    policy: &CompactionPolicy,
+) -> Option<(usize, usize)> {
+    let Some(target) = policy.target_tokens else {
+        return select_range(messages, policy);
+    };
+    let (_, legacy_end) = select_range(messages, policy)?;
+    let cuts = tool_safe_cuts(messages);
+    let first = policy.min_messages.max(1);
+    let mut best: Option<(u64, usize)> = None;
+    let mut cheapest = u64::MAX;
+    let mut dearest = 0u64;
+    for end in first..=legacy_end {
+        if !cuts[end] {
+            continue;
+        }
+        let retained = estimate_tokens(&messages[end..]).saturating_add(SUMMARY_RESERVE_TOKENS);
+        cheapest = cheapest.min(retained);
+        dearest = dearest.max(retained);
+        let distance = retained.abs_diff(target);
+        let better = match best {
+            None => true,
+            Some((best_distance, best_end)) => {
+                distance < best_distance || (distance == best_distance && end > best_end)
+            }
+        };
+        if better {
+            best = Some((distance, end));
+        }
+    }
+    let Some((_, end)) = best else {
+        return select_range(messages, policy);
+    };
+    // Outside the achievable range every cut misses by at least as much as the
+    // nearest endpoint, so there is nothing to approximate: use the legacy cut.
+    if target < cheapest || target > dearest {
+        return select_range(messages, policy);
     }
     Some((0, end))
 }
@@ -166,8 +276,7 @@ pub(crate) async fn compact(
             compaction_id: id.clone(),
         },
     );
-    let summary_tokens =
-        estimate_tokens(std::slice::from_ref(&message), &[] as &[ToolSpecView], None);
+    let summary_tokens = estimate_tokens(std::slice::from_ref(&message));
     Ok(Some(Compaction {
         compaction_id: id,
         covers: covered.iter().map(|message| message.id.clone()).collect(),
@@ -194,11 +303,31 @@ mod tests {
             .collect()
     }
 
+    fn sized_users(count: usize, chars: usize) -> Vec<Message> {
+        (0..count)
+            .map(|index| {
+                Message::user(
+                    "x".repeat(chars),
+                    1_700_000_000_000 + index as i64,
+                    MessageSource::User,
+                )
+            })
+            .collect()
+    }
+
     fn policy() -> CompactionPolicy {
         CompactionPolicy {
             threshold_tokens: 100,
             keep_recent: 2,
             min_messages: 2,
+            target_tokens: None,
+        }
+    }
+
+    fn budget_policy(target: u64) -> CompactionPolicy {
+        CompactionPolicy {
+            target_tokens: Some(target),
+            ..policy()
         }
     }
 
@@ -208,6 +337,7 @@ mod tests {
         assert_eq!(policy.threshold_tokens, 6000);
         assert_eq!(policy.keep_recent, 6);
         assert_eq!(policy.min_messages, 4);
+        assert_eq!(policy.target_tokens, None);
         assert!(!policy.is_disabled());
         assert!(CompactionPolicy {
             threshold_tokens: 0,
@@ -235,6 +365,7 @@ mod tests {
             threshold_tokens: 0,
             keep_recent: 0,
             min_messages: 0,
+            target_tokens: None,
         };
         assert_eq!(select_range(&users(10), &policy), None);
     }
@@ -245,6 +376,7 @@ mod tests {
             threshold_tokens: 100,
             keep_recent: 2,
             min_messages: 2,
+            target_tokens: None,
         };
         let call = drust_core::CallId::new();
         let mut messages = users(2);
@@ -278,6 +410,7 @@ mod tests {
             threshold_tokens: 100,
             keep_recent: 2,
             min_messages: 2,
+            target_tokens: None,
         };
         let call = drust_core::CallId::new();
         let mut messages = users(2);
@@ -312,5 +445,152 @@ mod tests {
             .chars()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
         assert_ne!(id, compaction_id("session-2", &first, &last));
+    }
+
+    #[test]
+    fn estimate_tokens_matches_the_shared_rule() {
+        let text = Message::user("x".repeat(400), 0, MessageSource::User);
+        assert_eq!(estimate_tokens(std::slice::from_ref(&text)), 4 + 100);
+        let image = Message {
+            id: MessageId::new(),
+            role: Role::User,
+            content: vec![Part::Image {
+                attachment: "sha256:00".to_string(),
+                media_type: drust_core::MediaType::Png,
+            }],
+            created_at: 0,
+            tool_call_id: None,
+            is_error: false,
+            source: MessageSource::User,
+        };
+        assert_eq!(estimate_tokens(std::slice::from_ref(&image)), 4 + 256);
+        assert_eq!(estimate_tokens(&[text, image]), 4 + 100 + 4 + 256);
+        assert_eq!(estimate_tokens(&[]), 0);
+    }
+
+    #[test]
+    fn a_none_target_keeps_the_legacy_selection() {
+        for count in 0..12 {
+            for keep_recent in 0..4 {
+                let mut policy = policy();
+                policy.keep_recent = keep_recent;
+                let messages = users(count);
+                assert_eq!(
+                    select_range_by_budget(&messages, &policy),
+                    select_range(&messages, &policy),
+                    "count={count} keep_recent={keep_recent}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_relaxed_budget_compacts_less() {
+        // Every message estimates to 4 + 400 / 4 = 104 tokens, the reserve is
+        // 512, so cuts 2..=8 retain between 1344 and 720 tokens.
+        let messages = sized_users(10, 400);
+        let relaxed = select_range_by_budget(&messages, &budget_policy(1200));
+        let tight = select_range_by_budget(&messages, &budget_policy(750));
+        // Nearest to 1200 is cut 3 (1240); nearest to 750 is cut 8 (720).
+        assert_eq!(relaxed, Some((0, 3)));
+        assert_eq!(tight, Some((0, 8)));
+    }
+
+    #[test]
+    fn a_tight_budget_compacts_more() {
+        let messages = sized_users(10, 400);
+        let relaxed = select_range_by_budget(&messages, &budget_policy(1200)).expect("relaxed");
+        let tight = select_range_by_budget(&messages, &budget_policy(750)).expect("tight");
+        assert!(
+            tight.1 > relaxed.1,
+            "tight budget kept {} messages, relaxed kept {}",
+            messages.len() - tight.1,
+            messages.len() - relaxed.1
+        );
+    }
+
+    #[test]
+    fn budget_selection_never_splits_a_tool_pair() {
+        let policy = budget_policy(824);
+        let call = drust_core::CallId::new();
+        let mut messages = sized_users(2, 400);
+        messages.push(Message::assistant(
+            vec![Part::ToolCall {
+                id: call.as_str().to_string(),
+                name: "echo".to_string(),
+                arguments: "{}".to_string(),
+            }],
+            1_700_000_000_010,
+            MessageSource::model("p", "m"),
+        ));
+        messages.push(Message::tool_result(
+            call.as_str(),
+            "x".repeat(400),
+            false,
+            1_700_000_000_011,
+        ));
+        messages.extend(sized_users(2, 400));
+        // len 6, keep 1 => the legacy boundary is 5. The cut before index 3
+        // would split the call from its result and its estimate (830) is only
+        // 6 tokens from the target, so the selection must step back to index 2.
+        let cuts = tool_safe_cuts(&messages);
+        assert!(!cuts[3], "the call/result cut must be unsafe");
+        assert_eq!(select_range_by_budget(&messages, &policy), Some((0, 2)));
+    }
+
+    #[test]
+    fn an_equidistant_budget_prefers_the_larger_prefix() {
+        // Every message estimates to 4 + 32 / 4 = 12 tokens.
+        let messages = sized_users(10, 32);
+        // Retained estimates: cut 2 -> 608, cut 3 -> 596; both are 6 from 602.
+        assert_eq!(
+            select_range_by_budget(&messages, &budget_policy(602)),
+            Some((0, 3))
+        );
+    }
+
+    #[test]
+    fn an_unreachable_target_falls_back_to_the_legacy_range() {
+        let messages = sized_users(10, 400);
+        let legacy = select_range(&messages, &policy()).expect("legacy range");
+        assert_eq!(
+            select_range_by_budget(&messages, &budget_policy(1)),
+            Some(legacy)
+        );
+        assert_eq!(
+            select_range_by_budget(&messages, &budget_policy(100_000)),
+            Some(legacy)
+        );
+    }
+
+    #[test]
+    fn budget_selection_stays_inside_the_legacy_boundary() {
+        let messages = sized_users(10, 400);
+        let legacy = select_range(&messages, &policy()).expect("legacy range");
+        for target in (0..=2_000).step_by(13) {
+            let selected =
+                select_range_by_budget(&messages, &budget_policy(target)).expect("selection");
+            assert_eq!(selected.0, 0);
+            assert!(selected.1 >= 1);
+            assert!(
+                selected.1 <= legacy.1,
+                "target {target} selected {selected:?} past the legacy boundary"
+            );
+        }
+    }
+
+    #[test]
+    fn a_zero_threshold_disables_budget_selection() {
+        let mut policy = budget_policy(700);
+        policy.threshold_tokens = 0;
+        assert_eq!(select_range_by_budget(&sized_users(10, 400), &policy), None);
+    }
+
+    #[test]
+    fn empty_and_single_message_lists_select_nothing() {
+        let budget = budget_policy(700);
+        assert_eq!(select_range_by_budget(&[], &budget), None);
+        assert_eq!(select_range_by_budget(&users(1), &budget), None);
+        assert_eq!(select_range_by_budget(&users(1), &policy()), None);
     }
 }

@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -9,6 +10,7 @@ use drust_headless::{
     list_sessions, resume_turn, run_turn, search_session, search_sessions, ApprovalMode,
     CompactionPolicy, HeadlessConfig, HeadlessError, OutputMode, RunStatus, TurnOutcome,
 };
+use drust_llm::LlmProvider;
 use drust_telemetry::UsageSummary;
 
 #[derive(Parser)]
@@ -46,6 +48,9 @@ struct Cli {
     /// Message count below which compaction is never attempted.
     #[arg(long, global = true, value_name = "N", default_value_t = 4)]
     compact_min_messages: usize,
+    /// Aim the retained context at this many tokens; unset keeps the count-based cut.
+    #[arg(long, global = true, value_name = "N")]
+    compact_target: Option<u64>,
     /// Let the model name a new session once its first turn ends.
     #[arg(long, global = true)]
     auto_title: bool,
@@ -61,6 +66,9 @@ struct Cli {
     /// Assemble the tool set from a preset instead of the built-in registry.
     #[arg(long, global = true, value_name = "NAME")]
     preset: Option<String>,
+    /// Confine every tool call with the OS sandbox.
+    #[arg(long, global = true, value_enum, default_value_t = Sandbox::DangerFullAccess)]
+    sandbox: Sandbox,
     #[command(subcommand)]
     command: Command,
 }
@@ -102,6 +110,18 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Replay recorded model replies against expectations, offline.
+    Eval {
+        /// JSON file holding an array of cases.
+        #[arg(long, value_name = "FILE")]
+        cases: std::path::PathBuf,
+        /// JSONL file holding one recorded reply per line.
+        #[arg(long, value_name = "FILE")]
+        recordings: std::path::PathBuf,
+        /// Emit the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Search message text across sessions.
     Search {
         /// Words to look for; joined with spaces.
@@ -127,6 +147,16 @@ enum Mode {
     Json,
     /// No progress output.
     Quiet,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
+enum Sandbox {
+    /// Read anywhere, write nowhere.
+    ReadOnly,
+    /// Read anywhere, write only below the working directory.
+    WorkspaceWrite,
+    /// No confinement; the default.
+    DangerFullAccess,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
@@ -190,10 +220,18 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
     config.subagents = !cli.no_subagents;
     config.mcp = !cli.no_mcp;
     config.preset = cli.preset.clone();
+    config.sandbox = match cli.sandbox {
+        Sandbox::ReadOnly => drust_headless::SandboxMode::ReadOnly,
+        Sandbox::WorkspaceWrite => drust_headless::SandboxMode::WorkspaceWrite {
+            root: std::env::current_dir()?,
+        },
+        Sandbox::DangerFullAccess => drust_headless::SandboxMode::DangerFullAccess,
+    };
     config.compaction = Some(CompactionPolicy {
         threshold_tokens: cli.compact_threshold,
         keep_recent: cli.compact_keep_recent,
         min_messages: cli.compact_min_messages,
+        target_tokens: cli.compact_target,
     });
 
     match cli.command {
@@ -264,6 +302,68 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
             }
             print_usage(&summary);
             Ok(ExitCode::SUCCESS)
+        }
+        Command::Eval {
+            cases,
+            recordings,
+            json,
+        } => {
+            let json = json || cli.mode == Mode::Json;
+            let cases_text = std::fs::read_to_string(&cases).map_err(|err| {
+                HeadlessError::BadUsage(format!("could not read {}: {err}", cases.display()))
+            })?;
+            let cases: Vec<drust_eval::Case> =
+                serde_json::from_str(&cases_text).map_err(|err| {
+                    HeadlessError::BadUsage(format!(
+                        "{} is not a case list: {err}",
+                        cases.display()
+                    ))
+                })?;
+            let recordings_text = std::fs::read_to_string(&recordings).map_err(|err| {
+                HeadlessError::BadUsage(format!("could not read {}: {err}", recordings.display()))
+            })?;
+            drust_eval::ReplayProvider::from_jsonl_str(&recordings_text)
+                .map_err(|err| HeadlessError::BadUsage(format!("bad recordings: {err}")))?;
+            let report = drust_eval::run_suite(
+                &cases,
+                || {
+                    Arc::new(
+                        drust_eval::ReplayProvider::from_jsonl_str(&recordings_text)
+                            .expect("recordings were validated before the suite ran"),
+                    ) as Arc<dyn LlmProvider>
+                },
+                drust_tools_builtin::builtin_registry().map_err(|err| {
+                    HeadlessError::BadUsage(format!("could not build the built-in tools: {err}"))
+                })?,
+            )
+            .await;
+            if json {
+                println!(
+                    "{}",
+                    report.to_json_pretty().unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                for outcome in &report.cases {
+                    println!(
+                        "{}  {}  steps={} tools={} tokens={}/{}",
+                        if outcome.passed { "ok  " } else { "FAIL" },
+                        outcome.name,
+                        outcome.steps,
+                        outcome.tool_calls,
+                        outcome.input_tokens,
+                        outcome.output_tokens
+                    );
+                    for failure in &outcome.failures {
+                        println!("      {failure}");
+                    }
+                }
+                eprintln!("{}/{} case(s) passed", report.passed, report.total);
+            }
+            Ok(if report.failed == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
         }
         Command::Search {
             query,

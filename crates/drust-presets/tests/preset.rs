@@ -28,10 +28,21 @@ fn standard_registers_every_builtin_tool() {
     let preset = load_standard(None);
     assert_eq!(
         names(&preset.tools()),
-        ["list_dir", "read_file", "shell", "write_file"]
+        [
+            "jobs",
+            "list_dir",
+            "memory",
+            "present",
+            "read_file",
+            "shell",
+            "skill",
+            "todo_write",
+            "working_directory",
+            "write_file"
+        ]
     );
     // The standard preset asks for the shell to run ahead of the file tools.
-    assert_eq!(preset.ids(), ["tool-shell", "tool-fs"]);
+    assert_eq!(preset.ids(), ["tool-shell", "tool-fs", "tool-agent"]);
 }
 
 #[test]
@@ -43,7 +54,18 @@ fn standard_tool_specs_have_schemas_and_a_stable_order() {
             .iter()
             .map(|spec| spec.name.as_str())
             .collect::<Vec<_>>(),
-        ["list_dir", "read_file", "shell", "write_file"]
+        [
+            "jobs",
+            "list_dir",
+            "memory",
+            "present",
+            "read_file",
+            "shell",
+            "skill",
+            "todo_write",
+            "working_directory",
+            "write_file"
+        ]
     );
     for spec in &specs {
         assert!(
@@ -110,7 +132,7 @@ enabled = false
     );
     assert!(tools.contains(&"read_file".to_string()));
     // The row itself survives so ordering hints stay addressable.
-    assert_eq!(preset.ids(), ["tool-shell", "tool-fs"]);
+    assert_eq!(preset.ids(), ["tool-shell", "tool-fs", "tool-agent"]);
 }
 
 #[test]
@@ -359,7 +381,7 @@ critical = true
 #[test]
 fn factory_registry_exposes_the_builtin_factories() {
     let registry = factory_registry();
-    for name in ["fs", "shell", "noop"] {
+    for name in ["agent", "fs", "shell", "noop"] {
         assert!(registry.contains(name), "missing factory {name}");
     }
 }
@@ -375,7 +397,7 @@ fn builtin_presets_are_parseable_bundles() {
             .iter()
             .map(|entry| entry.id.as_str())
             .collect::<Vec<_>>(),
-        ["tool-fs", "tool-shell"]
+        ["tool-fs", "tool-agent", "tool-shell"]
     );
     let minimal = drust_kernel::Bundle::parse(include_str!("../../../presets/minimal.toml"))
         .expect("minimal.toml parses as a bundle");

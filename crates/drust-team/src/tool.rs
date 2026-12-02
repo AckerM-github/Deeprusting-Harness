@@ -5,6 +5,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use drust_agent::BudgetLimits;
+use drust_session::RunStatus;
 use drust_tools::{Result, Tool, ToolContext, ToolError, ToolOutcome};
 
 use crate::{ParentInfo, SubagentHost, SubagentSpec};
@@ -23,6 +24,37 @@ impl SubagentTool {
     pub(crate) fn new(host: Arc<SubagentHost>, parent: ParentInfo) -> Self {
         Self { host, parent }
     }
+}
+
+/// The `task.state` status a finished child run reports.
+fn task_status(status: RunStatus) -> &'static str {
+    match status {
+        RunStatus::Running => "running",
+        RunStatus::Completed => "completed",
+        RunStatus::Failed => "failed",
+        RunStatus::Cancelled => "cancelled",
+    }
+}
+
+/// Collapse whitespace and keep at most `limit` characters.
+///
+/// Returns `None` for text that is blank after collapsing.
+fn summarize(text: &str, limit: usize) -> Option<String> {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    Some(collapsed.chars().take(limit).collect())
+}
+
+/// Build the `task.state` effect the runner turns into a `task.state` event.
+fn task_state_effect(task_id: &str, status: &str, title: String, detail: Option<String>) -> Value {
+    json!({
+        "task_id": task_id,
+        "status": status,
+        "title": title,
+        "detail": detail,
+    })
 }
 
 #[async_trait::async_trait]
@@ -72,21 +104,48 @@ impl Tool for SubagentTool {
         };
 
         let (session_id, result) = self.host.spawn(&self.parent, spec).await;
+        let title = summarize(prompt, 40).unwrap_or_default();
         match result {
             Ok(outcome) => {
+                // Only the terminal state is visible here: the tool call is a
+                // single round trip, so there is no separate "started" effect.
+                let task_id = session_id
+                    .as_ref()
+                    .map(|id| id.as_str().to_string())
+                    .unwrap_or_else(|| outcome.session_id.as_str().to_string());
+                let effect = task_state_effect(
+                    &task_id,
+                    task_status(outcome.status),
+                    title,
+                    summarize(&outcome.text, 200),
+                );
                 let text = if outcome.text.is_empty() {
                     "(the subagent produced no text)".to_string()
                 } else {
                     outcome.text
                 };
-                Ok(ToolOutcome::ok(text))
+                Ok(ToolOutcome::ok(text).with_effect("task.state", effect))
             }
             Err(err) => {
-                let content = match session_id {
+                let content = match &session_id {
                     Some(id) => format!("subagent failed (session {id}): {err}"),
                     None => format!("subagent failed: {err}"),
                 };
-                Ok(ToolOutcome::error(content))
+                let outcome = ToolOutcome::error(content);
+                // A child session was created, so the task panel can show the
+                // failure; a spawn that never started has no task to report.
+                match &session_id {
+                    Some(id) => Ok(outcome.with_effect(
+                        "task.state",
+                        task_state_effect(
+                            id.as_str(),
+                            "failed",
+                            title,
+                            summarize(&err.to_string(), 200),
+                        ),
+                    )),
+                    None => Ok(outcome),
+                }
             }
         }
     }

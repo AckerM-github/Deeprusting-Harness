@@ -9,6 +9,7 @@ use serde_json::json;
 
 use drust_core::{now_ms, SessionId};
 use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest};
+use drust_session::event::TaskStateData;
 use drust_session::paths::session_file;
 use drust_session::{
     read_session, EventKind, FinishReason, Origin, RunStatus, SessionHeader, SessionWriter,
@@ -219,6 +220,55 @@ async fn subagent_tool_returns_child_text_as_a_successful_outcome() {
         .expect("tool call");
     assert!(!outcome.is_error);
     assert_eq!(outcome.content, "tool text");
+}
+
+#[tokio::test]
+async fn subagent_tool_emits_a_terminal_task_state_effect() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (parent, _parent_writer) = new_parent(dir.path());
+    let host = new_host(
+        dir.path(),
+        Arc::new(Scripted::new(vec![reply("effect text")])),
+    );
+    let tool = host.tool(parent.clone());
+
+    let outcome = tool
+        .call(
+            json!({"prompt": "explore the repo"}),
+            &ToolContext::new(dir.path()),
+        )
+        .await
+        .expect("tool call");
+    assert!(!outcome.is_error);
+    assert_eq!(outcome.effects.len(), 1);
+
+    let effect = &outcome.effects[0];
+    assert_eq!(effect.kind, "task.state");
+    // The effect names the child session the host actually created.
+    let parent_log = session_file(dir.path(), &parent.session_id);
+    let child_files: Vec<PathBuf> = session_files(dir.path())
+        .into_iter()
+        .filter(|path| *path != parent_log)
+        .collect();
+    assert_eq!(child_files.len(), 1);
+    let child_id = SessionId::parse(
+        child_files[0]
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .expect("child session file stem"),
+    )
+    .expect("parse child session id");
+    assert_eq!(effect.data["task_id"], json!(child_id.as_str()));
+    assert_eq!(effect.data["status"], json!("completed"));
+    assert_eq!(effect.data["title"], json!("explore the repo"));
+    assert_eq!(effect.data["detail"], json!("effect text"));
+
+    // The data is exactly a task.state payload, so the runner records it as one.
+    let payload: TaskStateData =
+        serde_json::from_value(effect.data.clone()).expect("task.state payload");
+    assert_eq!(payload.task_id, child_id.as_str());
+    assert_eq!(payload.status, "completed");
+    assert_eq!(payload.assignee, None);
 }
 
 #[tokio::test]

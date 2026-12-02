@@ -17,11 +17,18 @@ drust-telemetry = { path = "../drust-telemetry" }
 drust-team = { path = "../drust-team" }
 drust-mcp = { path = "../drust-mcp" }
 drust-presets = { path = "../drust-presets" }
+drust-prompt = { path = "../drust-prompt" }
+drust-projection = { path = "../drust-projection" }
+drust-sandbox = { path = "../drust-sandbox" }
+drust-sandbox-windows = { path = "../drust-sandbox-windows" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Time"] }
 
 [dev-dependencies]
 tempfile.workspace = true

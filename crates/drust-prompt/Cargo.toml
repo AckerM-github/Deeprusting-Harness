@@ -1,0 +1,12 @@
+[package]
+name = "drust-prompt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Assembled system prompt: ordered sections, AGENTS.md discovery, dependency-free time context"
+
+[dependencies]
+
+[dev-dependencies]
+tempfile.workspace = true

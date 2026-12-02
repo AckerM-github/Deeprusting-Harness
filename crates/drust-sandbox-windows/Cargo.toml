@@ -1,0 +1,23 @@
+[package]
+name = "drust-sandbox-windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Windows backend for drust-sandbox: restricted token, ACL grants and a kill-on-close job object."
+
+[dependencies]
+drust-sandbox = { path = "../drust-sandbox" }
+sha2.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Environment",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }

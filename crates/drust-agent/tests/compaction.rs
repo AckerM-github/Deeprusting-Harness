@@ -143,6 +143,7 @@ async fn compaction_summarises_the_oldest_block_and_shrinks_the_context() {
         threshold_tokens: 500,
         keep_recent: 2,
         min_messages: 2,
+        target_tokens: None,
     };
     let agent = AgentLoop::new(provider.clone(), "scripted-1", Registry::new())
         .with_compaction(policy)

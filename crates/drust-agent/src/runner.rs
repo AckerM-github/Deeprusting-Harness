@@ -5,7 +5,7 @@
 //! tool calls. Every landed event is appended to the log before the next
 //! decision is made, so a crash always leaves a replayable prefix.
 
-use std::panic::AssertUnwindSafe;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -17,7 +17,10 @@ use drust_core::{
     now_ms, CallId, Message, MessageId, MessageSource, Part, Role, RunId, StepId, TraceId, TurnId,
 };
 use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest, ToolCall};
-use drust_session::event::{CompactionDoneData, TitleData};
+use drust_session::event::{
+    CompactionDoneData, DeliverablePresentedData, TaskHandoffData, TaskHandoffResultData,
+    TaskStateData, TitleData, TodoWrittenData,
+};
 use drust_session::{
     fold, read_session, AbortBy, ApprovalDecidedData, ApprovalOutcome, ApprovalRecord,
     ApprovalRequestedData, AssistantMessageData, Budgets, Empty, Event, EventIds, EventKind,
@@ -25,14 +28,16 @@ use drust_session::{
     SessionHeader, SessionView, SessionWriter, ToolCallData, ToolCallRecord, ToolCallStatus,
     ToolResultData, TurnEndedData, TurnReason,
 };
-use drust_tools::{Registry, ToolContext, ToolError, ToolOutcome};
+use drust_tools::{Registry, ToolContext, ToolEffect, ToolOutcome};
 
 use crate::approval::{approval_id_for, ApprovalPolicy, ApprovalRequest};
 use crate::budget::{BudgetLimits, BudgetStop, BudgetUsage};
 use crate::compact::{self, CompactionPolicy};
 use crate::context::{self, ContextPlan};
 use crate::error::{AgentError, Result};
-use crate::hooks::{NoopHooks, RunHooks};
+use crate::executor::{NativeExecutor, ToolExecutor, ToolRun};
+use crate::hooks::{notify, NoopHooks, RunHooks};
+use crate::idempotency::idempotency_key;
 use crate::title::{normalize_title, TitlePolicy};
 
 /// What one run produced.
@@ -76,6 +81,10 @@ pub struct AgentLoop {
     compaction: CompactionPolicy,
     auto_title: Option<TitlePolicy>,
     cancel: Arc<AtomicBool>,
+    /// How this loop runs tool calls; None means the built-in executor.
+    executor: Option<Arc<dyn ToolExecutor>>,
+    /// OS-level confinement handed to every tool call.
+    sandbox: Option<Arc<dyn drust_sandbox::Sandbox>>,
 }
 
 impl AgentLoop {
@@ -94,6 +103,8 @@ impl AgentLoop {
             compaction: CompactionPolicy::default(),
             auto_title: None,
             cancel: Arc::new(AtomicBool::new(false)),
+            executor: None,
+            sandbox: None,
         }
     }
 
@@ -113,6 +124,40 @@ impl AgentLoop {
     pub fn with_hooks(mut self, hooks: Arc<dyn RunHooks>) -> Self {
         self.hooks = hooks;
         self
+    }
+
+    /// Replace how this loop runs a step's tool calls.
+    pub fn with_executor(mut self, executor: Arc<dyn ToolExecutor>) -> Self {
+        self.executor = Some(executor);
+        self
+    }
+
+    /// The executor for this loop: the injected one, or the native default.
+    ///
+    /// The default is built on demand so it observes the hooks the loop has by
+    /// the time it runs, whichever order the builders were called in.
+    fn resolve_executor(&self) -> Arc<dyn ToolExecutor> {
+        match &self.executor {
+            Some(executor) => Arc::clone(executor),
+            None => Arc::new(
+                NativeExecutor::new(self.tools.clone()).with_hooks(Arc::clone(&self.hooks)),
+            ),
+        }
+    }
+
+    /// Confine every tool call to an OS-level sandbox.
+    pub fn with_sandbox(mut self, sandbox: Arc<dyn drust_sandbox::Sandbox>) -> Self {
+        self.sandbox = Some(sandbox);
+        self
+    }
+
+    /// The per-call context: working directory, cancel flag, and sandbox.
+    fn tool_context(&self, cwd: &str) -> ToolContext {
+        let ctx = ToolContext::with_cancel_flag(cwd, Arc::clone(&self.cancel));
+        match &self.sandbox {
+            Some(sandbox) => ctx.with_sandbox(Arc::clone(sandbox)),
+            None => ctx,
+        }
     }
 
     /// Set what happens when a tool asks for approval.
@@ -196,14 +241,19 @@ impl AgentLoop {
     /// Continue the run the log says is still open, without a new prompt.
     ///
     /// Nothing is rewritten: the new events simply continue the open run's
-    /// sequence. Calls that never got a result stay unanswered; the fold turns
-    /// them into repair messages the model can read.
+    /// sequence. Calls the checkpoint still lists as in flight are finished
+    /// first — re-run under their recorded idempotency key when no result
+    /// landed, skipped when one did — so a resume never repeats a side effect
+    /// the log already records. Calls the checkpoint knows nothing about stay
+    /// unanswered; the fold turns them into repair messages the model can read.
     pub async fn resume(&self, writer: &mut SessionWriter) -> Result<RunResult> {
         let started = Instant::now();
         let (header, events) = self.load(writer)?;
         let open = open_run(&events).ok_or(AgentError::NothingToResume)?;
-        let state = TurnState::resume(open, &header, events);
+        let mut state = TurnState::resume(open, &header, events);
         notify(|| self.hooks.run_started(&state.run_id));
+        self.recover_orphaned_calls(writer, &header, &mut state)
+            .await?;
         self.drive(writer, &header, state, started, false).await
     }
 
@@ -220,6 +270,190 @@ impl AgentLoop {
         Ok((header, events))
     }
 
+    /// Finish the calls the last checkpoint listed as still in flight.
+    ///
+    /// The checkpoint, not the raw `tool.call` stream, is the authority on what
+    /// was open: a `pending` or `running` record whose call has no
+    /// `tool.result` is a call whose side effect may or may not have landed.
+    /// It is re-run with the idempotency key the checkpoint carries, so a host
+    /// that honours the key executes it at most once across a crash. A call the
+    /// log already answered — or a record that finished before the crash — is
+    /// never touched again: the recorded result stands.
+    ///
+    /// A call that still needs approval is re-run only when the policy allows
+    /// it or the log already recorded an `allowed` decision for it. Otherwise
+    /// it stays unanswered and the fold hands the model a repair message, which
+    /// is safer than silently bypassing the approval gate.
+    async fn recover_orphaned_calls(
+        &self,
+        writer: &mut SessionWriter,
+        header: &SessionHeader,
+        state: &mut TurnState,
+    ) -> Result<()> {
+        // Every call the log already answered, and how it ended. A checkpoint
+        // can lag behind the log (the process died between the `tool.result`
+        // and the checkpoint that closes the call), so an answered record is
+        // reconciled here and never executed again.
+        let mut answered: HashMap<CallId, ToolCallStatus> = HashMap::new();
+        for event in &state.events {
+            if let EventKind::ToolResult(data) = &event.kind {
+                let status = if data.message.is_error {
+                    ToolCallStatus::Failed
+                } else {
+                    ToolCallStatus::Completed
+                };
+                answered.insert(data.call_id.clone(), status);
+            }
+        }
+        for record in &mut state.records {
+            if matches!(
+                record.state,
+                ToolCallStatus::Pending | ToolCallStatus::Running
+            ) {
+                if let Some(status) = answered.get(&record.call_id) {
+                    record.state = *status;
+                }
+            }
+        }
+        // A checkpoint written before keys existed carries records without
+        // one. Stamp the key each call would have had, so a retry — and every
+        // later resume — is deduplicable on the same terms as a fresh call and
+        // finished records keep the key too.
+        let session_id = writer.session_id().as_str().to_string();
+        for record in &mut state.records {
+            if record.idempotency_key.is_some() {
+                continue;
+            }
+            let Some(arguments) = state.events.iter().find_map(|event| match &event.kind {
+                EventKind::ToolCall(data) if data.call_id == record.call_id => {
+                    Some(data.arguments.as_str())
+                }
+                _ => None,
+            }) else {
+                continue;
+            };
+            record.idempotency_key = Some(idempotency_key(
+                &session_id,
+                record.call_id.as_str(),
+                arguments,
+            ));
+        }
+        // Record index, the envelope the original `tool.call` used (so the
+        // result lands in the same step), and the call itself.
+        let mut recover: Vec<(usize, EventIds, CallId, ToolCall)> = Vec::new();
+        for (index, record) in state.records.iter().enumerate() {
+            if answered.contains_key(&record.call_id)
+                || !matches!(
+                    record.state,
+                    ToolCallStatus::Pending | ToolCallStatus::Running
+                )
+            {
+                continue;
+            }
+            let Some(event) = state.events.iter().find(|event| {
+                matches!(&event.kind, EventKind::ToolCall(data) if data.call_id == record.call_id)
+            }) else {
+                continue;
+            };
+            let EventKind::ToolCall(data) = &event.kind else {
+                continue;
+            };
+            let parsed: Value = serde_json::from_str(&data.arguments).unwrap_or(Value::Null);
+            if self.tools.requires_approval(&record.name, &parsed)
+                && !self.call_may_run_on_resume(&record.call_id, state)
+            {
+                continue;
+            }
+            recover.push((
+                index,
+                event.ids.clone(),
+                record.call_id.clone(),
+                ToolCall {
+                    id: record.call_id.as_str().to_string(),
+                    name: record.name.clone(),
+                    arguments: data.arguments.clone(),
+                },
+            ));
+        }
+        if recover.is_empty() {
+            return Ok(());
+        }
+
+        let view = fold(header, &state.events);
+        let cwd = view.state.cwd.clone().unwrap_or_else(|| header.cwd.clone());
+        let calls: Vec<(CallId, ToolCall)> = recover
+            .iter()
+            .map(|(_, _, call_id, call)| (call_id.clone(), call.clone()))
+            .collect();
+        let executor = self.resolve_executor();
+        let ctx = self.tool_context(cwd.as_str());
+        let executed = executor.execute(&calls, &ctx, &self.cancel).await;
+        for ((index, ids, call_id, _call), run) in recover.iter().zip(executed) {
+            let Some(run) = run else {
+                // Cancelled before this one ran; it stays open for a later resume.
+                continue;
+            };
+            let ToolRun {
+                outcome,
+                error_code,
+                ..
+            } = run;
+            let message = Message::tool_result(
+                call_id.as_str(),
+                outcome.content.clone(),
+                outcome.is_error,
+                now_ms(),
+            );
+            state.last_message_id = Some(message.id.clone());
+            state.events.push(writer.append(
+                ids.clone(),
+                EventKind::ToolResult(ToolResultData {
+                    call_id: call_id.clone(),
+                    message,
+                    error_code,
+                }),
+            )?);
+            for effect in &outcome.effects {
+                match effect_event(effect) {
+                    Some(kind) => {
+                        state.events.push(writer.append(EventIds::default(), kind)?);
+                    }
+                    None => {
+                        tracing::warn!(
+                            kind = %effect.kind,
+                            "a tool asked for an effect the loop does not record"
+                        );
+                    }
+                }
+            }
+            if let Some(record) = state.records.get_mut(*index) {
+                record.state = if outcome.is_error {
+                    ToolCallStatus::Failed
+                } else {
+                    ToolCallStatus::Completed
+                };
+            }
+            state.usage.tool_calls += 1;
+        }
+        Ok(())
+    }
+
+    /// Whether a call that needs approval may run again while resuming.
+    fn call_may_run_on_resume(&self, call_id: &CallId, state: &TurnState) -> bool {
+        match &self.approval {
+            ApprovalPolicy::Allow => true,
+            ApprovalPolicy::Deny => false,
+            ApprovalPolicy::Ask { .. } => {
+                let approval_id = approval_id_for(call_id);
+                state.events.iter().any(|event| {
+                    matches!(&event.kind, EventKind::ApprovalDecided(data)
+                        if data.approval_id == approval_id
+                            && data.outcome == ApprovalOutcome::Allowed)
+                })
+            }
+        }
+    }
+
     /// Drive steps until the turn stops, writing every event as it lands.
     async fn drive(
         &self,
@@ -231,6 +465,7 @@ impl AgentLoop {
     ) -> Result<RunResult> {
         let run_ids = state.run_ids();
         let turn_ids = state.turn_ids();
+        let session_id = writer.session_id().as_str().to_string();
         let mut step_id = StepId::new();
         // One compaction attempt per run: a model that keeps returning nothing
         // usable must not cost a summarisation call on every step.
@@ -278,7 +513,7 @@ impl AgentLoop {
             // the transcript with a summary and rebuild the plan from the log.
             if !compaction_suspended
                 && plan.estimated_tokens > self.compaction.threshold_tokens
-                && compact::select_range(&plan.messages, &self.compaction).is_some()
+                && compact::select_range_by_budget(&plan.messages, &self.compaction).is_some()
             {
                 let ids = state.step_ids(&step_id);
                 match self.compact(writer, &mut state, &view, ids).await {
@@ -400,7 +635,14 @@ impl AgentLoop {
                     call_id: call_id.clone(),
                     name: call.name.clone(),
                     state: ToolCallStatus::Pending,
-                    idempotency_key: None,
+                    // The key outlives the call: a resume that finds the result
+                    // already landed ignores it, and one that has to re-run the
+                    // call reuses it so a host can deduplicate the side effect.
+                    idempotency_key: Some(idempotency_key(
+                        &session_id,
+                        call_id.as_str(),
+                        &call.arguments,
+                    )),
                 });
             }
             let last_seq = writer.last_seq();
@@ -503,9 +745,13 @@ impl AgentLoop {
             }
             let runnable_calls: Vec<(CallId, ToolCall)> =
                 runnable.iter().map(|index| calls[*index].clone()).collect();
-            let executed = self.execute(&runnable_calls, &cwd).await;
+            let executor = self.resolve_executor();
+            let ctx = self.tool_context(cwd.as_str());
+            let executed = executor.execute(&runnable_calls, &ctx, &self.cancel).await;
+            let mut executor_ran = vec![false; calls.len()];
             for (slot, index) in runnable.iter().enumerate() {
                 outcomes[*index] = executed[slot].clone();
+                executor_ran[*index] = executed[slot].is_some();
             }
             let mut any_failed = false;
             let mut aborted = false;
@@ -523,15 +769,19 @@ impl AgentLoop {
                     duration_ms,
                 } = run;
                 any_failed |= outcome.is_error;
-                notify(|| {
-                    self.hooks.tool_call_finished(
-                        call_id,
-                        &call.name,
-                        &call.arguments,
-                        &outcome,
-                        duration_ms,
-                    )
-                });
+                // The executor reports its own finishes; only calls it did not
+                // run (those the approval gate rejected) are reported here.
+                if !executor_ran[index] {
+                    notify(|| {
+                        self.hooks.tool_call_finished(
+                            call_id,
+                            &call.name,
+                            &call.arguments,
+                            &outcome,
+                            duration_ms,
+                        )
+                    });
+                }
                 let message = Message::tool_result(
                     call_id.as_str(),
                     outcome.content.clone(),
@@ -547,6 +797,19 @@ impl AgentLoop {
                         error_code,
                     }),
                 )?);
+                for effect in &outcome.effects {
+                    match effect_event(effect) {
+                        Some(kind) => {
+                            state.events.push(writer.append(EventIds::default(), kind)?);
+                        }
+                        None => {
+                            tracing::warn!(
+                                kind = %effect.kind,
+                                "a tool asked for an effect the loop does not record"
+                            );
+                        }
+                    }
+                }
                 if let Some(record) = state
                     .records
                     .iter_mut()
@@ -801,7 +1064,8 @@ impl AgentLoop {
         view: &SessionView,
         ids: EventIds,
     ) -> Result<Option<compact::Compaction>> {
-        let Some((start, end)) = compact::select_range(&view.messages, &self.compaction) else {
+        let Some((start, end)) = compact::select_range_by_budget(&view.messages, &self.compaction)
+        else {
             return Ok(None);
         };
         let Some(compaction) = compact::compact(
@@ -832,60 +1096,35 @@ impl AgentLoop {
         });
         Ok(Some(compaction))
     }
-
-    /// Run one batch of calls, overlapping only runs of parallel-safe tools.
-    /// A None result means the run was cancelled before that call started.
-    async fn execute(&self, calls: &[(CallId, ToolCall)], cwd: &str) -> Vec<Option<ToolRun>> {
-        let mut outcomes: Vec<Option<ToolRun>> = calls.iter().map(|_| None).collect();
-        let mut index = 0;
-        while index < calls.len() {
-            if self.cancel.load(Ordering::SeqCst) {
-                return outcomes;
-            }
-            let parallel = self.tools.parallel_safe(&calls[index].1.name);
-            let mut end = index + 1;
-            if parallel {
-                while end < calls.len() && self.tools.parallel_safe(&calls[end].1.name) {
-                    end += 1;
-                }
-            }
-            let futures: Vec<_> = calls[index..end]
-                .iter()
-                .map(|(call_id, call)| {
-                    let ctx = ToolContext::with_cancel_flag(cwd.to_string(), self.cancel.clone());
-                    let name = call.name.clone();
-                    let arguments = call.arguments.clone();
-                    let call_id = call_id.clone();
-                    async move {
-                        notify(|| self.hooks.tool_call_started(&call_id, &name, &arguments));
-                        let started = Instant::now();
-                        let (outcome, error_code) =
-                            run_tool(&self.tools, &name, &arguments, &ctx).await;
-                        ToolRun {
-                            outcome,
-                            error_code,
-                            duration_ms: started.elapsed().as_millis() as u64,
-                        }
-                    }
-                })
-                .collect();
-            let batch = futures::future::join_all(futures).await;
-            for (offset, outcome) in batch.into_iter().enumerate() {
-                outcomes[index + offset] = Some(outcome);
-            }
-            index = end;
-        }
-        outcomes
-    }
 }
 
-/// One finished tool execution: what came back, why it failed, and how long
-/// it took. Bundled so the parallel batch result stays readable.
-#[derive(Clone)]
-struct ToolRun {
-    outcome: ToolOutcome,
-    error_code: Option<String>,
-    duration_ms: u64,
+/// Turn a tool's requested effect into an event the loop may write.
+///
+/// Only state events a tool could legitimately own are accepted here; anything
+/// else is dropped with a warning rather than trusted.
+fn effect_event(effect: &ToolEffect) -> Option<EventKind> {
+    match effect.kind.as_str() {
+        "todo.written" => serde_json::from_value::<TodoWrittenData>(effect.data.clone())
+            .ok()
+            .map(EventKind::TodoWritten),
+        "deliverable.presented" => {
+            serde_json::from_value::<DeliverablePresentedData>(effect.data.clone())
+                .ok()
+                .map(EventKind::DeliverablePresented)
+        }
+        "task.state" => serde_json::from_value::<TaskStateData>(effect.data.clone())
+            .ok()
+            .map(EventKind::TaskState),
+        "task.handoff" => serde_json::from_value::<TaskHandoffData>(effect.data.clone())
+            .ok()
+            .map(EventKind::TaskHandoff),
+        "task.handoff.result" => {
+            serde_json::from_value::<TaskHandoffResultData>(effect.data.clone())
+                .ok()
+                .map(EventKind::TaskHandoffResult)
+        }
+        _ => None,
+    }
 }
 
 /// A call the approval policy did not let run, shaped like any other finished
@@ -1035,11 +1274,6 @@ fn open_run(events: &[Event]) -> Option<OpenRun> {
     })
 }
 
-/// Never let an observer break a run.
-fn notify(action: impl FnOnce()) {
-    let _ = std::panic::catch_unwind(AssertUnwindSafe(action));
-}
-
 fn budget_reason(stop: BudgetStop, limits: &BudgetLimits, steps: u32) -> TurnReason {
     match stop {
         BudgetStop::Steps => TurnReason::MaxSteps {
@@ -1116,43 +1350,4 @@ fn checkpoint(
         approvals,
         last_message_id,
     }
-}
-
-/// Run one tool, turning every failure into a result the model can read.
-async fn run_tool(
-    tools: &Registry,
-    name: &str,
-    arguments: &str,
-    ctx: &ToolContext,
-) -> (ToolOutcome, Option<String>) {
-    let args: Value = match serde_json::from_str(arguments) {
-        Ok(args) => args,
-        Err(err) => {
-            return (
-                ToolOutcome::error(format!("tool arguments are not valid JSON: {err}")),
-                Some("invalid_arguments".to_string()),
-            );
-        }
-    };
-    match tools.call(name, args, ctx).await {
-        Ok(outcome) => {
-            let code = outcome.is_error.then(|| "tool_error".to_string());
-            (outcome, code)
-        }
-        Err(err) => (ToolOutcome::error(err.to_string()), Some(error_code(&err))),
-    }
-}
-
-fn error_code(err: &ToolError) -> String {
-    match err {
-        ToolError::InvalidArgs(_) => "invalid_arguments",
-        ToolError::Unknown(_) => "unknown_tool",
-        ToolError::Duplicate(_) => "duplicate_tool",
-        ToolError::NotFound(_) => "not_found",
-        ToolError::Io(_) => "io",
-        ToolError::Denied(_) => "denied",
-        ToolError::Timeout(_) => "timeout",
-        ToolError::Cancelled => "cancelled",
-    }
-    .to_string()
 }

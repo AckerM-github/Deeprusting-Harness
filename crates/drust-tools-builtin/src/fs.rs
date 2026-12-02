@@ -4,6 +4,7 @@ use serde_json::Value;
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 
+use crate::guard::guard;
 use drust_tools::{Result, Tool, ToolContext, ToolError, ToolOutcome};
 
 const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
@@ -48,6 +49,7 @@ impl Tool for ReadFile {
 
     async fn call(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome> {
         let path = ctx.resolve(&path_arg(&args)?);
+        guard(ctx, &path, drust_sandbox::PathAccess::Read)?;
         let metadata = fs::metadata(&path)
             .await
             .map_err(|err| ToolError::NotFound(format!("{}: {err}", path.display())))?;
@@ -130,6 +132,7 @@ impl Tool for WriteFile {
 
     async fn call(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome> {
         let path = ctx.resolve(&path_arg(&args)?);
+        guard(ctx, &path, drust_sandbox::PathAccess::Write)?;
         let content = args
             .get("content")
             .and_then(Value::as_str)
@@ -185,6 +188,7 @@ impl Tool for ListDir {
     async fn call(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome> {
         let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
         let path = ctx.resolve(raw);
+        guard(ctx, &path, drust_sandbox::PathAccess::Read)?;
         let mut entries = fs::read_dir(&path)
             .await
             .map_err(|err| ToolError::NotFound(format!("{}: {err}", path.display())))?;
@@ -289,6 +293,69 @@ mod tests {
         // Missing files fail the call, which the loop turns into a tool error
         // message rather than aborting the turn.
         assert!(matches!(out, Err(ToolError::NotFound(_))));
+    }
+
+    /// A sandbox that refuses everything, to prove the guard is consulted.
+    struct DenyAll;
+
+    impl drust_sandbox::Sandbox for DenyAll {
+        fn name(&self) -> &'static str {
+            "deny-all"
+        }
+
+        fn mode(&self) -> drust_sandbox::SandboxMode {
+            drust_sandbox::SandboxMode::ReadOnly
+        }
+
+        fn check_path(
+            &self,
+            path: &std::path::Path,
+            access: drust_sandbox::PathAccess,
+        ) -> std::result::Result<(), drust_sandbox::SandboxError> {
+            Err(drust_sandbox::SandboxError::denied(
+                path,
+                access,
+                "denied by test sandbox",
+            ))
+        }
+
+        fn run(
+            &self,
+            _spec: &drust_sandbox::CommandSpec,
+        ) -> std::result::Result<drust_sandbox::CommandOutput, drust_sandbox::SandboxError>
+        {
+            Err(drust_sandbox::SandboxError::denied(
+                std::path::Path::new("."),
+                drust_sandbox::PathAccess::Execute,
+                "denied by test sandbox",
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_denial_stops_a_read_before_it_happens() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("secret.txt"), "nope").unwrap();
+        let ctx = ToolContext::new(dir.path()).with_sandbox(std::sync::Arc::new(DenyAll));
+        let out = registry()
+            .call("read_file", serde_json::json!({"path": "secret.txt"}), &ctx)
+            .await;
+        assert!(matches!(out, Err(ToolError::Denied(_))));
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_denial_stops_a_write_before_it_happens() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path()).with_sandbox(std::sync::Arc::new(DenyAll));
+        let out = registry()
+            .call(
+                "write_file",
+                serde_json::json!({"path": "new.txt", "content": "x"}),
+                &ctx,
+            )
+            .await;
+        assert!(matches!(out, Err(ToolError::Denied(_))));
+        assert!(!dir.path().join("new.txt").exists());
     }
 
     #[tokio::test]

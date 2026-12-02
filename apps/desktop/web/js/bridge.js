@@ -20,6 +20,15 @@
  *   sessionRename(id, title) -> Promise<boolean>
  *   usageSummary()       -> Promise<UsageSummary>  (snake_case, telemetry shape)
  *   sessionSearch(query, limit) -> Promise<SearchResults> (snake_case)
+ *   decideApproval(approvalId, allowed) -> Promise<boolean> (true = a pending
+ *                       request was resolved; false = it already timed out)
+ *   onApprovalRequested(handler) -> Promise<unlistenFn>; handler receives
+ *                       { approvalId, toolName, arguments, reason }
+ *
+ * Approval is fail-closed: if nobody answers before the backend timeout the
+ * tool call is refused. The mock bridge therefore auto-denies (there is no
+ * real shell tool to approve in the preview), and app.js simply never shows
+ * the dialog there.
  */
 (function (global) {
   'use strict';
@@ -90,7 +99,31 @@
         if (patch.model !== undefined) args.model = patch.model;
         if (patch.apiKey !== undefined) args.apiKey = patch.apiKey;
         if (patch.system !== undefined) args.system = patch.system;
+        if (patch.askShell !== undefined) args.askShell = patch.askShell;
         return invoke('settings_set', args);
+      },
+
+      decideApproval: function (approvalId, allowed) {
+        return invoke('approval_decide', { approvalId: approvalId, allowed: !!allowed }).then(
+          function (found) {
+            return !!found;
+          }
+        );
+      },
+
+      onApprovalRequested: function (handler) {
+        var tauri = global.__TAURI__;
+        if (!tauri || !tauri.event || typeof tauri.event.listen !== 'function') {
+          return Promise.resolve(function () {});
+        }
+        return tauri.event
+          .listen('approval-requested', function (event) {
+            if (!event || !event.payload) return;
+            handler(event.payload);
+          })
+          .catch(function () {
+            return function () {};
+          });
       },
 
       sessionDelete: function (sessionId) {
@@ -311,6 +344,7 @@
       model: 'deepseek-chat',
       apiKeySet: true,
       system: '',
+      askShell: true,
       baseUrlFromEnv: false,
       modelFromEnv: false
     };
@@ -322,6 +356,7 @@
         model: settings.model,
         apiKeySet: settings.apiKeySet,
         system: settings.system,
+        askShell: settings.askShell,
         baseUrlFromEnv: settings.baseUrlFromEnv,
         modelFromEnv: settings.modelFromEnv
       };
@@ -667,7 +702,11 @@
           createdAt: session.createdAt,
           lastSeq: session.lastSeq,
           messages: (store.messages[sessionId] || []).slice(),
-          compactions: (store.compactions[sessionId] || []).slice()
+          compactions: (store.compactions[sessionId] || []).slice(),
+          /* The mock projectors produce nothing: its fake turns never call a
+           * todo / deliverable tool, so the task panel stays hidden exactly
+           * like a real session that never used those tools. */
+          projections: {}
         });
       },
 
@@ -719,8 +758,19 @@
           settings.modelFromEnv = false;
         }
         if (typeof patch.system === 'string') settings.system = patch.system;
+        if (typeof patch.askShell === 'boolean') settings.askShell = patch.askShell;
         if (typeof patch.apiKey === 'string' && patch.apiKey.trim() !== '') settings.apiKeySet = true;
         return Promise.resolve(settingsCopy());
+      },
+
+      /* Fail-closed mock: no real approval round-trip exists, so a decision is
+       * always reported as "no pending request" and never silently allows. */
+      decideApproval: function () {
+        return Promise.resolve(false);
+      },
+
+      onApprovalRequested: function () {
+        return Promise.resolve(function () {});
       },
 
       sessionDelete: function (sessionId) {

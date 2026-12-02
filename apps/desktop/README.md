@@ -31,7 +31,18 @@ environment.
 Tauri commands (all `Result<_, String>`): `settings_get`, `settings_set`,
 `session_list`, `session_load`, `session_delete`, `session_rename`,
 `usage_summary`, `session_search`, `turn_submit` (streams through a
-`Channel`), `turn_abort`, `turn_status`.
+`Channel`), `turn_abort`, `turn_status`, `approval_decide`.
+
+Approvals: with 「执行命令前需要确认」 enabled (default) the loop runs with
+`ApprovalPolicy::Ask` and a `TauriApprover`. A tool that declares
+`requires_approval` (currently `shell`) emits `approval-requested`; the dialog
+answers through `approval_decide`. Esc, the 300 s timeout and a lost front end
+all mean **deny** — fail-closed. This needs `capabilities/default.json`
+(`core:event:default`), otherwise the webview cannot subscribe to the event.
+
+Task panel: the composer footer renders the `todos` and `deliverables`
+projections from `session_load` (`projections` map); it hides itself when both
+are empty and refreshes after every turn.
 
 ## The page without Tauri
 
@@ -96,6 +107,8 @@ node e2e.mjs --scenario normal,abort --out D:/tmp/shots
 ```
 
 Scenarios: `normal`, `abort`, `rename`, `search`, `delete`, `settings`, `usage`
+(approval and task-panel screenshots were captured with dedicated throwaway
+providers; `e2e.mjs` itself covers the seven above)
 (default: all except `delete`, which wipes the session it just created).
 Assertions worth knowing:
 
@@ -117,8 +130,10 @@ Assertions worth knowing:
 
 Each run writes `e2e-normal.png`, `e2e-d1-abort.png`, `e2e-d3-rename.png`,
 `e2e-l3-search.png`, `e2e-d2-settings.png` and `e2e-s4-usage.png` into
-`--out` (default `apps/desktop/shots`). The checked-in `shots/release-*.png` were
-captured from the release binary with exactly these scenarios. Additional flags: `--port` (CDP
+`--out` (default `apps/desktop/shots`). The checked-in `shots/e2e-*.png` were
+captured from the release binary with exactly these scenarios (plus
+`e2e-approval*.png` and `e2e-task-panel.png` from dedicated throwaway providers).
+Additional flags: `--port` (CDP
 port, default 9222), `--prompt`, `--data-dir` (default `$env:DRUST_HOME` or
 `apps/desktop/.e2e-data`; used to read the persisted event log).
 

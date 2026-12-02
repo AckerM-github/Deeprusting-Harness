@@ -654,6 +654,68 @@
     refs.errorBarText.textContent = bar.text || '';
   }
 
+  /* The task panel consumes the session projections the backend already
+   * computes (todos / deliverables): it renders nothing at all when both are
+   * empty, so a session that never used those tools looks exactly as before. */
+  function fillTaskPanel(projections) {
+    if (!refs || !refs.taskPanel) return;
+    var source = projections || {};
+    var todos =
+      source.todos && Object.prototype.toString.call(source.todos.items) === '[object Array]'
+        ? source.todos.items
+        : [];
+    var files =
+      source.deliverables &&
+      Object.prototype.toString.call(source.deliverables.files) === '[object Array]'
+        ? source.deliverables.files
+        : [];
+
+    var visible = todos.length + files.length > 0;
+    refs.taskPanel.hidden = !visible;
+    if (!visible) {
+      refs.todosList.replaceChildren();
+      refs.deliverablesList.replaceChildren();
+      return;
+    }
+
+    refs.todosSection.hidden = todos.length === 0;
+    refs.todosList.replaceChildren();
+    var completed = 0;
+    todos.forEach(function (item) {
+      var value = item || {};
+      var status = value.status === 'completed' || value.status === 'in_progress' ? value.status : 'pending';
+      if (status === 'completed') completed += 1;
+      var row = el('li', 'task-todo');
+      row.dataset.status = status;
+      var mark = el('span', 'task-todo-mark');
+      if (status === 'completed') mark.appendChild(icon('check'));
+      row.appendChild(mark);
+      row.appendChild(el('span', 'task-todo-text', String(value.content || '')));
+      refs.todosList.appendChild(row);
+    });
+    refs.todosMeta.textContent = todos.length ? completed + '/' + todos.length : '';
+
+    refs.deliverablesSection.hidden = files.length === 0;
+    refs.deliverablesList.replaceChildren();
+    files.forEach(function (file) {
+      var value = file || {};
+      var row = el('li', 'task-file');
+      row.appendChild(el('span', 'task-file-path', String(value.path || '')));
+      if (value.description) row.appendChild(el('span', 'task-file-desc', String(value.description)));
+      refs.deliverablesList.appendChild(row);
+    });
+    refs.deliverablesMeta.textContent = files.length ? files.length + ' 个' : '';
+
+    var parts = [];
+    if (todos.length) parts.push('待办 ' + completed + '/' + todos.length);
+    if (files.length) parts.push('文件 ' + files.length);
+    refs.taskPanelCount.textContent = parts.join(' · ');
+  }
+
+  function paintTaskPanel(state) {
+    fillTaskPanel(state.projections);
+  }
+
   function scrollIfStuck(force) {
     var box = refs.scroll;
     var distance = box.scrollHeight - box.scrollTop - box.clientHeight;
@@ -714,6 +776,7 @@
     paintFlow(state, false);
     paintComposer(state);
     paintErrorBar(state);
+    paintTaskPanel(state);
   }
 
   /* Coalesce paints on the next frame, but never starve when frames are
@@ -804,6 +867,26 @@
       confirmOk: document.getElementById('confirmOk'),
       confirmCancel: document.getElementById('confirmCancel'),
       confirmClose: document.getElementById('confirmClose'),
+      taskPanel: document.getElementById('taskPanel'),
+      taskPanelToggle: document.getElementById('taskPanelToggle'),
+      taskPanelCount: document.getElementById('taskPanelCount'),
+      todosSection: document.getElementById('todosSection'),
+      todosList: document.getElementById('todosList'),
+      todosMeta: document.getElementById('todosMeta'),
+      deliverablesSection: document.getElementById('deliverablesSection'),
+      deliverablesList: document.getElementById('deliverablesList'),
+      deliverablesMeta: document.getElementById('deliverablesMeta'),
+      setAskShellInput: document.getElementById('setAskShellInput'),
+      setAskShellValue: document.getElementById('setAskShellValue'),
+      setAskShellCheck: document.getElementById('setAskShellCheck'),
+      approvalDialog: document.getElementById('approvalDialog'),
+      approvalText: document.getElementById('approvalText'),
+      approvalTool: document.getElementById('approvalTool'),
+      approvalReason: document.getElementById('approvalReason'),
+      approvalArgs: document.getElementById('approvalArgs'),
+      approvalAllow: document.getElementById('approvalAllow'),
+      approvalDeny: document.getElementById('approvalDeny'),
+      approvalClose: document.getElementById('approvalClose'),
       settingsNote: document.getElementById('settingsNote')
     };
 
@@ -866,6 +949,26 @@
       refs.setModelEnvBadge.hidden = !value.modelFromEnv;
       refs.setBaseUrlHint.hidden = !value.baseUrlFromEnv;
       refs.setModelHint.hidden = !value.modelFromEnv;
+      var askShell = value.askShell !== false;
+      refs.setAskShellInput.checked = askShell;
+      refs.setAskShellCheck.dataset.on = askShell ? 'true' : 'false';
+      refs.setAskShellValue.textContent = askShell ? '开启' : '关闭';
+    },
+
+    fillTaskPanel: fillTaskPanel,
+
+    fillApproval: function (options) {
+      if (!refs) return;
+      var value = options || {};
+      var toolName = value.toolName || '工具';
+      refs.approvalText.textContent = '允许 ' + toolName + ' 执行这次调用吗？';
+      refs.approvalTool.textContent = toolName;
+      refs.approvalArgs.textContent = prettyArguments(value.arguments || '');
+      var reason = value.reason ? String(value.reason).trim() : '';
+      refs.approvalReason.hidden = !reason;
+      refs.approvalReason.textContent = reason;
+      /* Deny is the safe default: Escape / backdrop also deny. */
+      refs.approvalDeny.focus();
     },
 
     fillUsage: function (summary, message) {

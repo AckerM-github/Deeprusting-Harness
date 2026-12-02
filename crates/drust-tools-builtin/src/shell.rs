@@ -66,6 +66,16 @@ impl Tool for Shell {
             .map(|value| value.clamp(1_000, MAX_TIMEOUT_MS))
             .unwrap_or(DEFAULT_TIMEOUT_MS);
 
+        if let Some(sandbox) = ctx.sandbox() {
+            let command = command.to_string();
+            let cwd = ctx.cwd().to_path_buf();
+            return tokio::task::spawn_blocking(move || {
+                run_sandboxed(sandbox, &command, cwd, timeout_ms)
+            })
+            .await
+            .map_err(|err| ToolError::Io(format!("sandbox task failed: {err}")))?;
+        }
+
         let child = spawn_shell(command, ctx.cwd())?;
 
         let output =
@@ -104,6 +114,59 @@ impl Tool for Shell {
     }
 }
 
+/// Run one command through a sandbox, trying the shell candidates in order.
+///
+/// The sandbox launches the child itself (restricted token on Windows), so this
+/// runs on a blocking thread and never touches tokio's process table.
+fn run_sandboxed(
+    sandbox: std::sync::Arc<dyn drust_sandbox::Sandbox>,
+    command: &str,
+    cwd: std::path::PathBuf,
+    timeout_ms: u64,
+) -> Result<ToolOutcome> {
+    let mut last_error = None;
+    for candidate in shell_candidates() {
+        let mut spec =
+            drust_sandbox::CommandSpec::new(*candidate, cwd.clone()).timeout_ms(timeout_ms);
+        for arg in shell_args(command) {
+            spec = spec.arg(arg);
+        }
+        match sandbox.run(&spec) {
+            Ok(out) => {
+                let mut combined = String::new();
+                combined.push_str(&out.stdout);
+                combined.push_str(&out.stderr);
+                let combined = truncate(combined, OUTPUT_LIMIT);
+                let status = if out.timed_out {
+                    "killed".to_string()
+                } else {
+                    out.status.map_or("killed".to_string(), |c| c.to_string())
+                };
+                let mut text = format!("exit code: {status}");
+                if !combined.trim().is_empty() {
+                    text.push('\n');
+                    text.push_str(combined.trim_end());
+                }
+                if out.timed_out {
+                    return Ok(ToolOutcome::error(format!(
+                        "timed out after {timeout_ms} ms\n{text}"
+                    )));
+                }
+                return Ok(if out.status == Some(0) {
+                    ToolOutcome::ok(text)
+                } else {
+                    ToolOutcome::error(text)
+                });
+            }
+            Err(err) => last_error = Some(format!("{candidate}: {err}")),
+        }
+    }
+    Err(ToolError::Denied(format!(
+        "no usable shell found ({})",
+        last_error.unwrap_or_else(|| "none".to_string())
+    )))
+}
+
 /// Candidate shells in preference order. pwsh is not always on PATH, so fall
 /// back to the Windows PowerShell that ships with the OS.
 fn shell_candidates() -> &'static [&'static str] {
@@ -122,7 +185,7 @@ fn shell_args(command: &str) -> Vec<&str> {
     }
 }
 
-fn spawn_shell(command: &str, cwd: &std::path::Path) -> Result<tokio::process::Child> {
+pub(crate) fn spawn_shell(command: &str, cwd: &std::path::Path) -> Result<tokio::process::Child> {
     let mut last_error = None;
     for candidate in shell_candidates() {
         let mut process = Command::new(candidate);
@@ -175,6 +238,20 @@ fn truncate(text: String, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn runs_through_a_sandbox_when_one_is_attached() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path())
+            .with_sandbox(std::sync::Arc::new(drust_sandbox::Unrestricted::new()));
+        let out = Shell
+            .call(serde_json::json!({"command": "echo sandboxed-ok"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("sandboxed-ok"));
+        assert!(out.content.contains("exit code: 0"));
+    }
 
     #[tokio::test]
     async fn captures_output_and_exit_code() {

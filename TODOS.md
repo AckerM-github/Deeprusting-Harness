@@ -4,6 +4,9 @@
 > 历史留在会话日志和 `ARCHITECTURE.md` 里。编号只是引用锚点，不表示顺序。
 >
 > 状态：`待做` / `占位`（有 UI 或接口但没有真实实现）/ `待定`（需要先拍板）
+>
+> 与 deeppyro / DSH 的架构差异见 [`docs/ALIGNMENT.md`](docs/ALIGNMENT.md)；
+> 下面的 N 条目按那里的 P0/P1/P2 归口，拍板后再动手。
 
 ## 上一轮已清空（留作索引，不再是待办）
 
@@ -57,6 +60,16 @@ loop 支持 `ApprovalPolicy::Ask`（`approval.requested/decided` 事件、串行
 真正的「弹框问人」需要一个 `Approver` 实现把请求送进 UI、再等用户点。
 `presets/standard.toml` 的 shell 行已声明 `require_approval = true`，
 一旦接上 Ask 策略就会真的开始问。
+
+
+### N8 schedule 工具族没有宿主可跑 · 待定
+deeppyro 的 `schedule` 插件依赖常驻调度器：进程里要有一个 ticker 按时把 prompt
+送进会话。我们的 headless 是"跑完一轮就退出"，桌面端虽然常驻但没有调度服务，
+所以这轮只做了 `jobs`（后台命令），没做 `schedule`（定时任务）。
+要做就先得有一个宿主级服务：桌面端用 `tauri::async_runtime` 起 ticker、
+规则持久化到 `<data_dir>/schedules.json`、到点用现有 `turn_submit` 的路径起一轮。
+CLI 模式下只能是"下次启动时补跑最近一次错过"，与 DSH 的 missed-occurrence 语义一致。
+不先拍板宿主，写出来的只会是一个不会响的闹钟。
 
 ## 已定的技术债（不是待办，是纪律）
 

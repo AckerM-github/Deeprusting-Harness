@@ -3,14 +3,20 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::ctx::{Ctx, Services};
+use serde_json::Value;
+
+use crate::ctx::{Ctx, Scope, Services};
 use crate::error::{KernelError, Result};
 use crate::plugin::Mounted;
 
 /// A kernel with every plugin applied.
 pub struct Kernel {
+    // Declared first so dropping a kernel runs its cleanups while the service
+    // table they may use is still alive.
+    scope: Scope,
     services: Arc<Services>,
     applied: Vec<&'static str>,
+    schemas: Vec<(&'static str, Option<Value>)>,
 }
 
 impl std::fmt::Debug for Kernel {
@@ -33,8 +39,11 @@ impl Kernel {
     }
 
     /// A fresh context handle, for late registrations.
+    ///
+    /// The handle shares the kernel's cleanup scope, so effects registered
+    /// through it are disposed together with the plugins' own effects.
     pub fn ctx(&self, plugin_id: &'static str) -> Ctx {
-        Ctx::new(self.services.clone(), plugin_id)
+        Ctx::with_scope(self.services.clone(), plugin_id, self.scope.clone())
     }
 
     /// Fetch a service.
@@ -45,6 +54,29 @@ impl Kernel {
     /// Ids in the order they were applied.
     pub fn applied(&self) -> &[&'static str] {
         &self.applied
+    }
+
+    /// Configuration schemas of the applied plugins, in application order.
+    ///
+    /// This is the consumer of [`Plugin::schema`](crate::Plugin::schema): a
+    /// host can render configuration forms for exactly the plugins that are
+    /// running, in the order they run.
+    pub fn plugin_schemas(&self) -> Vec<(&'static str, Option<Value>)> {
+        self.schemas.clone()
+    }
+
+    /// Tear the kernel down, running every cleanup the plugins registered.
+    ///
+    /// Cleanups run in reverse registration order (the last registered cleanup
+    /// runs first), and only after they all ran is the service table cleared,
+    /// so a cleanup may still use services. Dropping the kernel runs the same
+    /// cleanups; this method makes the teardown explicit and observable.
+    ///
+    /// Idempotent: a second call finds nothing left to do.
+    pub fn dispose(&mut self) {
+        let scope = std::mem::take(&mut self.scope);
+        scope.dispose();
+        self.services.clear();
     }
 }
 
@@ -128,12 +160,20 @@ impl Builder {
 
         let order = resolve_order(&self.entries, &by_id, &self.hints)?;
         let services = Arc::new(Services::new());
+        // One scope for the whole build: every plugin handle shares it, so
+        // the cleanups are registered in global order and disposal can run
+        // them in reverse. It is declared right after `services` so a failed
+        // build drops the scope (rolling its cleanups back) before the
+        // service table those cleanups may touch is dropped.
+        let scope = Scope::new();
         let mut applied = Vec::with_capacity(order.len());
+        let mut schemas = Vec::with_capacity(order.len());
 
         for index in order {
             let entry = &self.entries[index];
             let id = entry.plugin.id();
-            let ctx = Ctx::new(services.clone(), id);
+            let schema = entry.plugin.schema();
+            let ctx = Ctx::with_scope(services.clone(), id, scope.clone());
             tracing::debug!(plugin = id, "applying plugin");
             entry
                 .plugin
@@ -143,9 +183,15 @@ impl Builder {
                     source: Box::new(ApplyFailure(source.to_string())),
                 })?;
             applied.push(id);
+            schemas.push((id, schema));
         }
 
-        Ok(Kernel { services, applied })
+        Ok(Kernel {
+            scope,
+            services,
+            applied,
+            schemas,
+        })
     }
 }
 
@@ -399,5 +445,156 @@ mod tests {
         assert!(!valid_plugin_id(""));
         assert!(!valid_plugin_id("Bad"));
         assert!(!valid_plugin_id("-leading"));
+    }
+
+    /// A plugin that registers three cleanups, each appending `base + index`
+    /// to a shared vector.
+    struct Cleaner {
+        id: &'static str,
+        order: Arc<Mutex<Vec<u32>>>,
+        base: u32,
+        schema: Option<Value>,
+    }
+
+    impl Plugin for Cleaner {
+        fn id(&self) -> &'static str {
+            self.id
+        }
+        fn schema(&self) -> Option<Value> {
+            self.schema.clone()
+        }
+        fn apply(&self, ctx: &Ctx, _config: &Value) -> Result<()> {
+            for index in 1..=3 {
+                let order = self.order.clone();
+                let value = self.base + index;
+                ctx.effect(move || order.lock().push(value));
+            }
+            Ok(())
+        }
+    }
+
+    fn cleaner(id: &'static str, order: &Arc<Mutex<Vec<u32>>>, base: u32) -> Mounted {
+        Mounted::bare(Cleaner {
+            id,
+            order: order.clone(),
+            base,
+            schema: None,
+        })
+    }
+
+    #[test]
+    fn cleanups_run_in_reverse_registration_order() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut kernel = Builder::default()
+            .mount(cleaner("cleaner", &order, 0))
+            .build()
+            .expect("kernel builds");
+        kernel.dispose();
+        assert_eq!(*order.lock(), vec![3, 2, 1]);
+    }
+
+    #[test]
+    fn dispose_is_idempotent() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut kernel = Builder::default()
+            .mount(cleaner("cleaner", &order, 0))
+            .build()
+            .expect("kernel builds");
+        kernel.dispose();
+        kernel.dispose();
+        assert_eq!(*order.lock(), vec![3, 2, 1]);
+    }
+
+    #[test]
+    fn cleanups_from_later_plugins_run_first() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut kernel = Builder::default()
+            .mount(cleaner("first", &order, 0))
+            .mount(cleaner("second", &order, 3))
+            .build()
+            .expect("kernel builds");
+        kernel.dispose();
+        assert_eq!(*order.lock(), vec![6, 5, 4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn dropping_the_kernel_runs_cleanups() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let kernel = Builder::default()
+            .mount(cleaner("cleaner", &order, 0))
+            .build()
+            .expect("kernel builds");
+        drop(kernel);
+        assert_eq!(*order.lock(), vec![3, 2, 1]);
+    }
+
+    #[test]
+    fn scope_disposes_exactly_once() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let scope = Scope::new();
+        for index in 1..=3 {
+            let order = order.clone();
+            scope.effect(move || order.lock().push(index));
+        }
+        assert_eq!(scope.len(), 3);
+        scope.clone().dispose();
+        assert!(scope.is_disposed());
+        drop(scope);
+        assert_eq!(*order.lock(), vec![3, 2, 1]);
+    }
+
+    #[test]
+    fn dispose_without_effects_leaves_plugin_metadata_alone() {
+        let mut kernel = Builder::default()
+            .mount(recorder_plugin())
+            .build()
+            .expect("kernel builds");
+        assert_eq!(kernel.applied(), &["recorder"]);
+        let schemas = kernel.plugin_schemas();
+        kernel.dispose();
+        assert_eq!(kernel.applied(), &["recorder"]);
+        assert_eq!(kernel.plugin_schemas(), schemas);
+        assert!(kernel.get::<Recorder>().is_none());
+    }
+
+    #[test]
+    fn dispose_clears_the_service_table() {
+        let mut kernel = Builder::default()
+            .mount(recorder_plugin())
+            .build()
+            .expect("kernel builds");
+        assert!(kernel.get::<Recorder>().is_some());
+        kernel.dispose();
+        assert!(kernel.get::<Recorder>().is_none());
+        assert!(kernel.services().get::<Recorder>().is_none());
+    }
+
+    #[test]
+    fn plugin_schemas_follow_execution_order() {
+        let kernel = Builder::default()
+            .mount(recorder_plugin())
+            .mount(mark("a", &[], false))
+            .build()
+            .expect("kernel builds");
+        let schemas = kernel.plugin_schemas();
+        assert_eq!(schemas.len(), 2);
+        assert_eq!(schemas[0].0, "recorder");
+        assert!(schemas[0].1.is_none());
+        assert_eq!(schemas[1].0, "a");
+        assert_eq!(schemas[1].1, Some(json!({"type": "object"})));
+    }
+
+    #[test]
+    fn effects_registered_from_a_late_context_are_disposed() {
+        let mut kernel = Builder::default()
+            .mount(recorder_plugin())
+            .build()
+            .expect("kernel builds");
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let ctx = kernel.ctx("late");
+        let sink = order.clone();
+        ctx.effect(move || sink.lock().push(9));
+        kernel.dispose();
+        assert_eq!(*order.lock(), vec![9]);
     }
 }

@@ -18,6 +18,11 @@ plugin = "fs"
 critical = true
 
 [[plugins]]
+id = "tool-agent"
+plugin = "agent"
+critical = true
+
+[[plugins]]
 id = "tool-shell"
 plugin = "shell"
 critical = true

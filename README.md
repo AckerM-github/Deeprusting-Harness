@@ -35,6 +35,7 @@ drust run --session <ID> "接着上面那个继续说"   # 在已有会话里再
 drust run --session <ID> --resume   # 续跑上次中断的 run（不带新 prompt）
 drust usage                         # token 与成本汇总（按天/按模型/按会话）
 drust search "关键字"                # 扫会话正文，命中带会话 id 与事件 seq
+drust eval --cases cases.json --recordings run.jsonl   # 离线回放录制的模型回复，跑断言
 drust --mode json run ...           # 每行一个 JSON 事件，便于管道处理
 ```
 
@@ -45,15 +46,24 @@ drust --mode json run ...           # 每行一个 JSON 事件，便于管道处
 
 | 参数 | 默认 | 作用 |
 |---|---|---|
-| `--compact-threshold` / `--compact-keep-recent` / `--compact-min-messages` | 6000 / 6 / 4 | 上下文压缩；阈值 0 关闭 |
+| `--compact-threshold` / `--compact-keep-recent` / `--compact-min-messages` / `--compact-target` | 6000 / 6 / 4 / 0（按阈值一半） | 上下文压缩；阈值 0 关闭 |
 | `--auto-title` | 关 | 第一轮结束后让模型给会话起标题，写成 `session.title` 事件 |
 | `--approval allow` / `deny` | allow | 声明要确认的工具（`shell`）放行还是直接拒 |
 | `--no-subagents` | 开 | 不注册 `subagent` 工具 |
 | `--no-mcp` | 开 | 不加载 `<data-dir>/mcp.toml` |
 | `--preset standard` / `minimal` | 无（用内置工具表） | 用 bundle 预设决定工具来源；`drust presets` 可列出 |
+| `--sandbox read-only` / `workspace-write` / `danger-full-access` | danger-full-access | 用 OS 级沙箱约束每个工具调用；workspace-write 的根是当前目录 |
 
 预设是配置而不是代码分支：`presets/standard.toml` 内嵌在二进制里，运行时可被
 `<data-dir>/presets/<name>.toml` 与 `<data-dir>/plugins.toml` 两层补丁覆盖（同 `id` 即 patch）。
+
+沙箱是"默认关、显式开"的：打开 `workspace-write` 后，shell 在受限 token 下运行、
+fs 工具在动手前先问策略，往工作区外写会得到 `Access to the path ... is denied`（实测）：
+
+```powershell
+drust --sandbox workspace-write run "把构建日志写到 build.log"
+drust --sandbox read-only run "总结一下这个仓库"        # 能读不能写
+```
 
 上下文压缩默认开启（估算 token 超过阈值就把最老的一段换成摘要），三个参数都可调：
 
@@ -113,7 +123,17 @@ cargo build --offline          # 独立 workspace，不参与根 workspace 的�
 
 - **会话**：JSONL 追加、单写者锁、`fold` 投影、续跑（`--resume`）、标题投影与模型起标题、关键词搜索。
 - **循环**：预算（步数/时长/token/成本）、上下文计划、压缩、并行工具批次、取消。
-- **工具**：`read_file` / `write_file` / `list_dir` / `shell`，外加 MCP 服务器与子代理。
+- **工具**：十个内置工具——`read_file` / `write_file` / `list_dir` / `shell` /
+  `working_directory` / `skill` / `memory` / `jobs` / `todo_write` / `present`，外加 MCP 服务器与子代理。
+  工具想改状态时返回 `ToolEffect`，由 loop 写成 `todo.written` / `deliverable.presented` / `task.state`
+  事件（工具从不自己写日志）。`jobs` 是进程级后台命令表（start/list/output/kill），`skill` 读
+  `<cwd>/.drust/skills/*/SKILL.md`，`memory` 读写 `<cwd>/.drust/MEMORY.md`。
+- **界面投影**：`drust-projection` 的注册表把 fold 结果算成
+  `transcript/todos/approvals/deliverables/session/goal/planMode/tasks` 八份文档，
+  桌面端直接渲染（任务面板消费 `todos`/`deliverables`）。
+- **沙箱**：`--sandbox workspace-write` 用 Windows 受限 token + 合成 workspace SID 真的挡住越界写入，
+  `read-only` 连读也按策略拒绝。
+- **评测**：`drust-eval` 录制模型回复并离线回放（`drust eval`），无需网络即可断言一次对话的行为。
 - **审批**：工具声明 `requires_approval`，由 loop 的 `ApprovalPolicy` 决定放行、拒绝还是询问。
 - **遥测**：trace（只有 hash/计数/时延）与 usage 账本，`drust usage` 出汇总。
 - **插件**：`drust-kernel` 的类型化 DI + bundle 层叠（配置即补丁）。
@@ -141,12 +161,15 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "D:/work"]
 | `drust-session` | JSONL 读写、事件 schema、`fold` 投影 |
 | `drust-telemetry` | trace 与 usage 落盘（只存 hash/计数） |
 | `drust-llm` / `drust-llm-openai` | provider seam 与 OpenAI 兼容实现（SSE 增量解析） |
-| `drust-tools` / `drust-tools-builtin` | 工具 seam 与内置工具（read_file/write_file/list_dir/shell） |
+| `drust-tools` / `drust-tools-builtin` | 工具 seam 与十个内置工具（fs / shell / 工作目录 / skill / memory / jobs / todo / present） |
 | `drust-agent` | turn 循环、预算、上下文计划、续跑、压缩、审批、起标题 |
 | `drust-kernel` | 类型化 DI 与插件装配（bundle / patch） |
 | `drust-presets` | bundle 预设：内置 TOML + 两层用户补丁 → 工具注册表 |
 | `drust-mcp` | MCP 子进程客户端与工具适配 |
 | `drust-team` | 子代理宿主（独立会话、深度上限） |
+| `drust-projection` | 界面投影注册表（日志 → 前端要的形状） |
+| `drust-prompt` | 系统提示装配（人格/环境/AGENTS.md/追加段） |
+| `drust-eval` | 录制与离线回放（`drust eval`） |
 | `drust-headless` | 把上面这些组装成"跑一轮"的函数，桌面端复用 |
 | `drust-cli` | `drust` 可执行文件 |
 | `apps/desktop` | Tauri v2 桌面端 |

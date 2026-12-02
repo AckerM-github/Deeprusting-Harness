@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedSender;
 
-use drust_agent::{AgentLoop, ApprovalPolicy, RunHooks};
+use drust_agent::{AgentLoop, RunHooks};
 use drust_core::{now_ms, SessionId};
 use drust_llm::LlmProvider;
 use drust_session::{Origin, RunStatus, SessionHeader, SessionWriter};
@@ -17,6 +17,11 @@ use crate::hooks::{FanoutHooks, OutputHooks};
 use crate::session_store;
 use crate::stream::{StreamHooks, TurnEvent};
 use crate::telemetry::TelemetryHooks;
+
+/// The persona the loop gets when the caller did not supply a system prompt.
+const DEFAULT_PERSONA: &str = "你是 DeepRusting，一个用 Rust 写的编码 agent。\
+你可以读文件、改文件、列目录、跑命令。\
+先看清事实再动手；改完要验证；不确定就说不确定。";
 
 /// What one headless turn produced.
 #[derive(Debug, Clone)]
@@ -228,6 +233,24 @@ fn open_writer(config: &HeadlessConfig, session: Option<&str>) -> Result<Session
     }
 }
 
+/// Assemble the fallback system prompt: persona, local time, working directory,
+/// then every `AGENTS.md` found from the working directory upwards.
+fn default_system() -> String {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let now = drust_core::now_ms();
+    let tz = crate::tz::local_offset_minutes();
+    let context = drust_prompt::PromptContext {
+        cwd: &cwd,
+        now: drust_prompt::TimeParts::from_unix_ms(now, tz),
+        persona: Some(DEFAULT_PERSONA),
+        extra: &[],
+    };
+    drust_prompt::PromptBuilder::new()
+        .with_context(&context)
+        .discover_instructions(&cwd)
+        .render()
+}
+
 async fn build_agent(
     config: &HeadlessConfig,
     session_id: &str,
@@ -250,8 +273,9 @@ async fn build_agent(
         sinks.push(observer);
     }
     let hooks: Arc<dyn RunHooks> = Arc::new(FanoutHooks::new(sinks));
+    let system = config.system.clone().or_else(|| Some(default_system()));
     let mut agent = AgentLoop::new(provider, model, tools)
-        .with_system(config.system.clone())
+        .with_system(system)
         .with_limits(config.limits)
         .with_hooks(hooks);
     if let Some(policy) = config.compaction {
@@ -260,12 +284,26 @@ async fn build_agent(
     if config.auto_title {
         agent = agent.with_auto_title(drust_agent::TitlePolicy::default());
     }
-    let approval = match config.approval {
-        crate::config::ApprovalMode::Allow => ApprovalPolicy::Allow,
-        crate::config::ApprovalMode::Deny => ApprovalPolicy::Deny,
-    };
-    agent = agent.with_approval(approval);
+    agent = agent.with_approval(config.approval_policy());
+    if let Some(sandbox) = build_sandbox(&config.sandbox)? {
+        agent = agent.with_sandbox(sandbox);
+    }
     Ok(agent)
+}
+
+/// Build the OS sandbox, unless the mode is fully permissive.
+///
+/// Full access keeps the unconfined spawn path, so the default behaves exactly
+/// as it did before sandboxing existed.
+fn build_sandbox(
+    mode: &drust_sandbox::SandboxMode,
+) -> Result<Option<Arc<dyn drust_sandbox::Sandbox>>> {
+    if matches!(mode, drust_sandbox::SandboxMode::DangerFullAccess) {
+        return Ok(None);
+    }
+    let sandbox = drust_sandbox_windows::WindowsSandbox::new(mode.clone())
+        .map_err(|err| HeadlessError::BadUsage(format!("sandbox: {err}")))?;
+    Ok(Some(Arc::new(sandbox)))
 }
 
 /// The base registry: a preset's tools, or the built-in four.

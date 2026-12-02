@@ -186,6 +186,30 @@
           </div>
 
           <div class="composer-seat">
+            <div class="task-panel" id="taskPanel" data-open="true" hidden>
+              <button
+                class="task-panel-head"
+                id="taskPanelToggle"
+                type="button"
+                aria-expanded="true"
+                aria-controls="taskPanelBody"
+              >
+                <svg class="icon task-panel-caret" aria-hidden="true"><use href="#i-chevron"></use></svg>
+                <span class="task-panel-title">任务</span>
+                <span class="task-panel-count" id="taskPanelCount"></span>
+              </button>
+              <div class="task-panel-body" id="taskPanelBody">
+                <section class="task-section" id="todosSection" hidden>
+                  <h3 class="task-section-title">待办<span class="task-section-meta" id="todosMeta"></span></h3>
+                  <ul class="task-todos" id="todosList"></ul>
+                </section>
+                <section class="task-section" id="deliverablesSection" hidden>
+                  <h3 class="task-section-title">交付文件<span class="task-section-meta" id="deliverablesMeta"></span></h3>
+                  <ul class="task-files" id="deliverablesList"></ul>
+                </section>
+              </div>
+            </div>
+
             <div class="error-bar" id="errorBar" role="alert" hidden>
               <svg class="icon error-bar-icon" aria-hidden="true"><use href="#i-alert"></use></svg>
               <div class="error-bar-body">
@@ -282,6 +306,18 @@
             </div>
             <input class="settings-input" id="setSystemInput" type="text" spellcheck="false" autocomplete="off" placeholder="追加给模型的 system 提示，留空则清除" />
           </div>
+
+          <div class="settings-field">
+            <div class="settings-field-head">
+              <span class="settings-label">执行命令前需要确认</span>
+              <span class="settings-value" id="setAskShellValue">开启</span>
+            </div>
+            <label class="settings-check" id="setAskShellCheck">
+              <input id="setAskShellInput" type="checkbox" checked />
+              <span>需要审批的工具（例如 shell）在窗口里询问后再执行</span>
+            </label>
+            <p class="settings-hint">关闭后这些工具会直接执行、不再询问；只在信任当前任务时关闭。</p>
+          </div>
         </div>
 
         <div class="settings-theme">
@@ -322,6 +358,29 @@
         <div class="settings-actions">
           <button class="ghost-btn" id="confirmCancel" type="button">取消</button>
           <button class="primary-btn danger-btn" id="confirmOk" type="button">删除</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog class="settings approval-dialog" id="approvalDialog" aria-label="工具调用确认">
+      <form class="settings-card" method="dialog">
+        <header class="settings-head">
+          <h2 class="settings-title">需要确认</h2>
+          <button class="icon-btn" id="approvalClose" type="button" aria-label="拒绝并关闭">
+            <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
+          </button>
+        </header>
+        <p class="confirm-text" id="approvalText">允许这次工具调用吗？</p>
+        <div class="approval-meta">
+          <span class="approval-label">工具</span>
+          <code class="approval-tool" id="approvalTool">—</code>
+        </div>
+        <p class="approval-reason" id="approvalReason" hidden></p>
+        <pre class="approval-args" id="approvalArgs"></pre>
+        <p class="approval-hint">拒绝或按 Esc 会取消这次调用；超时未回答同样按拒绝处理。</p>
+        <div class="settings-actions">
+          <button class="ghost-btn" id="approvalDeny" type="button">拒绝</button>
+          <button class="primary-btn" id="approvalAllow" type="button">允许</button>
         </div>
       </form>
     </dialog>

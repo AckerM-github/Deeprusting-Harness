@@ -423,6 +423,56 @@ pub struct DeliverablePresentedData {
     pub files: Vec<DeliverableData>,
 }
 
+/// Payload of `task.state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskStateData {
+    /// Stable task id the log assigns.
+    pub task_id: String,
+    /// One of pending / running / completed / failed / cancelled.
+    pub status: String,
+    /// Human-facing task title.
+    pub title: String,
+    /// Who currently owns the task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    /// Free-form progress detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Payload of `task.handoff`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskHandoffData {
+    /// Task being handed over.
+    pub task_id: String,
+    /// Who gives it up.
+    pub from: String,
+    /// Who takes it over.
+    pub to: String,
+    /// Optional context passed along with the handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Payload of `task.handoff.result`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskHandoffResultData {
+    /// Task whose handoff finished.
+    pub task_id: String,
+    /// Who gave it up.
+    pub from: String,
+    /// Who took it over.
+    pub to: String,
+    /// Whether the receiver accepted the handoff.
+    pub ok: bool,
+    /// Optional reason or outcome detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 /// Payload of an event that carries nothing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -513,6 +563,15 @@ pub enum EventKind {
     /// Files were presented.
     #[serde(rename = "deliverable.presented")]
     DeliverablePresented(DeliverablePresentedData),
+    /// A task's state was recorded.
+    #[serde(rename = "task.state")]
+    TaskState(TaskStateData),
+    /// A task changed hands.
+    #[serde(rename = "task.handoff")]
+    TaskHandoff(TaskHandoffData),
+    /// A task handoff finished.
+    #[serde(rename = "task.handoff.result")]
+    TaskHandoffResult(TaskHandoffResultData),
 }
 
 impl EventKind {
@@ -546,6 +605,9 @@ impl EventKind {
             EventKind::PlanMode(_) => "plan.mode",
             EventKind::TodoWritten(_) => "todo.written",
             EventKind::DeliverablePresented(_) => "deliverable.presented",
+            EventKind::TaskState(_) => "task.state",
+            EventKind::TaskHandoff(_) => "task.handoff",
+            EventKind::TaskHandoffResult(_) => "task.handoff.result",
         }
     }
 
@@ -577,7 +639,10 @@ impl EventKind {
             | EventKind::GoalChanged(_)
             | EventKind::PlanMode(_)
             | EventKind::TodoWritten(_)
-            | EventKind::DeliverablePresented(_) => Correlation::Free,
+            | EventKind::DeliverablePresented(_)
+            | EventKind::TaskState(_)
+            | EventKind::TaskHandoff(_)
+            | EventKind::TaskHandoffResult(_) => Correlation::Free,
         }
     }
 
@@ -631,6 +696,75 @@ mod tests {
         );
         let back: EventKind = serde_json::from_str(&json).unwrap();
         assert_eq!(back, event);
+    }
+
+    #[test]
+    fn task_events_round_trip_through_the_wire() {
+        let state = EventKind::TaskState(TaskStateData {
+            task_id: "task_0123456789abcdef".to_string(),
+            status: "running".to_string(),
+            title: "render the task panel".to_string(),
+            assignee: Some("agent-1".to_string()),
+            detail: Some("wiring events".to_string()),
+        });
+        let json = serde_json::to_string(&state).unwrap();
+        assert!(json.contains(r#""type":"task.state""#), "{json}");
+        assert!(
+            json.contains(r#""task_id":"task_0123456789abcdef""#),
+            "{json}"
+        );
+        let back: EventKind = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, state);
+        assert_eq!(
+            EventKind::TaskState(TaskStateData {
+                task_id: "t".to_string(),
+                status: "pending".to_string(),
+                title: "t".to_string(),
+                assignee: None,
+                detail: None,
+            })
+            .correlation(),
+            Correlation::Free
+        );
+
+        let handoff = EventKind::TaskHandoff(TaskHandoffData {
+            task_id: "task_0123456789abcdef".to_string(),
+            from: "agent-1".to_string(),
+            to: "agent-2".to_string(),
+            note: Some("finish the projection".to_string()),
+        });
+        let json = serde_json::to_string(&handoff).unwrap();
+        assert!(json.contains(r#""type":"task.handoff""#), "{json}");
+        let back: EventKind = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, handoff);
+
+        let result = EventKind::TaskHandoffResult(TaskHandoffResultData {
+            task_id: "task_0123456789abcdef".to_string(),
+            from: "agent-1".to_string(),
+            to: "agent-2".to_string(),
+            ok: false,
+            detail: Some("out of budget".to_string()),
+        });
+        let json = serde_json::to_string(&result).unwrap();
+        assert!(json.contains(r#""type":"task.handoff.result""#), "{json}");
+        let back: EventKind = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, result);
+    }
+
+    #[test]
+    fn task_state_omits_absent_optional_fields() {
+        let state = EventKind::TaskState(TaskStateData {
+            task_id: "task_0123456789abcdef".to_string(),
+            status: "pending".to_string(),
+            title: "no owner yet".to_string(),
+            assignee: None,
+            detail: None,
+        });
+        let json = serde_json::to_string(&state).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"task.state","data":{"task_id":"task_0123456789abcdef","status":"pending","title":"no owner yet"}}"#
+        );
     }
 
     #[test]

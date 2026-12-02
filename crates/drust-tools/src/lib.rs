@@ -9,4 +9,4 @@ mod tool;
 
 pub use error::{Result, ToolError};
 pub use registry::Registry;
-pub use tool::{valid_tool_name, Tool, ToolContext, ToolOutcome, ToolSpecView};
+pub use tool::{valid_tool_name, Tool, ToolContext, ToolEffect, ToolOutcome, ToolSpecView};

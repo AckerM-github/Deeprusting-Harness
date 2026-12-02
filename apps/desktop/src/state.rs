@@ -3,10 +3,12 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+use drust_agent::Approver;
 use drust_headless::{CancelToken, CompactionPolicy, HeadlessConfig, OutputMode};
 
+use crate::approval::TauriApprover;
 use crate::settings::Settings;
 
 /// Everything a command needs, held for the life of the window.
@@ -16,6 +18,7 @@ pub struct AppState {
     config: Mutex<HeadlessConfig>,
     cancel: Mutex<CancelToken>,
     running: AtomicBool,
+    approver: Mutex<Option<Arc<TauriApprover>>>,
 }
 
 impl AppState {
@@ -23,13 +26,14 @@ impl AppState {
     pub fn new() -> Result<Self, String> {
         let data_dir = drust_headless::data_dir().map_err(|err| err.to_string())?;
         let settings = Settings::load(&data_dir);
-        let config = build_config(&data_dir, &settings);
+        let config = build_config(&data_dir, &settings, None);
         Ok(Self {
             data_dir,
             settings: Mutex::new(settings),
             config: Mutex::new(config),
             cancel: Mutex::new(CancelToken::new()),
             running: AtomicBool::new(false),
+            approver: Mutex::new(None),
         })
     }
 
@@ -61,7 +65,7 @@ impl AppState {
     /// Replace the settings, persist them, and rebuild the configuration.
     pub fn update_settings(&self, settings: Settings) -> Result<(), String> {
         settings.save(&self.data_dir)?;
-        let config = build_config(&self.data_dir, &settings);
+        let config = build_config(&self.data_dir, &settings, self.approver());
         if let Ok(mut slot) = self.config.lock() {
             *slot = config;
         }
@@ -69,6 +73,44 @@ impl AppState {
             *slot = settings;
         }
         Ok(())
+    }
+
+    /// Attach the window approver and rebuild the configuration around it.
+    ///
+    /// Called once from the Tauri setup hook: the handle only exists after the
+    /// builder starts, and the window must not be able to hold a config whose
+    /// approval mode expects an approver it does not have.
+    pub fn set_approver(&self, approver: Arc<TauriApprover>) {
+        let attached: Arc<dyn Approver> = approver.clone();
+        if let Ok(mut slot) = self.approver.lock() {
+            *slot = Some(approver);
+        }
+        let settings = self.settings();
+        let config = build_config(&self.data_dir, &settings, Some(attached));
+        if let Ok(mut slot) = self.config.lock() {
+            *slot = config;
+        }
+    }
+
+    /// The window approver, when one is attached.
+    fn approver(&self) -> Option<Arc<dyn Approver>> {
+        self.approver
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|approver| approver.clone() as Arc<dyn Approver>))
+    }
+
+    /// Resolve one pending confirmation. Returns whether the id was waiting.
+    pub fn decide_approval(&self, approval_id: &str, allowed: bool) -> bool {
+        let approver = self
+            .approver
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().cloned());
+        match approver {
+            Some(approver) => approver.resolve(approval_id, allowed),
+            None => false,
+        }
     }
 
     /// Claim the single running-turn slot.
@@ -102,7 +144,11 @@ impl AppState {
     }
 }
 
-fn build_config(data_dir: &std::path::Path, settings: &Settings) -> HeadlessConfig {
+fn build_config(
+    data_dir: &std::path::Path,
+    settings: &Settings,
+    approver: Option<Arc<dyn Approver>>,
+) -> HeadlessConfig {
     HeadlessConfig {
         data_dir: data_dir.to_path_buf(),
         model: settings
@@ -128,11 +174,20 @@ fn build_config(data_dir: &std::path::Path, settings: &Settings) -> HeadlessConf
         // Naming a session costs one small model call after its first run, and
         // it is what puts a title in the sidebar instead of a derived first line.
         auto_title: true,
-        // The window has no approval UI yet, so tools that ask for it run
-        // unattended; a read-only registry is still the safer default later.
-        approval: drust_headless::ApprovalMode::Allow,
+        // With the window's confirmation dialog attached, tools that ask for
+        // approval are gated on it. Without one (never in the running app, but
+        // possible during tests) the headless default stays Allow.
+        approval: if settings.ask_shell {
+            drust_headless::ApprovalMode::Ask
+        } else {
+            drust_headless::ApprovalMode::Allow
+        },
         subagents: true,
         mcp: true,
         preset: None,
+        approver: if settings.ask_shell { approver } else { None },
+        // The window runs with the user's own permissions, exactly like the
+        // headless default; OS-level confinement is not selectable from the UI.
+        sandbox: drust_headless::SandboxMode::DangerFullAccess,
     }
 }

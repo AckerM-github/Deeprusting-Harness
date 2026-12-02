@@ -2,7 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
-use drust_agent::{BudgetLimits, CompactionPolicy};
+use std::sync::Arc;
+use std::time::Duration;
+
+use drust_agent::{Approver, BudgetLimits, CompactionPolicy, DenyAll};
+use drust_sandbox::SandboxMode;
 
 use crate::error::{HeadlessError, Result};
 
@@ -18,9 +22,6 @@ pub enum OutputMode {
 }
 
 /// How a tool call that declares `requires_approval` is treated.
-///
-/// `Ask` is not offered here because it needs a human on the other end; the
-/// embedding (for example the desktop app) builds that policy itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ApprovalMode {
     /// Run the tool without asking.
@@ -28,10 +29,17 @@ pub enum ApprovalMode {
     Allow,
     /// Refuse the call and record a failed tool result.
     Deny,
+    /// Ask the embedder's approver. Without one the call is refused, so a
+    /// missing UI fails closed instead of running the command silently.
+    Ask,
 }
 
+/// How long an `Ask` approval waits for a human before it is treated as
+/// unavailable.
+pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// Runtime configuration for one process.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HeadlessConfig {
     /// Root data directory.
     pub data_dir: PathBuf,
@@ -63,6 +71,34 @@ pub struct HeadlessConfig {
     pub mcp: bool,
     /// Preset to assemble the tool set from; none uses the built-in registry.
     pub preset: Option<String>,
+    /// Who answers `ApprovalMode::Ask`. `None` means nobody, which refuses.
+    pub approver: Option<Arc<dyn Approver>>,
+    /// OS-level confinement for every tool call.
+    ///
+    /// `danger-full-access` (the default) runs exactly as before; the other
+    /// modes route commands through the platform sandbox and vet every path.
+    pub sandbox: SandboxMode,
+}
+
+impl std::fmt::Debug for HeadlessConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeadlessConfig")
+            .field("data_dir", &self.data_dir)
+            .field("model", &self.model)
+            .field("base_url", &self.base_url)
+            .field("system", &self.system)
+            .field("limits", &self.limits)
+            .field("mode", &self.mode)
+            .field("compaction", &self.compaction)
+            .field("auto_title", &self.auto_title)
+            .field("approval", &self.approval)
+            .field("subagents", &self.subagents)
+            .field("mcp", &self.mcp)
+            .field("preset", &self.preset)
+            .field("approver", &self.approver.as_ref().map(|_| "<approver>"))
+            .field("sandbox", &self.sandbox)
+            .finish()
+    }
 }
 
 impl HeadlessConfig {
@@ -83,6 +119,8 @@ impl HeadlessConfig {
             subagents: true,
             mcp: true,
             preset: None,
+            approver: None,
+            sandbox: SandboxMode::DangerFullAccess,
         })
     }
 
@@ -124,6 +162,18 @@ impl HeadlessConfig {
     /// Path to the data directory, for messages.
     pub fn root(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// The approval policy this configuration asks for.
+    pub fn approval_policy(&self) -> drust_agent::ApprovalPolicy {
+        match self.approval {
+            ApprovalMode::Allow => drust_agent::ApprovalPolicy::Allow,
+            ApprovalMode::Deny => drust_agent::ApprovalPolicy::Deny,
+            ApprovalMode::Ask => drust_agent::ApprovalPolicy::Ask {
+                approver: self.approver.clone().unwrap_or_else(|| Arc::new(DenyAll)),
+                timeout: Some(APPROVAL_TIMEOUT),
+            },
+        }
     }
 
     /// Reject a configuration with no reachable provider settings.

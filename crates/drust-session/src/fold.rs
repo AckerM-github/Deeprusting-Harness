@@ -9,7 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use drust_core::{Message, MessageId, Part, Role, TurnId};
 
 use crate::envelope::Event;
-use crate::event::{CompactionDoneData, EventKind, TurnReason};
+use crate::event::{
+    CompactionDoneData, EventKind, TaskHandoffData, TaskHandoffResultData, TaskStateData,
+    TurnReason,
+};
 use crate::header::SessionHeader;
 
 /// A todo item, as recorded by `todo.written`.
@@ -30,6 +33,53 @@ pub struct Deliverable {
     pub description: Option<String>,
 }
 
+/// The run goal, as recorded by `goal.changed`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoalState {
+    /// Stable goal id the log assigns.
+    pub goal_id: String,
+    /// The objective text shown to the user.
+    pub objective: String,
+    /// Revision the goal had when the state was recorded.
+    pub revision: u64,
+    /// One of active / paused / done.
+    pub status: String,
+    /// Model rounds this goal has started so far.
+    pub rounds_started: u32,
+}
+
+/// One handoff recorded on a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskHandoff {
+    /// Who gave the task up.
+    pub from: String,
+    /// Who took it over.
+    pub to: String,
+    /// Optional context passed along with the handoff.
+    pub note: Option<String>,
+    /// Whether the receiver accepted it; `None` until a result is recorded.
+    pub result: Option<bool>,
+    /// Optional reason or outcome detail from the result event.
+    pub result_detail: Option<String>,
+}
+
+/// A task as recorded by `task.state` and its handoffs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskView {
+    /// Stable task id the log assigns.
+    pub task_id: String,
+    /// Human-facing task title.
+    pub title: String,
+    /// One of pending / running / completed / failed / cancelled.
+    pub status: String,
+    /// Who currently owns the task.
+    pub assignee: Option<String>,
+    /// Free-form progress detail.
+    pub detail: Option<String>,
+    /// Handoffs in the order they were recorded.
+    pub handoffs: Vec<TaskHandoff>,
+}
+
 /// Session-wide state accumulated from state events.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionState {
@@ -45,6 +95,12 @@ pub struct SessionState {
     pub todos: Vec<TodoItem>,
     /// Files presented to the user.
     pub deliverables: Vec<Deliverable>,
+    /// Task panel entries, in the order their first state event appeared.
+    pub tasks: Vec<TaskView>,
+    /// Active plan mode, when the log turned it on.
+    pub plan_mode: Option<String>,
+    /// Current run goal, when one was set.
+    pub goal: Option<GoalState>,
 }
 
 /// An approval the log shows as requested but not decided.
@@ -195,6 +251,32 @@ pub fn fold(header: &SessionHeader, events: &[Event]) -> SessionView {
                     })
                     .collect();
             }
+            EventKind::TaskState(data) => {
+                if !TASK_STATUSES.contains(&data.status.as_str()) {
+                    view.issues.push(FoldIssue {
+                        seq: event.seq,
+                        detail: format!(
+                            "task.state for task {} has unknown status {:?}",
+                            data.task_id, data.status
+                        ),
+                    });
+                }
+                upsert_task(&mut view.state.tasks, data);
+            }
+            EventKind::TaskHandoff(data) => apply_handoff(&mut view, event, data),
+            EventKind::TaskHandoffResult(data) => apply_handoff_result(&mut view, event, data),
+            EventKind::GoalChanged(data) => {
+                view.state.goal = data.goal.as_ref().map(|goal| GoalState {
+                    goal_id: goal.goal_id.clone(),
+                    objective: goal.objective.clone(),
+                    revision: goal.revision,
+                    status: goal.status.clone(),
+                    rounds_started: data.rounds_started,
+                });
+            }
+            EventKind::PlanMode(data) => {
+                view.state.plan_mode = Some(data.mode.clone());
+            }
             EventKind::RunStarted(_)
             | EventKind::RunCheckpoint(_)
             | EventKind::RunFinished(_)
@@ -203,9 +285,7 @@ pub fn fold(header: &SessionHeader, events: &[Event]) -> SessionView {
             | EventKind::ToolCall(_)
             | EventKind::PresetSelected(_)
             | EventKind::PermissionPolicy(_)
-            | EventKind::SandboxMode(_)
-            | EventKind::GoalChanged(_)
-            | EventKind::PlanMode(_) => {}
+            | EventKind::SandboxMode(_) => {}
         }
     }
 
@@ -235,6 +315,94 @@ fn replace_message(view: &mut SessionView, event: &Event, id: &MessageId, messag
             seq: event.seq,
             detail: format!("message.replaced references unknown message {id}"),
         });
+    }
+}
+
+/// Statuses a `task.state` event may carry.
+const TASK_STATUSES: [&str; 5] = ["pending", "running", "completed", "failed", "cancelled"];
+
+/// Apply a `task.state`: update the existing task in place or append a new one.
+///
+/// Updating keeps the handoff history, so a state change never erases it.
+fn upsert_task(tasks: &mut Vec<TaskView>, data: &TaskStateData) {
+    match tasks.iter_mut().find(|task| task.task_id == data.task_id) {
+        Some(task) => {
+            task.title = data.title.clone();
+            task.status = data.status.clone();
+            task.assignee = data.assignee.clone();
+            task.detail = data.detail.clone();
+        }
+        None => tasks.push(TaskView {
+            task_id: data.task_id.clone(),
+            title: data.title.clone(),
+            status: data.status.clone(),
+            assignee: data.assignee.clone(),
+            detail: data.detail.clone(),
+            handoffs: Vec::new(),
+        }),
+    }
+}
+
+/// Apply a `task.handoff`: append it to the task, creating a placeholder when
+/// the state event has not been seen yet.
+fn apply_handoff(view: &mut SessionView, event: &Event, data: &TaskHandoffData) {
+    let handoff = TaskHandoff {
+        from: data.from.clone(),
+        to: data.to.clone(),
+        note: data.note.clone(),
+        result: None,
+        result_detail: None,
+    };
+    match view
+        .state
+        .tasks
+        .iter_mut()
+        .find(|task| task.task_id == data.task_id)
+    {
+        Some(task) => task.handoffs.push(handoff),
+        None => {
+            let task_id = data.task_id.clone();
+            view.state.tasks.push(TaskView {
+                task_id: task_id.clone(),
+                title: String::new(),
+                status: "pending".to_string(),
+                assignee: None,
+                detail: None,
+                handoffs: vec![handoff],
+            });
+            view.issues.push(FoldIssue {
+                seq: event.seq,
+                detail: format!("task.handoff references unknown task {task_id}"),
+            });
+        }
+    }
+}
+
+/// Apply a `task.handoff.result`: fill the most recent open handoff for the
+/// same pair of agents.
+fn apply_handoff_result(view: &mut SessionView, event: &Event, data: &TaskHandoffResultData) {
+    let matched = view
+        .state
+        .tasks
+        .iter_mut()
+        .find(|task| task.task_id == data.task_id)
+        .and_then(|task| {
+            task.handoffs.iter_mut().rev().find(|handoff| {
+                handoff.from == data.from && handoff.to == data.to && handoff.result.is_none()
+            })
+        });
+    match matched {
+        Some(handoff) => {
+            handoff.result = Some(data.ok);
+            handoff.result_detail = data.detail.clone();
+        }
+        None => view.issues.push(FoldIssue {
+            seq: event.seq,
+            detail: format!(
+                "task.handoff.result for task {} matches no open {} -> {} handoff",
+                data.task_id, data.from, data.to
+            ),
+        }),
     }
 }
 
@@ -387,7 +555,10 @@ fn repair_tool_pairs(
 mod tests {
     use super::*;
     use crate::envelope::EventIds;
-    use crate::event::{AssistantMessageData, FinishReason, MessageData, TurnEndedData};
+    use crate::event::{
+        AssistantMessageData, FinishReason, GoalChangedData, GoalData, MessageData, PlanModeData,
+        TurnEndedData,
+    };
     use crate::header::{Origin, SessionHeader};
     use drust_core::{CallId, MessageSource, RunId, StepId, TraceId};
 
@@ -823,5 +994,359 @@ mod tests {
             vec!["second summary".to_string(), "fourth".to_string()]
         );
         assert_eq!(view.last_message_id.as_ref(), Some(&fourth.id));
+    }
+
+    #[test]
+    fn goal_changed_records_the_goal_state() {
+        let header = header();
+        let events = vec![
+            Event::new(
+                1,
+                10,
+                EventIds::default(),
+                EventKind::GoalChanged(GoalChangedData {
+                    goal: Some(GoalData {
+                        goal_id: "goal_0123456789abcdef".to_string(),
+                        objective: "ship the projection registry".to_string(),
+                        revision: 3,
+                        status: "active".to_string(),
+                    }),
+                    rounds_started: 2,
+                }),
+            ),
+            Event::new(
+                2,
+                11,
+                EventIds::default(),
+                EventKind::PlanMode(PlanModeData {
+                    mode: "plan".to_string(),
+                }),
+            ),
+        ];
+
+        let view = fold(&header, &events);
+        assert!(view.issues.is_empty(), "issues: {:?}", view.issues);
+        assert_eq!(
+            view.state.goal,
+            Some(GoalState {
+                goal_id: "goal_0123456789abcdef".to_string(),
+                objective: "ship the projection registry".to_string(),
+                revision: 3,
+                status: "active".to_string(),
+                rounds_started: 2,
+            })
+        );
+        assert_eq!(view.state.plan_mode.as_deref(), Some("plan"));
+    }
+
+    #[test]
+    fn goal_changed_with_no_goal_clears_the_state() {
+        let header = header();
+        let events = vec![
+            Event::new(
+                1,
+                10,
+                EventIds::default(),
+                EventKind::GoalChanged(GoalChangedData {
+                    goal: Some(GoalData {
+                        goal_id: "goal_0123456789abcdef".to_string(),
+                        objective: "finish the task".to_string(),
+                        revision: 1,
+                        status: "active".to_string(),
+                    }),
+                    rounds_started: 0,
+                }),
+            ),
+            Event::new(
+                2,
+                11,
+                EventIds::default(),
+                EventKind::GoalChanged(GoalChangedData {
+                    goal: None,
+                    rounds_started: 1,
+                }),
+            ),
+        ];
+
+        let view = fold(&header, &events);
+        assert_eq!(view.state.goal, None);
+        assert_eq!(view.state.plan_mode, None);
+    }
+
+    #[test]
+    fn plan_mode_changes_track_the_latest_mode() {
+        let header = header();
+        let events = vec![
+            Event::new(
+                1,
+                10,
+                EventIds::default(),
+                EventKind::PlanMode(PlanModeData {
+                    mode: "plan".to_string(),
+                }),
+            ),
+            Event::new(
+                2,
+                11,
+                EventIds::default(),
+                EventKind::PlanMode(PlanModeData {
+                    mode: "execute".to_string(),
+                }),
+            ),
+        ];
+
+        let view = fold(&header, &events);
+        assert_eq!(view.state.plan_mode.as_deref(), Some("execute"));
+    }
+
+    #[test]
+    fn task_state_upserts_in_place_and_keeps_handoffs() {
+        let header = header();
+        let events = vec![
+            Event::new(
+                1,
+                10,
+                EventIds::default(),
+                EventKind::TaskState(TaskStateData {
+                    task_id: "task_1".to_string(),
+                    status: "pending".to_string(),
+                    title: "first pass".to_string(),
+                    assignee: None,
+                    detail: None,
+                }),
+            ),
+            Event::new(
+                2,
+                11,
+                EventIds::default(),
+                EventKind::TaskHandoff(TaskHandoffData {
+                    task_id: "task_1".to_string(),
+                    from: "agent-a".to_string(),
+                    to: "agent-b".to_string(),
+                    note: Some("take over".to_string()),
+                }),
+            ),
+            Event::new(
+                3,
+                12,
+                EventIds::default(),
+                EventKind::TaskState(TaskStateData {
+                    task_id: "task_1".to_string(),
+                    status: "running".to_string(),
+                    title: "second pass".to_string(),
+                    assignee: Some("agent-b".to_string()),
+                    detail: Some("halfway".to_string()),
+                }),
+            ),
+            Event::new(
+                4,
+                13,
+                EventIds::default(),
+                EventKind::TaskState(TaskStateData {
+                    task_id: "task_2".to_string(),
+                    status: "pending".to_string(),
+                    title: "a later task".to_string(),
+                    assignee: None,
+                    detail: None,
+                }),
+            ),
+        ];
+
+        let view = fold(&header, &events);
+        assert!(view.issues.is_empty(), "{:?}", view.issues);
+        assert_eq!(view.state.tasks.len(), 2);
+        let first = &view.state.tasks[0];
+        assert_eq!(first.task_id, "task_1");
+        assert_eq!(first.title, "second pass");
+        assert_eq!(first.status, "running");
+        assert_eq!(first.assignee.as_deref(), Some("agent-b"));
+        assert_eq!(first.detail.as_deref(), Some("halfway"));
+        // The in-place update keeps the handoff history.
+        assert_eq!(first.handoffs.len(), 1);
+        assert_eq!(first.handoffs[0].from, "agent-a");
+        assert_eq!(first.handoffs[0].to, "agent-b");
+        assert_eq!(first.handoffs[0].note.as_deref(), Some("take over"));
+        assert_eq!(first.handoffs[0].result, None);
+        // A new task id appends at the tail.
+        assert_eq!(view.state.tasks[1].task_id, "task_2");
+    }
+
+    #[test]
+    fn task_handoff_without_a_state_event_leaves_a_placeholder() {
+        let header = header();
+        let events = vec![Event::new(
+            1,
+            10,
+            EventIds::default(),
+            EventKind::TaskHandoff(TaskHandoffData {
+                task_id: "task_9".to_string(),
+                from: "agent-a".to_string(),
+                to: "agent-b".to_string(),
+                note: None,
+            }),
+        )];
+
+        let view = fold(&header, &events);
+        assert_eq!(view.state.tasks.len(), 1);
+        let placeholder = &view.state.tasks[0];
+        assert_eq!(placeholder.task_id, "task_9");
+        assert_eq!(placeholder.title, "");
+        assert_eq!(placeholder.status, "pending");
+        assert_eq!(placeholder.assignee, None);
+        assert_eq!(placeholder.detail, None);
+        assert_eq!(placeholder.handoffs.len(), 1);
+        assert_eq!(placeholder.handoffs[0].result, None);
+        assert_eq!(view.issues.len(), 1);
+        assert!(
+            view.issues[0].detail.contains("unknown task task_9"),
+            "{}",
+            view.issues[0].detail
+        );
+    }
+
+    #[test]
+    fn task_handoff_result_fills_the_most_recent_open_handoff() {
+        let header = header();
+        let handoff = |seq: i64, to: &str, note: &str| {
+            Event::new(
+                seq as u64,
+                10 + seq,
+                EventIds::default(),
+                EventKind::TaskHandoff(TaskHandoffData {
+                    task_id: "task_1".to_string(),
+                    from: "agent-a".to_string(),
+                    to: to.to_string(),
+                    note: Some(note.to_string()),
+                }),
+            )
+        };
+        let result = |seq: i64, to: &str, ok: bool| {
+            Event::new(
+                seq as u64,
+                10 + seq,
+                EventIds::default(),
+                EventKind::TaskHandoffResult(TaskHandoffResultData {
+                    task_id: "task_1".to_string(),
+                    from: "agent-a".to_string(),
+                    to: to.to_string(),
+                    ok,
+                    detail: Some(format!("detail {seq}")),
+                }),
+            )
+        };
+        let events = vec![
+            Event::new(
+                1,
+                10,
+                EventIds::default(),
+                EventKind::TaskState(TaskStateData {
+                    task_id: "task_1".to_string(),
+                    status: "running".to_string(),
+                    title: "wire the task panel".to_string(),
+                    assignee: Some("agent-a".to_string()),
+                    detail: None,
+                }),
+            ),
+            handoff(2, "agent-b", "one"),
+            handoff(3, "agent-b", "two"),
+            handoff(4, "agent-c", "three"),
+            result(5, "agent-b", true),
+        ];
+
+        let view = fold(&header, &events);
+        assert!(view.issues.is_empty(), "{:?}", view.issues);
+        let handoffs = &view.state.tasks[0].handoffs;
+        assert_eq!(handoffs.len(), 3);
+        // Only the most recent open handoff for agent-a -> agent-b is filled.
+        assert_eq!(handoffs[0].result, None);
+        assert_eq!(handoffs[1].result, Some(true));
+        assert_eq!(handoffs[1].result_detail.as_deref(), Some("detail 5"));
+        assert_eq!(handoffs[2].result, None);
+    }
+
+    #[test]
+    fn task_handoff_result_without_an_open_handoff_is_an_issue() {
+        let header = header();
+        let events = vec![
+            Event::new(
+                1,
+                10,
+                EventIds::default(),
+                EventKind::TaskState(TaskStateData {
+                    task_id: "task_1".to_string(),
+                    status: "pending".to_string(),
+                    title: "idle".to_string(),
+                    assignee: None,
+                    detail: None,
+                }),
+            ),
+            Event::new(
+                2,
+                11,
+                EventIds::default(),
+                EventKind::TaskHandoffResult(TaskHandoffResultData {
+                    task_id: "task_1".to_string(),
+                    from: "agent-a".to_string(),
+                    to: "agent-b".to_string(),
+                    ok: true,
+                    detail: None,
+                }),
+            ),
+            Event::new(
+                3,
+                12,
+                EventIds::default(),
+                EventKind::TaskHandoffResult(TaskHandoffResultData {
+                    task_id: "task_missing".to_string(),
+                    from: "agent-a".to_string(),
+                    to: "agent-b".to_string(),
+                    ok: false,
+                    detail: None,
+                }),
+            ),
+        ];
+
+        let view = fold(&header, &events);
+        assert_eq!(view.issues.len(), 2);
+        assert!(
+            view.issues[0].detail.contains("matches no open"),
+            "{}",
+            view.issues[0].detail
+        );
+        assert!(
+            view.issues[1].detail.contains("matches no open"),
+            "{}",
+            view.issues[1].detail
+        );
+        assert_eq!(view.state.tasks.len(), 1);
+        assert!(view.state.tasks[0].handoffs.is_empty());
+    }
+
+    #[test]
+    fn task_state_with_an_unknown_status_is_an_issue() {
+        let header = header();
+        let events = vec![Event::new(
+            1,
+            10,
+            EventIds::default(),
+            EventKind::TaskState(TaskStateData {
+                task_id: "task_1".to_string(),
+                status: "blocked".to_string(),
+                title: "waiting".to_string(),
+                assignee: None,
+                detail: None,
+            }),
+        )];
+
+        let view = fold(&header, &events);
+        assert_eq!(view.issues.len(), 1);
+        assert!(
+            view.issues[0].detail.contains("unknown status"),
+            "{}",
+            view.issues[0].detail
+        );
+        // The event is still applied verbatim instead of being dropped.
+        assert_eq!(view.state.tasks.len(), 1);
+        assert_eq!(view.state.tasks[0].status, "blocked");
     }
 }

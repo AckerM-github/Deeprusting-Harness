@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use drust_kernel::{Ctx, KernelError, Plugin, Registry as FactoryRegistry, Result as KernelResult};
 use drust_tools::{Result as ToolResult, Tool, ToolContext, ToolOutcome};
-use drust_tools_builtin::{ListDir, ReadFile, Shell, WriteFile};
+use drust_tools_builtin::{
+    Jobs, ListDir, Memory, Present, ReadFile, Shell, Skill, TodoWrite, WorkingDirectory, WriteFile,
+};
 use serde_json::{json, Value};
 
 use crate::host::ToolHost;
@@ -13,6 +15,8 @@ use crate::host::ToolHost;
 const FS_PLUGIN_ID: &str = "tool-fs";
 /// Plugin id of the shell tool group.
 const SHELL_PLUGIN_ID: &str = "tool-shell";
+/// Plugin id of the agent bookkeeping tool group.
+const AGENT_PLUGIN_ID: &str = "tool-agent";
 /// Plugin id the `noop` factory builds.
 const NOOP_PLUGIN_ID: &str = "tool-noop";
 
@@ -157,6 +161,69 @@ impl Plugin for ShellTools {
     }
 }
 
+/// The agent bookkeeping tool group (`tool-agent`): `todo_write`, `present`,
+/// `working_directory`, `skill`, `memory`.
+///
+/// These tools never touch the session log themselves: they return
+/// `ToolEffect` values, and the agent loop turns those into
+/// `todo.written` / `deliverable.presented` events after the tool result is
+/// durable.
+///
+/// Configuration (the `[plugins.config]` table of the bundle row):
+///
+/// - `enabled` (boolean, default `true`): set to `false` to register no tools.
+pub struct AgentTools {
+    enabled: bool,
+}
+
+impl AgentTools {
+    /// The default agent tool group.
+    pub fn new() -> Self {
+        Self { enabled: true }
+    }
+}
+
+impl Default for AgentTools {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Plugin for AgentTools {
+    fn id(&self) -> &'static str {
+        AGENT_PLUGIN_ID
+    }
+
+    fn schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "properties": {
+                "enabled": {
+                    "type": "boolean",
+                    "description": "Register the agent bookkeeping tools. False disables the whole group."
+                }
+            },
+            "additionalProperties": false
+        }))
+    }
+
+    fn apply(&self, ctx: &Ctx, _config: &Value) -> KernelResult<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let host = ctx.require::<ToolHost>()?;
+        let tools = vec![
+            Arc::new(TodoWrite) as Arc<dyn Tool>,
+            Arc::new(Present) as Arc<dyn Tool>,
+            Arc::new(WorkingDirectory) as Arc<dyn Tool>,
+            Arc::new(Skill) as Arc<dyn Tool>,
+            Arc::new(Memory) as Arc<dyn Tool>,
+            Arc::new(Jobs) as Arc<dyn Tool>,
+        ];
+        register(&host, AGENT_PLUGIN_ID, tools)
+    }
+}
+
 /// A plugin that registers nothing.
 ///
 /// Tests use it to exercise ordering, patching, and id validation without
@@ -187,6 +254,7 @@ pub(crate) fn factory_registry() -> FactoryRegistry {
     let mut registry = FactoryRegistry::new();
     registry.register("fs", Arc::new(fs_factory));
     registry.register("shell", Arc::new(shell_factory));
+    registry.register("agent", Arc::new(agent_factory));
     registry.register("noop", Arc::new(noop_factory));
     registry
 }
@@ -204,6 +272,12 @@ fn shell_factory(config: &Value) -> KernelResult<Box<dyn Plugin>> {
     Ok(Box::new(ShellTools {
         enabled: config.enabled,
         require_approval: config.require_approval,
+    }))
+}
+
+fn agent_factory(config: &Value) -> KernelResult<Box<dyn Plugin>> {
+    Ok(Box::new(AgentTools {
+        enabled: agent_config(config)?,
     }))
 }
 
@@ -352,6 +426,25 @@ fn fs_config(config: &Value) -> KernelResult<FsConfig> {
         }
     }
     Ok(parsed)
+}
+
+fn agent_config(config: &Value) -> KernelResult<bool> {
+    let mut enabled = true;
+    let Some(fields) = config_fields(config, AGENT_PLUGIN_ID)? else {
+        return Ok(enabled);
+    };
+    for (key, value) in fields {
+        match key.as_str() {
+            "enabled" => enabled = boolean_field(AGENT_PLUGIN_ID, key, value)?,
+            other => {
+                return Err(config_error(
+                    AGENT_PLUGIN_ID,
+                    format!("unknown configuration field {other:?}"),
+                ))
+            }
+        }
+    }
+    Ok(enabled)
 }
 
 fn shell_config(config: &Value) -> KernelResult<ShellConfig> {

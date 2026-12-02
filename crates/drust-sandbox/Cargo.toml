@@ -1,0 +1,12 @@
+[package]
+name = "drust-sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Platform-neutral sandbox seam: path access policy plus a blocking command runner."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

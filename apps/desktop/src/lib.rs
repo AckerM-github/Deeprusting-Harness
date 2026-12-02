@@ -4,11 +4,13 @@
 //! file, and the one running turn. Everything else lives in the crates, where
 //! it is testable without a window.
 
+mod approval;
 mod commands;
 mod settings;
 mod state;
 
 use state::AppState;
+use tauri::Manager;
 
 pub fn run() {
     let state = match AppState::new() {
@@ -23,7 +25,15 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .manage(state)
+        .setup(|app| {
+            // The approver needs the window handle, which only exists here.
+            // Attaching it rebuilds the config so Ask mode has its authority.
+            let approver = std::sync::Arc::new(approval::TauriApprover::new(app.handle().clone()));
+            app.state::<AppState>().set_approver(approver);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
+            commands::approval_decide,
             commands::settings_get,
             commands::settings_set,
             commands::session_list,

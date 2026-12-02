@@ -48,6 +48,7 @@ pub fn settings_set(
     model: Option<String>,
     api_key: Option<String>,
     system: Option<String>,
+    ask_shell: Option<bool>,
 ) -> Result<SettingsView, String> {
     let mut settings = state.settings();
     if let Some(value) = base_url {
@@ -62,8 +63,28 @@ pub fn settings_set(
     if let Some(value) = system {
         settings.system = clean(value);
     }
+    if let Some(value) = ask_shell {
+        settings.ask_shell = value;
+    }
     state.update_settings(settings)?;
     Ok(state.settings_view())
+}
+
+/// Answer one pending tool confirmation. Returns false for an unknown id.
+///
+/// The window is expected to answer every `approval-requested` it receives;
+/// an id that is gone (timeout, stale dialog, second click) is simply false.
+#[tauri::command]
+pub fn approval_decide(
+    state: State<'_, AppState>,
+    approval_id: String,
+    allowed: bool,
+) -> Result<bool, String> {
+    let found = state.decide_approval(&approval_id, allowed);
+    eprintln!(
+        "[drust-desktop] approval_decide {approval_id} allowed={allowed} found={found}"
+    );
+    Ok(found)
 }
 
 /// Sessions, newest first.

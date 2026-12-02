@@ -46,6 +46,8 @@ pub struct SessionViewDto {
     pub last_seq: u64,
     /// The transcript, oldest first.
     pub messages: Vec<UiMessage>,
+    /// Whole-value projections of the folded session, keyed by projection key.
+    pub projections: serde_json::Map<String, serde_json::Value>,
 }
 
 /// List sessions, newest first.
@@ -75,6 +77,7 @@ pub fn load_view(data_dir: &Path, id: &str) -> Result<SessionViewDto> {
     }
     let loaded = read_session(&dir, parsed)?;
     let folded = fold(&loaded.header, &loaded.events);
+    let projections = drust_projection::builtin().project_all(&folded);
     Ok(SessionViewDto {
         id: loaded.header.id.to_string(),
         title: folded
@@ -90,6 +93,7 @@ pub fn load_view(data_dir: &Path, id: &str) -> Result<SessionViewDto> {
             .iter()
             .map(UiMessage::from_message)
             .collect(),
+        projections,
     })
 }
 
@@ -161,7 +165,7 @@ fn unquote(line: &str) -> &str {
 }
 #[cfg(test)]
 mod tests {
-    use super::derive_title;
+    use super::{derive_title, load_view};
     use drust_core::{Message, MessageSource};
 
     fn user(text: &str) -> Message {
@@ -207,5 +211,152 @@ mod tests {
     fn pasted_quotes_are_not_part_of_the_title() {
         let messages = vec![user("\" 解释一下为什么\n第二行")];
         assert_eq!(derive_title(&messages).as_deref(), Some("解释一下为什么"));
+    }
+
+    #[test]
+    fn load_view_exposes_the_builtin_projections() {
+        use crate::paths::sessions_dir;
+        use drust_core::{RunId, StepId, TraceId, TurnId};
+        use drust_session::envelope::EventIds;
+        use drust_session::event::{
+            DeliverableData, DeliverablePresentedData, EventKind, GoalChangedData, GoalData,
+            MessageData, ModelSelectedData, PlanModeData, TitleData, TodoData, TodoWrittenData,
+        };
+        use drust_session::header::{Origin, SessionHeader};
+        use drust_session::SessionWriter;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let data_dir = temp.path();
+        let dir = sessions_dir(data_dir);
+        let header = SessionHeader::new(
+            drust_core::SessionId::new(),
+            1_700_000_000_000,
+            "D:\\Code\\deeprusting",
+            "standard",
+            Origin::User,
+        );
+        let id = header.id.to_string();
+        let mut writer = SessionWriter::create(&dir, header).expect("writer");
+
+        writer
+            .append(
+                EventIds::default(),
+                EventKind::SessionTitle(TitleData {
+                    title: "Recorded title".to_string(),
+                    source: "model".to_string(),
+                }),
+            )
+            .expect("title");
+        writer
+            .append(
+                EventIds::default(),
+                EventKind::ModelSelected(ModelSelectedData {
+                    provider: "openai".to_string(),
+                    model: "gpt-5".to_string(),
+                }),
+            )
+            .expect("model");
+        writer
+            .append(
+                EventIds::default(),
+                EventKind::TodoWritten(TodoWrittenData {
+                    todos: vec![
+                        TodoData {
+                            content: "write tests".to_string(),
+                            status: "completed".to_string(),
+                        },
+                        TodoData {
+                            content: "ship it".to_string(),
+                            status: "pending".to_string(),
+                        },
+                    ],
+                }),
+            )
+            .expect("todos");
+        writer
+            .append(
+                EventIds::default(),
+                EventKind::DeliverablePresented(DeliverablePresentedData {
+                    files: vec![DeliverableData {
+                        path: "out/report.md".to_string(),
+                        description: Some("the report".to_string()),
+                    }],
+                }),
+            )
+            .expect("deliverable");
+        writer
+            .append(
+                EventIds::default(),
+                EventKind::PlanMode(PlanModeData {
+                    mode: "plan".to_string(),
+                }),
+            )
+            .expect("plan mode");
+        writer
+            .append(
+                EventIds::default(),
+                EventKind::GoalChanged(GoalChangedData {
+                    goal: Some(GoalData {
+                        goal_id: "goal_0123456789abcdef".to_string(),
+                        objective: "finish the task".to_string(),
+                        revision: 1,
+                        status: "active".to_string(),
+                    }),
+                    rounds_started: 0,
+                }),
+            )
+            .expect("goal");
+        writer
+            .append(
+                EventIds::step(RunId::new(), TurnId::new(), StepId::new(), TraceId::new()),
+                EventKind::UserMessage(MessageData {
+                    message: Message::user("hello", 1_700_000_000_001, MessageSource::User),
+                }),
+            )
+            .expect("message");
+        drop(writer);
+
+        let view = load_view(data_dir, &id).expect("view");
+
+        assert_eq!(view.title.as_deref(), Some("Recorded title"));
+        assert_eq!(view.last_seq, 7);
+        assert_eq!(view.messages.len(), 1);
+        assert_eq!(view.projections.len(), 8);
+        assert_eq!(view.projections["tasks"]["tasks"], serde_json::json!([]));
+
+        let todos = &view.projections["todos"];
+        assert_eq!(todos["total"], serde_json::json!(2));
+        assert_eq!(todos["completed"], serde_json::json!(1));
+
+        let deliverables = &view.projections["deliverables"];
+        assert_eq!(
+            deliverables["files"][0]["path"],
+            serde_json::json!("out/report.md")
+        );
+
+        let session = &view.projections["session"];
+        assert_eq!(session["provider"], serde_json::json!("openai"));
+        assert_eq!(session["title"], serde_json::json!("Recorded title"));
+        assert_eq!(session["lastSeq"], serde_json::json!(7));
+
+        let goal = &view.projections["goal"];
+        assert_eq!(goal["active"], serde_json::json!(true));
+        assert_eq!(goal["status"], serde_json::json!("active"));
+        assert_eq!(
+            view.projections["planMode"]["mode"],
+            serde_json::json!("plan")
+        );
+        assert_eq!(
+            view.projections["planMode"]["planning"],
+            serde_json::json!(true)
+        );
+
+        let transcript = &view.projections["transcript"];
+        assert_eq!(
+            transcript["messages"]
+                .as_array()
+                .map(|messages| messages.len()),
+            Some(1)
+        );
     }
 }

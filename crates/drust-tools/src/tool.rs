@@ -12,13 +12,37 @@ use serde_json::Value;
 
 use crate::error::Result;
 
+/// A session-level fact a tool asked the loop to record, beyond its text.
+///
+/// The tool layer never touches the log: it names an event kind and hands over
+/// a payload, and the loop decides whether that kind is one it may write.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolEffect {
+    /// Event type the tool wants written, e.g. `todo.written`.
+    pub kind: String,
+    /// Event payload, already shaped like the session schema expects.
+    pub data: Value,
+}
+
+impl ToolEffect {
+    /// An effect of `kind` carrying `data`.
+    pub fn new(kind: impl Into<String>, data: Value) -> Self {
+        Self {
+            kind: kind.into(),
+            data,
+        }
+    }
+}
+
 /// What a tool produced.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ToolOutcome {
     /// Text the model will see.
     pub content: String,
     /// True when the content describes a failure rather than a result.
     pub is_error: bool,
+    /// Facts the loop should append after the tool result.
+    pub effects: Vec<ToolEffect>,
 }
 
 impl ToolOutcome {
@@ -27,6 +51,7 @@ impl ToolOutcome {
         Self {
             content: content.into(),
             is_error: false,
+            effects: Vec::new(),
         }
     }
 
@@ -35,7 +60,14 @@ impl ToolOutcome {
         Self {
             content: content.into(),
             is_error: true,
+            effects: Vec::new(),
         }
+    }
+
+    /// Attach a session effect the loop should record.
+    pub fn with_effect(mut self, kind: impl Into<String>, data: Value) -> Self {
+        self.effects.push(ToolEffect::new(kind, data));
+        self
     }
 }
 
@@ -44,6 +76,7 @@ impl ToolOutcome {
 pub struct ToolContext {
     cwd: PathBuf,
     cancelled: Arc<AtomicBool>,
+    sandbox: Option<Arc<dyn drust_sandbox::Sandbox>>,
 }
 
 impl ToolContext {
@@ -52,6 +85,7 @@ impl ToolContext {
         Self {
             cwd: cwd.into(),
             cancelled: Arc::new(AtomicBool::new(false)),
+            sandbox: None,
         }
     }
 
@@ -60,7 +94,19 @@ impl ToolContext {
         Self {
             cwd: cwd.into(),
             cancelled,
+            sandbox: None,
         }
+    }
+
+    /// Run this tool under an OS-level sandbox.
+    pub fn with_sandbox(mut self, sandbox: Arc<dyn drust_sandbox::Sandbox>) -> Self {
+        self.sandbox = Some(sandbox);
+        self
+    }
+
+    /// The sandbox the loop attached, if any.
+    pub fn sandbox(&self) -> Option<Arc<dyn drust_sandbox::Sandbox>> {
+        self.sandbox.clone()
     }
 
     /// Directory relative paths resolve against.
