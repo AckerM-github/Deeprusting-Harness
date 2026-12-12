@@ -4,8 +4,25 @@
  * paints its own ground so the corners do not fall through to white. */
 
 :root {
-  --dr-font-text: Inter, "PingFang SC", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif;
-  --dr-font-mono: "JetBrains Mono", "Sarasa Mono SC", "Cascadia Code", Consolas, monospace;
+  /* Inter for latin (bundled, see fonts.css), Noto Sans SC for CJK (system).
+   * Putting Noto before YaHei matters: YaHei's latin is what made the UI look
+   * inconsistent, because it won for BOTH scripts and has clumsy numerals. */
+  --dr-font-text: "Inter Variable", Inter, "Noto Sans SC", "Source Han Sans SC",
+    "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  --dr-font-mono: "JetBrains Mono Variable", "JetBrains Mono", "Cascadia Code",
+    "Cascadia Mono", Consolas, "Noto Sans SC", ui-monospace, monospace;
+
+  /* one type ladder — every px size in app.css comes from here */
+  --dr-fs-micro: 9.5px; /* badges, kbd, code language */
+  --dr-fs-xs: 10.5px; /* uppercase labels, chips, status bar */
+  --dr-fs-sm: 11.5px; /* meta, tool names, hints */
+  --dr-fs-md: 12.5px; /* secondary prose, settings labels */
+  --dr-fs-base: 13px; /* body, markdown, assistant text */
+  --dr-fs-lg: 14px; /* dialog values, markdown h3 */
+  --dr-fs-title: 15.5px; /* page title, markdown h2 */
+  --dr-fs-display: 19px; /* hero, markdown h1 */
+  --dr-ws-caps: 0.14em; /* uppercase micro labels only */
+  --dr-ws-tight: -0.008em; /* large headings */
 
   /* shell geometry */
   --dr-sidebar-w: 204px;
@@ -63,9 +80,13 @@ body {
   background: transparent;
   color: var(--dr-fg);
   font-family: var(--dr-font-text);
-  font-size: 13px;
-  line-height: 1.7;
-  letter-spacing: 0;
+  font-size: var(--dr-fs-base);
+  line-height: 1.72;
+  letter-spacing: 0.004em;
+  font-feature-settings: "cv05" 1;
+  font-optical-sizing: auto;
+  /* UI is full of counters, durations and token counts: keep digits aligned */
+  font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
@@ -152,7 +173,7 @@ code,
 kbd,
 samp {
   font-family: var(--dr-font-mono);
-  font-size: 12px;
+  font-size: var(--dr-fs-md);
   font-variant-ligatures: none;
 }
 

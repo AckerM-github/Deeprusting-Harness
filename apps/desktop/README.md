@@ -59,6 +59,16 @@ sidebar with a 10 px uppercase `WORKSPACE` label, a 48 px topbar and a 30 px
 status bar. `ui/src/styles/tokens.css` is a self-contained `--dr-*` palette
 (the DSH `--dsw-alias-*` layer is gone); light mode mirrors the same variables.
 
+Typography is one ladder, not ad-hoc sizes. `ui/src/styles/fonts.css` bundles the latin
+subset of **Inter Variable** and **JetBrains Mono Variable** (copied out of the
+`@fontsource-variable` packages by `npm run fonts`; ~90 KB instead of ~700 KB of all
+subsets). Those files are latin-only, so CJK falls through to **Noto Sans SC**, which
+ships with Windows and is listed *before* `Microsoft YaHei UI` — YaHei used to win for
+latin text too, and its numerals are what made the UI look inconsistent. `base.css`
+defines the ladder (`--dr-fs-micro` 9.5 → `--dr-fs-display` 19, plus `--dr-ws-caps` /
+`--dr-ws-tight`) and every `font-size` in `app.css` references it; digits are
+`tabular-nums` everywhere so counters in the status bar and inspector line up.
+
 `icons/` holds the monoline mark (A variant: ring with a 26° gap at the top
 right, one slash from bottom-left to top-right) as `mark.svg` for the in-app
 20 px logo, plus tile versions `icon.svg` / `icon.png` (1024²), the sized PNGs
@@ -75,6 +85,28 @@ all mean **deny** — fail-closed. This needs `capabilities/default.json`
 Task panel: the composer footer renders the `todos` and `deliverables`
 projections from `session_load` (`projections` map); it hides itself when both
 are empty and refreshes after every turn.
+
+## The transcript
+
+The conversation is grouped by **turn** (`ui/src/components/transcript/{Flow,Turn,Step}.tsx`).
+`Flow` splits the block list at every user message; anything before the first user message
+renders as a preamble. Each turn has a clickable `.turn-head` showing its state
+(`正在处理` / `已中止` / `已处理 N 步`), the number of tool calls, the turn duration and the
+token usage; clicking it collapses the turn (`.turn-body` goes to zero height, the chevron
+rotates -90°). Turns start expanded — the e2e harness waits for `#flow`'s `innerText` to grow,
+so auto-collapsing would break it.
+
+Inside a turn every block is one step: a `<li class="step">` with a numbered rail on the left.
+An assistant step renders reasoning (collapsed by default, with its duration) → tool cards
+(a single call renders directly, two or more get a `工具调用 ×N` header) → markdown → usage
+pills. Standalone tool/system/compaction blocks each take a step too, and a failed tool step
+marks its number red (`data-step-state="warn"`).
+
+When the inspector is visible the transcript reserves a gutter for it:
+`.app[data-inspector-visible='true'] .scroll { padding-right: 316px }` plus
+`.flow { width: auto; box-sizing: border-box }`. The second rule is required because `.flow`
+is a content-box element with `width: 100%`, which otherwise ignores the padding and slides
+under the floating card.
 
 ## The inspector panel
 

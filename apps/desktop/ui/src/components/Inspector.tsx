@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import type { ToolState, TurnStatus } from "../types";
 
 export interface InspectorProps {
@@ -20,6 +21,8 @@ export interface InspectorProps {
   runningTools: ToolState[];
   recentTools: ToolState[];
   onClose(): void;
+  /** reports whether the panel actually painted, so the transcript can keep clear of it */
+  onVisibleChange?: (visible: boolean) => void;
 }
 
 const STATUS_TEXT: Record<TurnStatus, string> = {
@@ -110,6 +113,7 @@ export function Inspector({
   runningTools,
   recentTools,
   onClose,
+  onVisibleChange,
 }: InspectorProps) {
   /* Every section is conditional, and the panel itself only exists while at
    * least one section has something to report — an empty floating card is
@@ -118,6 +122,10 @@ export function Inspector({
   const hasAgent = status !== "idle" || messages > 0;
   const hasJobs = runningTools.length > 0 || recentTools.length > 0;
   const visible = open && (hasEnv || hasAgent || hasJobs);
+
+  useEffect(() => {
+    onVisibleChange?.(visible);
+  }, [visible, onVisibleChange]);
 
   return (
     <aside className="inspector" id="inspector" data-open={visible ? "true" : "false"} aria-label="检查器" aria-hidden={!visible}>

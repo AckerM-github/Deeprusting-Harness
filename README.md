@@ -112,6 +112,12 @@ cargo build --offline          # 独立 workspace，不参与根 workspace 的�
   `e2e.mjs` 用 `Runtime.evaluate` 填输入框、点发送、轮询状态，再用 `Page.captureScreenshot`
   存 `e2e-{1-boot,2-typed,3-running,4-done,5-settings}.png`，最后打印一段 JSON
   （每步的 title/model/status/tokens/settings，以及 JS 侧所有 error）。
+- 字体是一套阶梯：latin 用打包进 exe 的 **Inter Variable**（`npm run fonts` 只拷 latin
+  子集），等宽用 **JetBrains Mono Variable**；中文走系统的 **Noto Sans SC**（排在 YaHei
+  之前，避免 YaHei 的拉丁字形与数字混进来）。字号全走 `--dr-fs-*` 变量，数字 `tabular-nums`。
+- 转写区**按轮分组**：每轮一个可折叠标题（「已处理 N 步 · M 次工具 · 时长 · 输入/输出」），
+  轮内每一步一行并带步号；assistant 的思考默认收起、工具调用 ≥2 个时显示「工具调用 ×N」，
+  失败步标红；点标题整轮折叠。检查器出现时转写列自动让出 316px 沟槽，气泡不会被压住。
 - 右侧有一个**浮动检查器**（`#inspector`，300px，`position:absolute`，不压窄对话区）：
   顶栏按钮或 Ctrl+J 折叠/展开，`localStorage["dr.inspector"]` 记住状态；**没有内容时整块不出现**。
   三节全是内存里的投影，不发额外 IPC——环境（cwd/模型/接口/数据目录/执行模式/界面）、

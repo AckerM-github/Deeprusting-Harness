@@ -92,6 +92,7 @@ export default function App() {
   const [usageState, setUsageState] = useState("正在读取…");
   const [taskPanelOpen, setTaskPanelOpen] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorVisible, setInspectorVisible] = useState(false);
   const [approval, setApproval] = useState<ApprovalRequestPayload | null>(null);
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -596,12 +597,22 @@ export default function App() {
 
   let tools = 0;
   let tokens = 0;
+  let inputTotal = 0;
+  let outputTotal = 0;
   for (const block of blocks) {
     if (block.kind === "tool") tools += 1;
     if (block.kind === "assistant" && block.tools.length) tools += block.tools.length;
-    if (block.kind === "assistant" && block.usage) tokens += block.usage.inputTokens + block.usage.outputTokens;
+    if (block.kind === "assistant" && block.usage) {
+      inputTotal += block.usage.inputTokens;
+      outputTotal += block.usage.outputTokens;
+      tokens += block.usage.inputTokens + block.usage.outputTokens;
+    }
   }
   if (tokens === 0 && state.lastUsage) tokens = state.lastUsage.inputTokens + state.lastUsage.outputTokens;
+  if (tokens === 0 && state.lastUsage) {
+    inputTotal = state.lastUsage.inputTokens;
+    outputTotal = state.lastUsage.outputTokens;
+  }
 
   const runningTools: ToolState[] = state.run
     ? state.run.toolOrder.map((id) => state.run!.tools[id]).filter((tool): tool is ToolState => !!tool && tool.status === "running")
@@ -639,7 +650,8 @@ export default function App() {
 
   return (
     <>
-      <div className="app" id="app" data-collapsed={state.collapsed ? "true" : "false"} data-inspector={inspectorOpen ? "true" : "false"}>
+      <div className="app" id="app" data-collapsed={state.collapsed ? "true" : "false"} data-inspector={inspectorOpen ? "true" : "false"}
+        data-inspector-visible={inspectorVisible ? "true" : "false"}>
         <Sidebar
           sessions={state.sessions}
           currentId={state.session?.id ?? null}
@@ -775,13 +787,14 @@ export default function App() {
           status={status}
           messages={blocks.length}
           tools={tools}
-          inputTokens={state.lastUsage?.inputTokens ?? 0}
-          outputTokens={state.lastUsage?.outputTokens ?? 0}
+          inputTokens={inputTotal}
+          outputTokens={outputTotal}
           todosDone={todosDone}
           todosTotal={todosTotal}
           runningTools={runningTools}
           recentTools={recentTools}
           onClose={() => toggleInspector(false)}
+          onVisibleChange={setInspectorVisible}
         />
       </div>
 

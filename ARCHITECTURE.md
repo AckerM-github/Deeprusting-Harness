@@ -391,6 +391,23 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
   中止后对话里插一条中性的"已停止（用户中止本轮）"，状态回到 idle。
 - 侧栏：行内改名（Enter 提交 / Esc 取消）、删除确认框、250ms 防抖搜索（结果高亮 `<mark>`，
   片段用 DOM text node 拼，已转义）；设置底部显示累计用量与最近 3 天小计。
+- **字体只有一套阶梯**：`ui/src/styles/fonts.css` 用 `npm run fonts` 从
+  `@fontsource-variable` 里只拷 latin 子集（Inter Variable 48KB + JetBrains Mono Variable
+  40KB），CJK 落到系统 **Noto Sans SC** 且排在 `Microsoft YaHei UI` **之前**——之前
+  YaHei 同时赢了拉丁和中文，数字尤其不统一。`base.css` 定义 `--dr-fs-micro` 9.5 到
+  `--dr-fs-display` 19 的阶梯与 `--dr-ws-caps`/`--dr-ws-tight`，`app.css` 里所有
+  `font-size` 都引用变量；`body` 开 `tabular-nums`，状态栏/检查器的计数因此对齐。
+- **转写区按轮分组**（`ui/src/components/transcript/{Flow,Turn,Step}.tsx`）：`Flow` 以 user 块
+  切轮（首个 user 之前的块作为 preamble 原样渲染），每轮一个 `.turn`，头部是可点击的
+  `.turn-head`（「正在处理」/「已中止」/「已处理 N 步」+ `N 次工具` + 时长 + 输入/输出），
+  默认展开、点一下折叠（关闭态 `.turn-body` 高度 0，chevron 转 -90°）。轮内每块一个
+  `<li.step>`：左侧 22px 轨道放步号，正文按类型渲染——assistant 是 思考（默认收起，带秒数）
+  → 工具卡（≥2 个时先一行「工具调用 ×N」）→ markdown → usage pills；独立 tool/system/
+  compaction 块同样占一步；失败的工具步把步号点标红（`data-state="warn"`）。
+  **默认展开是刻意的**：e2e 靠 `#flow` 的 `innerText` 判断一轮结束。
+  浮动检查器出现时，转写列靠 `.app[data-inspector-visible='true'] .scroll{padding-right:316px}`
+  + `.flow{width:auto;box-sizing:border-box}` 让出沟槽——只加 padding 不够，因为 `.flow` 是
+  content-box + `width:100%`，会绕开 padding 继续压到卡片下面（踩过的真坑）。
 - **右侧浮动检查器**（`#inspector`）：`position:absolute` 的 300px 卡片，`top` 在顶栏之下、
   `right:12px`，带 14px 模糊与 `--dr-shadow-pop`，所以**不占布局宽度**、不压窄对话（`#main` 仍是满宽）。
   顶栏 `#inspectorToggle` 与 Ctrl+J 折叠/展开，状态记在 `localStorage["dr.inspector"]`。
