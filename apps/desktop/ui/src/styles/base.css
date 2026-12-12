@@ -44,6 +44,10 @@
   --shiki-token-link: var(--dr-info);
 }
 
+#root {
+  height: 100%;
+}
+
 html,
 body {
   height: 100%;

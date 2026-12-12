@@ -17,5 +17,8 @@ apps/desktop/.desktop-data/
 
 # local build output: the packaged desktop app is built, not committed
 /dist/
+apps/desktop/ui/node_modules/
+apps/desktop/ui/dist/
+*.tsbuildinfo
 .ui-*/
 .ui-*

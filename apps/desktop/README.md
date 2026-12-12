@@ -1,7 +1,8 @@
 # DeepRusting Desktop (Tauri v2)
 
-The desktop window is a thin Tauri shell around the zero-build static page in
-`web/`. This directory is an **independent Cargo workspace** (its own
+The desktop window is a thin Tauri shell around the React front end in `ui/`
+(Vite 8 + React 19 + TypeScript, assets bundled into `ui/dist`). This directory
+is an **independent Cargo workspace** (its own
 `Cargo.toml`/`Cargo.lock` and `target/`), so always build it from inside
 `apps/desktop`; `cargo build -p drust-desktop` from the repository root does
 not apply here.
@@ -9,17 +10,24 @@ not apply here.
 ## Build and run
 
 ```powershell
-cd apps/desktop
+cd apps/desktop/ui
+npm install            # already installed here; node_modules is not committed
+npm run build          # tsc -b && vite build -> ui/dist
+
+cd ..
 cargo build            # debug binary: target/debug/drust-desktop.exe
 cargo clippy --offline --all-targets -- -D warnings
 ```
 
-The page in `web/` is **embedded at compile time** (`frontendDist = "web"`
-in `tauri.conf.json`). Editing CSS/JS alone does not trigger a rebuild: touch
-`src/lib.rs` (or `cargo clean -p drust-desktop`) before `cargo build` when
-you need the new assets inside the window. On Windows, stop a running
-`drust-desktop.exe` first or the linker cannot replace it ("failed to remove
-file ...").
+`frontendDist` in `tauri.conf.json` points at **`ui/dist`**, which Tauri
+**embeds at compile time**. Editing `ui/src/**` alone does not change the
+window: run `npm run build`, then `cargo build` (touch `src/lib.rs` or
+`cargo clean -p drust-desktop` if the binary was not rebuilt). On Windows,
+stop a running `drust-desktop.exe` first or the linker cannot replace it
+("failed to remove file ...").
+
+`npm run typecheck` / `npm run dev` (Vite on port 5273) are available for
+front-end work; the dev server talks to the same bridge mock in a browser.
 
 Data directory: `DRUST_HOME` when set, otherwise the platform default used by
 `drust_session`. Settings live in `<data_dir>/settings.json` and are editable
@@ -48,7 +56,7 @@ maximize; the minimize/maximize/close buttons are drawn in HTML and call
 The visual language follows SglyBot: monochrome dark surfaces (`#0a0b0d` base,
 `surface-1/2/3` steps), 1 px low-contrast borders, 13 px Inter, a 204 px
 sidebar with a 10 px uppercase `WORKSPACE` label, a 48 px topbar and a 30 px
-status bar. `web/styles/tokens.css` is now a self-contained `--dr-*` palette
+status bar. `ui/src/styles/tokens.css` is a self-contained `--dr-*` palette
 (the DSH `--dsw-alias-*` layer is gone); light mode mirrors the same variables.
 
 `icons/` holds the monoline mark (A variant: ring with a 26° gap at the top
@@ -68,11 +76,32 @@ Task panel: the composer footer renders the `todos` and `deliverables`
 projections from `session_load` (`projections` map); it hides itself when both
 are empty and refreshes after every turn.
 
+## The inspector panel
+
+A floating panel on the right of the conversation (`#inspector`, 300 px,
+`position: absolute` so it never narrows the transcript). It is toggled by the
+panel button in the topbar or **Ctrl+J**, and the choice is remembered in
+`localStorage["dr.inspector"]`.
+
+It **only appears when it has something to say**: `open && (hasEnv || hasAgent
+|| hasJobs)`, and each of its three sections is rendered conditionally:
+
+* **环境** — working directory, model, endpoint, data directory, execution mode
+  (`shell 调用需确认` when approval is on), shell (`Tauri` / `Mock`).
+* **智能体** — turn status, session id, message count, tool calls, last context
+  usage (`输入 … · 输出 …`, `—` when unknown), todo progress.
+* **后台任务** — tools still running (spinner, live duration) and the four most
+  recent finished calls with state (`完成` / `失败 N ms`).
+
+Values are derived from the same in-memory blocks as the transcript, so the
+panel never issues its own IPC calls; clicking a value copies it.
+
 ## The page without Tauri
 
-`web/` is a plain static page and can be opened directly with `file://`. In
-that mode `bridge.js` falls back to an in-memory mock store; use
-`file:///.../apps/desktop/web/index.html?mock=chat` to start with sample
+The built bundle in `ui/dist` is a plain static page (`base: "./"`) and can be
+opened directly with `file://`. In that mode the bridge falls back to an
+in-memory mock store; use
+`file:///.../apps/desktop/ui/dist/index.html?mock=chat` to start with sample
 messages. The mock implements every command the Tauri bridge exposes, so the
 stop button, settings editing, rename/delete, usage summary and search all work
 offline.

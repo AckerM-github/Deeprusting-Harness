@@ -352,9 +352,10 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
 
 - `apps/desktop` 是**独立 workspace**（空 `[workspace]` 表阻止被根 workspace 吸入），
   因此 `cargo test --workspace` 不会拖进 WebView2 的工具链。
-- 前端零构建：`web/` 是手写 HTML + 普通 CSS + 若干 `<script defer>`，没有 npm、没有打包器。
-  `js/bridge.js` 有两套实现——`file://` 下走 mock，Tauri 下走 `invoke` / `Channel`——
-  页面代码里没有 `if (window.__TAURI__)` 分支。
+- 前端是 `apps/desktop/ui/`：**Vite 8 + React 19 + TypeScript（strict）**，`npm run build`
+  （`tsc -b && vite build`）产出 `ui/dist`，`frontendDist` 指向它并在编译期嵌入。
+  `ui/src/bridge/*` 有两套实现——`file://` 下走 mock，Tauri 下走 `invoke` / `Channel`——
+  组件里没有 `if (window.__TAURI__)` 分支。`ui/node_modules`、`ui/dist` 不入库。
 - 只暴露九个窄语义命令，全部是"会话/设置"级别的动作，没有一个能跑任意命令：
   | 命令 | 作用 |
   |---|---|
@@ -378,7 +379,7 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
   是自绘的（44px 宽，关闭悬停 `#e81123`）。
 - 视觉语言参考 SglyBot：单色深色底（`#0a0b0d`）+ 灰阶层（surface 1/2/3）+
   1px 低对比边框，13px Inter、侧栏 204px、顶栏 48px、底部 30px 状态栏，
-  大写 10px 的分区标签。`web/styles/tokens.css` 现在只保留自建的 `--dr-*`
+  大写 10px 的分区标签。`ui/src/styles/tokens.css` 是自建的 `--dr-*`
   调色板（不再有 DSH 的 264 条 `--dsw-alias-*`），浅色主题是同一个变量的镜像。
 - 图标是单线 mark（A 变体）：圆环在右上留 26° 缺口，一条斜线从左下贯穿到右上，
   `icons/mark.svg` 是同几何的应用内 20px logo，`icons/icon.*` 是磁贴版
@@ -390,7 +391,15 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
   中止后对话里插一条中性的"已停止（用户中止本轮）"，状态回到 idle。
 - 侧栏：行内改名（Enter 提交 / Esc 取消）、删除确认框、250ms 防抖搜索（结果高亮 `<mark>`，
   片段用 DOM text node 拼，已转义）；设置底部显示累计用量与最近 3 天小计。
-- `frontendDist` 是**编译期嵌入**的：改完 `web/` 必须重新 `cargo build`，否则窗口还是旧页面。
+- **右侧浮动检查器**（`#inspector`）：`position:absolute` 的 300px 卡片，`top` 在顶栏之下、
+  `right:12px`，带 14px 模糊与 `--dr-shadow-pop`，所以**不占布局宽度**、不压窄对话（`#main` 仍是满宽）。
+  顶栏 `#inspectorToggle` 与 Ctrl+J 折叠/展开，状态记在 `localStorage["dr.inspector"]`。
+  可见性由内容决定：`open && (hasEnv || hasAgent || hasJobs)`，三个 section 各自条件渲染，
+  空会话时整块不出现。全部数值来自内存 blocks/projections（不发额外 IPC）：环境（cwd/模型/
+  接口/数据目录/执行模式/界面）、智能体（状态/会话/消息/工具调用/上下文/待办）、后台任务
+  （运行中的工具带 spinner + 最近四条完成记录，失败标红）。
+- `frontendDist` 是**编译期嵌入**的：改完 `ui/src/**` 要先 `npm run build`，再 `cargo build`，
+  否则窗口还是旧页面。
 - `settings_get` 回报**生效值**而不是文件值：文件 → `DRUST_*` 环境变量 → 默认值，
   标了 `baseUrlFromEnv` / `modelFromEnv` 的字段由前端加「（环境变量）」后缀。
   只报文件值会让窗口显示 `deepseek-chat` 而实际跑的是 `DRUST_MODEL`，这是真出现过的 bug。

@@ -93,8 +93,10 @@ cargo build --offline          # 独立 workspace，不参与根 workspace 的�
 
 - 本机 cargo 的 HTTP/2 下载器会卡死：首次构建先跑 `apps\desktop\prefetch-crates.ps1`
   预取 `.crate` 到 `%USERPROFILE%\.cargo\registry\cache`，再加 `--offline`。
-- `web/` 是**编译期嵌入**的静态前端（零 npm、零打包器）：改完前端必须重新 build，否则窗口还是旧页面。
-- `web/js/bridge.js` 有两套实现：直接打开 `web/index.html`（`file://`）走 mock 数据，
+- 前端在 `apps/desktop/ui/`（Vite 8 + React 19 + TypeScript，`npm run build` → `ui/dist`），
+  Tauri 的 `frontendDist` 指 `ui/dist` 并在**编译期嵌入**：改完 `ui/src/**` 必须
+  `npm run build` 再 `cargo build`，否则窗口还是旧页面。`ui/node_modules` 与 `ui/dist` 都不入库。
+- `ui/src/bridge/*` 有两套实现：浏览器/`file://` 下打开 `ui/dist/index.html` 走 mock 数据，
   Tauri 窗口里走真实 IPC（`session_list` / `session_load` / `turn_submit` 的 `Channel` 推流 / `turn_abort`）。
 - 端到端验证走 CDP（合成键鼠打不进 WebView2，`run-live.ps1` 只留作截图用）：
 
@@ -110,6 +112,10 @@ cargo build --offline          # 独立 workspace，不参与根 workspace 的�
   `e2e.mjs` 用 `Runtime.evaluate` 填输入框、点发送、轮询状态，再用 `Page.captureScreenshot`
   存 `e2e-{1-boot,2-typed,3-running,4-done,5-settings}.png`，最后打印一段 JSON
   （每步的 title/model/status/tokens/settings，以及 JS 侧所有 error）。
+- 右侧有一个**浮动检查器**（`#inspector`，300px，`position:absolute`，不压窄对话区）：
+  顶栏按钮或 Ctrl+J 折叠/展开，`localStorage["dr.inspector"]` 记住状态；**没有内容时整块不出现**。
+  三节全是内存里的投影，不发额外 IPC——环境（cwd/模型/接口/数据目录/执行模式/界面）、
+  智能体（状态/会话/消息/工具调用/上下文/待办）、后台任务（运行中的工具 + 最近四条完成记录）。
 - 顶栏标题与侧栏标题是**投影**：日志里没有 `session.title` 时，取首条 user 消息的第一行
   （去掉引号/括号、折叠空白、30 字截断加省略号），读的时候算，不落盘。
 - 窗口是**无边框 + 透明**的：12px 圆角由页面自己画，顶栏可拖动、双击切换最大化，

@@ -1,0 +1,761 @@
+/* DeepRusting — Mock 实现（web/js/bridge.js createMockBridge 的移植）。
+ * 内存会话 + timer 驱动的流式事件：file:// 预览用，不读写磁盘。
+ * ?mock=chat 打开内置示例会话，否则打开空会话展示 hero。 */
+
+import type {
+  Bridge,
+  CompactionMarker,
+  SearchHit,
+  SearchResults,
+  SessionLoad,
+  SessionSummary,
+  SettingsPatch,
+  SettingsView,
+  TurnEvent,
+  TurnReason,
+  TurnResult,
+  TurnSubmitOptions,
+  UsageSummary,
+  WireMessage,
+} from "../types";
+
+type MockSession = SessionSummary & { cwd: string };
+type DraftSession = SessionSummary & { draft: true; cwd: string };
+
+interface MockReplyTool {
+  name: string;
+  arguments: string;
+  content: string;
+  isError: boolean;
+  durationMs: number;
+}
+
+interface MockReply {
+  reasoning: string;
+  intro: string;
+  tool: MockReplyTool;
+  outro: string;
+}
+
+interface MockStore {
+  sessions: MockSession[];
+  messages: Record<string, WireMessage[]>;
+  compactions: Record<string, CompactionMarker[]>;
+}
+
+interface MockStep {
+  fn: () => void;
+  delay?: number;
+}
+
+interface MockActive {
+  cancel: () => void;
+}
+
+/* 旧页面避免在字符串里写反引号，用 fromCharCode 拼代码围栏；保持一致。 */
+const BT3 = String.fromCharCode(96, 96, 96);
+const BT1 = String.fromCharCode(96);
+
+function q(text: string): string {
+  return BT1 + text + BT1;
+}
+
+function fence(lang: string, body: string | string[]): string {
+  const text = Array.isArray(body) ? body.join("\n") : body;
+  return BT3 + lang + "\n" + text + "\n" + BT3;
+}
+
+function draftSession(id?: string): DraftSession {
+  return {
+    id: id || "draft-" + Date.now(),
+    title: null,
+    cwd: "",
+    createdAt: Math.floor(Date.now() / 1000),
+    messageCount: 0,
+    lastSeq: 0,
+    draft: true,
+  };
+}
+
+function mockNowSeconds(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+function mockSnippet(text: string, query: string): string {
+  const source = String(text || "");
+  const needle = String(query || "");
+  const at = source.toLowerCase().indexOf(needle.toLowerCase());
+  if (at < 0) return source.slice(0, 90);
+  const from = Math.max(0, at - 40);
+  const to = Math.min(source.length, at + needle.length + 40);
+  return (from > 0 ? "…" : "") + source.slice(from, to) + (to < source.length ? "…" : "");
+}
+
+function mockDay(offsetDays: number): string {
+  const date = new Date(Date.now() - offsetDays * 86400000);
+  return date.toISOString().slice(0, 10);
+}
+
+function chunks(text: string, size: number): string[] {
+  const chars = Array.from(String(text));
+  const step = size || 4;
+  const out: string[] = [];
+  for (let i = 0; i < chars.length; i += step) {
+    out.push(chars.slice(i, i + step).join(""));
+  }
+  return out;
+}
+
+function buildMockStore(): MockStore {
+  const base = mockNowSeconds();
+  const sessions: MockSession[] = [];
+  const messages: Record<string, WireMessage[]> = {};
+
+  function record(id: string, list: WireMessage[]): void {
+    messages[id] = list;
+    const last = list.length ? list[list.length - 1] : null;
+    sessions.push({
+      id,
+      title: list.length ? list[0].text.slice(0, 24) : null,
+      createdAt: list.length ? list[0].createdAt ?? base - 3600 : base - 3600,
+      messageCount: list.length,
+      lastSeq: last ? last.seq ?? 0 : 0,
+      cwd: "D:/Code/deeprusting",
+    });
+  }
+
+  record("mock-empty", []);
+  sessions[0].title = null;
+  sessions[0].createdAt = base - 120;
+
+  const chat: WireMessage[] = [
+    {
+      role: "user",
+      text: "我在 apps/desktop/src/commands.rs 里加了 " + q("session_list") + "，前端 invoke 一直报 command not found。是我漏了什么？",
+      createdAt: base - 26 * 3600,
+    },
+    {
+      role: "assistant",
+      reasoning: "先按常见顺序排查：注册、命名转换、初始化开关。不要一上来就怀疑路由层。",
+      text: [
+        "先排查三件事：命令是否注册进 " + q("invoke_handler") + "、参数名是否和前端一致、以及页面里是否真的拿到了 " + q("core.invoke") + "。",
+        "",
+        "按这个顺序看：",
+        "",
+        "1. **注册**：" + q("tauri::generate_handler!") + " 里必须出现命令名，拼错一个字母就只会得到 not found。",
+        "2. **命名**：Tauri 默认做 camelCase 转换，" + q("sessionId") + " 对应 Rust 侧的 " + q("session_id") + "。",
+        "3. **初始化**：" + q("tauri.conf.json") + " 需要 " + q("withGlobalTauri: true") + "，否则 " + q("window.__TAURI__") + " 是 undefined。",
+        "",
+        "一个能跑通的最小写法：",
+        "",
+        fence("rust", [
+          "#[tauri::command]",
+          "async fn session_list(state: State<'_, AppState>) -> Result<Vec<SessionSummary>, String> {",
+          "    state.sessions.list().map_err(|e| e.to_string())",
+          "}",
+        ]),
+        "",
+        "把它加进 " + q("generate_handler!") + "，重启 dev 进程即可。",
+      ].join("\n"),
+      createdAt: base - 26 * 3600 + 20,
+      usage: { inputTokens: 1180, outputTokens: 342 },
+      durationMs: 4400,
+    },
+    {
+      role: "user",
+      text: "那 " + q("Channel") + " 的事件顺序呢？会不会和 " + q("turn_submit") + " 的返回值打架？",
+      createdAt: base - 25 * 3600,
+    },
+    {
+      role: "assistant",
+      text: "先看一眼现在的实现，再回答顺序问题。",
+      toolCalls: [
+        {
+          id: "call-read-1",
+          name: "read_file",
+          arguments: '{"path":"apps/desktop/src/commands.rs","offset":1,"limit":40}',
+        },
+        {
+          id: "call-grep-1",
+          name: "grep",
+          arguments: '{"pattern":"Channel<","path":"crates/"}',
+        },
+      ],
+      createdAt: base - 25 * 3600 + 12,
+    },
+    {
+      role: "tool",
+      toolCallId: "call-read-1",
+      text: [
+        "  1  use tauri::ipc::Channel;",
+        "  2  use tauri::State;",
+        "  3",
+        "  4  #[tauri::command]",
+        "  5  pub async fn turn_submit(",
+        "  6      state: State<'_, AppState>,",
+        "  7      session_id: String,",
+        "  8      prompt: String,",
+        "  9      on_event: Channel<TurnEvent>,",
+        " 10  ) -> Result<TurnResult, String> {",
+        " 11      state.agent.run(session_id, prompt, on_event).await",
+        " 12  }",
+      ].join("\n"),
+      isError: false,
+      createdAt: base - 25 * 3600 + 14,
+    },
+    {
+      role: "tool",
+      toolCallId: "call-grep-1",
+      text: "crates/deeprusting-core/src/agent/event.rs:42: pub fn channel(&self) -> Channel<TurnEvent> {\ncrates/deeprusting-core/src/agent/event.rs:58: type EventSink = Channel<TurnEvent>;",
+      isError: false,
+      createdAt: base - 25 * 3600 + 15,
+    },
+    {
+      role: "assistant",
+      reasoning: "确认了 channel 是单向有界队列，turn_submit 的 future 在回合结束时才 resolve，两者不冲突。",
+      text: [
+        "不会打架，但要按事件流建模：",
+        "",
+        "- " + q("turn_started") + " 一定先到，" + q("turn_finished") + " 一定最后到，中间的事件顺序就是模型产出的顺序。",
+        "- " + q("turn_submit") + " 返回的 Promise 在回合结束后才 resolve，它的 " + q("finalText") + " 是兜底用的，不是用来驱动 UI 的。",
+        "- 只以事件为准更新界面，Promise 只用来处理传输层异常。",
+        "",
+        "所以建议是：**事件流负责渲染，返回值负责收尾**。",
+      ].join("\n"),
+      createdAt: base - 25 * 3600 + 40,
+      usage: { inputTokens: 2043, outputTokens: 168 },
+      durationMs: 2900,
+    },
+    {
+      role: "user",
+      text: "继续。顺便把 abort 的交互也补上。",
+      createdAt: base - 24 * 3600,
+    },
+    {
+      role: "assistant",
+      reasoning: "中止要两边配合：前端进入 aborting 并禁用输入，后端在被取消时补发 turn_finished，否则前端会一直转圈。",
+      text: [
+        "中止要从两个方向同时做，否则会留下半截流：",
+        "",
+        "1. 前端：发送按钮切成「停止」，调用 " + q("turn_abort") + "，本地进入 aborting 状态，直到收到 " + q("turn_finished") + " 且 " + q("reason.kind === 'aborted'") + " 才复位。",
+        "2. Rust：" + q("turn_abort") + " 里把本次 run 的取消令牌置位，流循环在下一个 " + q("select!") + " 分支退出，并补发一条 " + q("turn_finished") + "。",
+        "",
+        fence("js", [
+          "async function submit(prompt) {",
+          "  const ch = new Channel();",
+          "  ch.onmessage = (ev) => handleTurnEvent(ev);",
+          '  return invoke("turn_submit", { sessionId, prompt, onEvent: ch });',
+          "}",
+        ]),
+        "",
+        "注意 " + q("onEvent") + " 必须是真正的 " + q("Channel") + " 实例，传函数会被序列化失败。",
+      ].join("\n"),
+      createdAt: base - 24 * 3600 + 30,
+      usage: { inputTokens: 2410, outputTokens: 296 },
+      durationMs: 3600,
+    },
+  ];
+
+  chat.forEach((message, index) => {
+    message.seq = index + 1;
+  });
+  record("mock-chat", chat);
+  sessions[1].title = "Tauri 命令没有被调用";
+
+  return {
+    sessions,
+    messages,
+    compactions: {
+      "mock-chat": [{ id: "cmp-1", covered: 9, summaryTokens: 1843, afterSeq: 6 }],
+    },
+  };
+}
+
+function buildReply(prompt: string): MockReply {
+  const trimmed = String(prompt || "").replace(/\s+/g, " ").trim();
+  const short = trimmed.length > 24 ? trimmed.slice(0, 24) + "……" : trimmed;
+  return {
+    reasoning:
+      "用户的问题是关于「" + short + "」。先确认上下文在哪一层，能读文件就先读一个最小片段，然后再给结论；不需要读太多，减少来回。",
+    intro:
+      "收到。关于「" + short + "」，我会先定位再动手，避免改到不该改的地方。",
+    tool: {
+      name: "read_file",
+      arguments: '{"path":"crates/deeprusting-core/src/agent/turn.rs","offset":1,"limit":36}',
+      content: [
+        "  1  pub struct TurnRunner {",
+        "  2      session: Arc<Session>,",
+        "  3      cancel: CancellationToken,",
+        "  4  }",
+        "  5",
+        "  6  impl TurnRunner {",
+        "  7      pub async fn run(&self, prompt: String) -> Result<TurnOutput> {",
+        "  8          let mut stream = self.session.messages(prompt).await?;",
+        "  9          while let Some(delta) = stream.next().await {",
+        " 10              self.emit(delta)?;",
+        " 11          }",
+        " 12          Ok(stream.finish())",
+        " 13      }",
+        " 14  }",
+      ].join("\n"),
+      isError: false,
+      durationMs: 412,
+    },
+    outro: [
+      "",
+      "看完了，结论有三条：",
+      "",
+      "- 事件推送应该在 " + q("emit") + " 里做一次，不要在 UI 层再补一遍，否则会出现重复气泡。",
+      "- 取消令牌要在每次 " + q("run") + " 开始时新建，不能复用上一轮的。",
+      "- 失败时优先补 " + q("turn_finished") + "，让前端从运行态退出，再展示错误条。",
+      "",
+      "需要我直接把这三处改动写进 " + q("turn.rs") + " 吗？",
+    ].join("\n"),
+  };
+}
+
+export function createMockBridge(): Bridge {
+  const store = buildMockStore();
+  let active: MockActive | null = null;
+  let runCounter = 0;
+  let seqCounter = 1000;
+
+  /* mock 设置镜像 Rust SettingsView，包括「来自环境变量」标记，预览里能看到同样的 UI。 */
+  const settings: SettingsView = {
+    dataDir: 'C:\\Users\\you\\.deeprusting',
+    baseUrl: "https://api.deepseek.com",
+    model: "deepseek-chat",
+    apiKeySet: true,
+    system: "",
+    askShell: true,
+    baseUrlFromEnv: false,
+    modelFromEnv: false,
+  };
+
+  function settingsCopy(): SettingsView {
+    return {
+      dataDir: settings.dataDir,
+      baseUrl: settings.baseUrl,
+      model: settings.model,
+      apiKeySet: settings.apiKeySet,
+      system: settings.system,
+      askShell: settings.askShell,
+      baseUrlFromEnv: settings.baseUrlFromEnv,
+      modelFromEnv: settings.modelFromEnv,
+    };
+  }
+
+  function findSession(id: string): MockSession | null {
+    for (const session of store.sessions) {
+      if (session.id === id) return session;
+    }
+    return null;
+  }
+
+  function ensureSession(id: string): MockSession {
+    const found = findSession(id);
+    if (found) return found;
+    const session = draftSession(id);
+    session.cwd = "D:/Code/deeprusting";
+    store.sessions.unshift(session);
+    if (!store.messages[id]) store.messages[id] = [];
+    return session;
+  }
+
+  function pushMessage(sessionId: string, message: WireMessage): MockSession {
+    const session = ensureSession(sessionId);
+    const list = store.messages[sessionId] || (store.messages[sessionId] = []);
+    seqCounter += 1;
+    message.seq = seqCounter;
+    list.push(message);
+    session.messageCount = list.length;
+    session.lastSeq = seqCounter;
+    if (!session.title) {
+      const firstUser = list.find((item) => item.role === "user");
+      if (firstUser) session.title = firstUser.text.slice(0, 24);
+    }
+    return session;
+  }
+
+  function submit(
+    sessionId: string | null,
+    prompt: string,
+    onEvent: (event: TurnEvent) => void,
+  ): Promise<TurnResult> {
+    runCounter += 1;
+    const targetId = sessionId || "mock-session-" + runCounter;
+    const session = ensureSession(targetId);
+    const runId = "mock-run-" + runCounter;
+    const callId = "mock-call-" + runCounter;
+    const reply = buildReply(prompt);
+    const shouldFail = /失败|报错|error/i.test(String(prompt || ""));
+    let timers: number[] = [];
+    let cancelled = false;
+    let done = false;
+    let text = "";
+    let reasoning = "";
+    let resolveFinish: ((result: TurnResult) => void) | null = null;
+    const promise = new Promise<TurnResult>((resolve) => {
+      resolveFinish = resolve;
+    });
+
+    function emit(event: TurnEvent): void {
+      if (done) return;
+      try {
+        onEvent(event);
+      } catch (err) {
+        console.error("[mock] onEvent threw", err);
+      }
+    }
+
+    function later(fn: () => void, ms: number): void {
+      timers.push(setTimeout(fn, ms));
+    }
+
+    function clearTimers(): void {
+      timers.forEach((id) => clearTimeout(id));
+      timers = [];
+    }
+
+    function finalize(status: string, reason: TurnReason, finalText?: string): void {
+      if (done) return;
+      clearTimers();
+      active = null;
+      const body = finalText || text;
+      try {
+        onEvent({ type: "turn_finished", status, finalText: body, reason });
+      } catch (err) {
+        console.error("[mock] onEvent threw", err);
+      }
+      done = true;
+      if (resolveFinish) resolveFinish({ sessionId: session.id, runId, status, finalText: body });
+    }
+
+    function persist(): void {
+      pushMessage(session.id, {
+        role: "assistant",
+        text,
+        reasoning,
+        toolCalls: [{ id: callId, name: reply.tool.name, arguments: reply.tool.arguments }],
+        createdAt: mockNowSeconds(),
+      });
+      pushMessage(session.id, {
+        role: "tool",
+        toolCallId: callId,
+        name: reply.tool.name,
+        text: reply.tool.content,
+        isError: reply.tool.isError,
+        createdAt: mockNowSeconds(),
+      });
+    }
+
+    const steps: MockStep[] = [];
+
+    steps.push({
+      fn: () => {
+        emit({ type: "turn_started", sessionId: session.id, runId });
+      },
+    });
+
+    for (const part of chunks(reply.reasoning, 9)) {
+      steps.push({
+        fn: () => {
+          reasoning += part;
+          emit({ type: "reasoning_delta", text: part });
+        },
+      });
+    }
+
+    for (const part of chunks(reply.intro, 4)) {
+      steps.push({
+        fn: () => {
+          text += part;
+          emit({ type: "text_delta", text: part });
+        },
+      });
+    }
+
+    steps.push({
+      fn: () => {
+        emit({ type: "tool_call_started", callId, name: reply.tool.name, arguments: reply.tool.arguments });
+      },
+      delay: 380,
+    });
+
+    steps.push({
+      fn: () => {
+        emit({
+          type: "tool_finished",
+          callId,
+          name: reply.tool.name,
+          isError: reply.tool.isError,
+          content: reply.tool.content,
+          durationMs: reply.tool.durationMs,
+        });
+      },
+      delay: 520,
+    });
+
+    for (const part of chunks(reply.outro, 5)) {
+      steps.push({
+        fn: () => {
+          text += part;
+          emit({ type: "text_delta", text: part });
+        },
+      });
+    }
+
+    steps.push({
+      fn: () => {
+        emit({
+          type: "assistant_message",
+          message: {
+            role: "assistant",
+            text,
+            reasoning,
+            toolCalls: [{ id: callId, name: reply.tool.name, arguments: reply.tool.arguments }],
+            createdAt: mockNowSeconds(),
+          },
+        });
+      },
+    });
+
+    steps.push({
+      fn: () => {
+        if (shouldFail) {
+          emit({ type: "error", message: "mock：上游返回 429（rate limited），重试 2 次后放弃。" });
+        }
+        emit({
+          type: "usage",
+          inputTokens: Math.max(48, Math.round(String(prompt || "").length * 1.35)),
+          outputTokens: Math.round(text.length * 0.72),
+        });
+      },
+    });
+
+    if (!shouldFail) {
+      steps.push({
+        fn: () => {
+          emit({ type: "compacted", id: "mock-cmp-" + runCounter, covered: 6, summaryTokens: 742 });
+        },
+      });
+    }
+
+    steps.push({
+      fn: () => {
+        if (shouldFail) {
+          finalize("error", { kind: "error", message: "上游返回 429（rate limited）", code: "rate_limited" });
+          return;
+        }
+        persist();
+        finalize("completed", { kind: "completed" });
+      },
+    });
+
+    function runNext(): void {
+      if (cancelled || done) return;
+      const step = steps.shift();
+      if (!step) return;
+      step.fn();
+      if (steps.length && !done) {
+        later(runNext, step.delay ?? 20 + Math.floor(Math.random() * 22));
+      }
+    }
+
+    active = {
+      cancel: () => {
+        if (done) return;
+        cancelled = true;
+        clearTimers();
+        finalize("aborted", { kind: "aborted", by: "user" });
+      },
+    };
+
+    later(runNext, 120);
+
+    return promise;
+  }
+
+  return {
+    kind: "mock",
+    label: "Mock 数据",
+
+    settingsGet(): Promise<SettingsView> {
+      return Promise.resolve(settingsCopy());
+    },
+
+    sessionList(): Promise<SessionSummary[]> {
+      return Promise.resolve(
+        store.sessions
+          .filter((session) => session.messageCount > 0)
+          .slice()
+          .sort((a, b) => b.createdAt - a.createdAt)
+          .map((session) => ({
+            id: session.id,
+            title: session.title,
+            createdAt: session.createdAt,
+            messageCount: session.messageCount,
+            lastSeq: session.lastSeq,
+          })),
+      );
+    },
+
+    sessionLoad(sessionId: string): Promise<SessionLoad | null> {
+      const session = findSession(sessionId);
+      if (!session) return Promise.resolve(null);
+      return Promise.resolve({
+        id: session.id,
+        title: session.title,
+        cwd: session.cwd || "D:/Code/deeprusting",
+        createdAt: session.createdAt,
+        lastSeq: session.lastSeq,
+        messages: (store.messages[sessionId] || []).slice(),
+        compactions: (store.compactions[sessionId] || []).slice(),
+        /* Mock 的 projector 不产出东西：假回合从不调用 todo / deliverable 工具，
+         * 任务面板保持隐藏，和真实会话没用过这些工具时一样。 */
+        projections: {},
+      });
+    },
+
+    newSession(): Promise<DraftSession> {
+      const session = draftSession("draft-" + Date.now());
+      session.cwd = "D:/Code/deeprusting";
+      return Promise.resolve(session);
+    },
+
+    pickInitialSession(sessions: SessionSummary[]): string | null {
+      let wantChat = false;
+      try {
+        wantChat = /[?&]mock=chat\b/.test(window.location.search || "");
+      } catch {
+        wantChat = false;
+      }
+      if (wantChat) {
+        for (const session of sessions) {
+          if (session.messageCount > 0) return session.id;
+        }
+      }
+      for (const session of sessions) {
+        if (session.messageCount === 0) return session.id;
+      }
+      /* 列表里没有空会话：让 App 打开本地 draft，首次预览看到 hero / 空状态。 */
+      return null;
+    },
+
+    turnSubmit(options: TurnSubmitOptions): Promise<TurnResult> {
+      return submit(options.sessionId, options.prompt, options.onEvent);
+    },
+
+    turnAbort(): Promise<{ aborted: boolean }> {
+      if (!active) return Promise.resolve({ aborted: false });
+      const controller = active;
+      active = null;
+      controller.cancel();
+      return Promise.resolve({ aborted: true });
+    },
+
+    settingsSet(patch: SettingsPatch): Promise<SettingsView> {
+      if (typeof patch.baseUrl === "string") {
+        settings.baseUrl = patch.baseUrl.trim() || settings.baseUrl;
+        settings.baseUrlFromEnv = false;
+      }
+      if (typeof patch.model === "string") {
+        settings.model = patch.model.trim() || settings.model;
+        settings.modelFromEnv = false;
+      }
+      if (typeof patch.system === "string") settings.system = patch.system;
+      if (typeof patch.askShell === "boolean") settings.askShell = patch.askShell;
+      if (typeof patch.apiKey === "string" && patch.apiKey.trim() !== "") settings.apiKeySet = true;
+      return Promise.resolve(settingsCopy());
+    },
+
+    /* Fail-closed mock：没有真实审批往返，决定永远报「没有待处理请求」，不会静默放行。 */
+    decideApproval(): Promise<boolean> {
+      return Promise.resolve(false);
+    },
+
+    onApprovalRequested(): Promise<() => void> {
+      return Promise.resolve(() => {});
+    },
+
+    sessionDelete(sessionId: string): Promise<boolean> {
+      const index = store.sessions.findIndex((session) => session.id === sessionId);
+      if (index < 0) return Promise.reject(new Error("unknown session"));
+      store.sessions.splice(index, 1);
+      delete store.messages[sessionId];
+      delete store.compactions[sessionId];
+      return Promise.resolve(true);
+    },
+
+    sessionRename(sessionId: string, title: string): Promise<boolean> {
+      const trimmed = String(title ?? "").trim();
+      if (!trimmed) return Promise.reject(new Error("a session title cannot be empty"));
+      if (Array.from(trimmed).length > 60) {
+        return Promise.reject(new Error("a session title cannot be longer than 60 characters"));
+      }
+      const session = findSession(sessionId);
+      if (!session) return Promise.reject(new Error("unknown session"));
+      session.title = trimmed;
+      return Promise.resolve(true);
+    },
+
+    usageSummary(): Promise<UsageSummary> {
+      return Promise.resolve({
+        totals: { runs: 12, input_tokens: 48213, output_tokens: 6412, cost_usd: 0.8312 },
+        by_session: [],
+        by_day: [
+          { date: mockDay(2), runs: 3, input_tokens: 12040, output_tokens: 1512, cost_usd: 0.1988 },
+          { date: mockDay(1), runs: 5, input_tokens: 18890, output_tokens: 2704, cost_usd: 0.3261 },
+          { date: mockDay(0), runs: 4, input_tokens: 17283, output_tokens: 2196, cost_usd: 0.3063 },
+        ],
+        by_model: [],
+        skipped_lines: 0,
+      });
+    },
+
+    sessionSearch(query: string, limit?: number): Promise<SearchResults> {
+      const needle = String(query ?? "").trim();
+      const maxHits = limit == null ? 20 : limit;
+      if (!needle) return Promise.resolve({ query: "", sessions_matched: 0, hits: [], truncated: false });
+      const hits: SearchHit[] = [];
+      const matched: Record<string, boolean> = {};
+      for (const session of store.sessions) {
+        const list = store.messages[session.id] || [];
+        for (let j = 0; j < list.length && hits.length < maxHits + 1; j += 1) {
+          const message = list[j];
+          const text = String(message.text || "");
+          if (!text.toLowerCase().includes(needle.toLowerCase())) continue;
+          matched[session.id] = true;
+          hits.push({
+            session_id: session.id,
+            title: session.title,
+            seq: message.seq || j + 1,
+            role: message.role,
+            snippet: mockSnippet(text, needle),
+            matches: 1,
+          });
+        }
+      }
+      const truncated = hits.length > maxHits;
+      return Promise.resolve({
+        query: needle,
+        sessions_matched: Object.keys(matched).length,
+        hits: truncated ? hits.slice(0, maxHits) : hits,
+        truncated,
+      });
+    },
+
+    /* 浏览器预览没有可驱动的 OS 窗口：按钮仍可点，但什么都不发生。 */
+    windowControl(): Promise<boolean> {
+      return Promise.resolve(false);
+    },
+
+    windowIsMaximized(): Promise<boolean> {
+      return Promise.resolve(false);
+    },
+
+    windowStartDrag(): Promise<void> {
+      return Promise.resolve();
+    },
+  };
+}
