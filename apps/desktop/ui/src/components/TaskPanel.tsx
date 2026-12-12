@@ -1,3 +1,5 @@
+import { listOf, openSubagentSession, projectionTasks, recordOf, shortSessionId, textOf } from "../lib/projections";
+
 export interface TaskPanelProps {
   projections: Record<string, unknown>;
   open: boolean;
@@ -16,28 +18,12 @@ interface FileRow {
   description: string;
 }
 
-/* projections 来自 Rust，形状不保证；逐个 field 收窄，不信任 any。 */
-function recordOf(value: unknown): Record<string, unknown> | null {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
-  return value as Record<string, unknown>;
-}
-
-function listOf(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
-}
-
-function textOf(value: unknown): string {
-  if (typeof value === "string") return value;
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
-  return "";
-}
-
 function statusOf(value: unknown): TodoStatus {
   if (value === "completed" || value === "in_progress") return value;
   return "pending";
 }
 
-/* 任务面板：todos / deliverables 都为空时整块 hidden，与旧 fillTaskPanel 一致。 */
+/* 任务面板：todos / deliverables / 子代理都为空时整块 hidden，与旧 fillTaskPanel 一致。 */
 export function TaskPanel({ projections, open, onToggle }: TaskPanelProps) {
   const todos = listOf(recordOf(projections.todos)?.items).map<TodoRow>((raw) => {
     const item = recordOf(raw) ?? {};
@@ -47,14 +33,16 @@ export function TaskPanel({ projections, open, onToggle }: TaskPanelProps) {
     const item = recordOf(raw) ?? {};
     return { path: textOf(item.path), description: textOf(item.description) };
   });
+  const tasks = projectionTasks(projections);
 
   const completed = todos.filter((todo) => todo.status === "completed").length;
-  const visible = todos.length + files.length > 0;
+  const visible = todos.length + files.length + tasks.length > 0;
   const todosMeta = todos.length ? completed + "/" + todos.length : "";
   const filesMeta = files.length ? files.length + " 个" : "";
   const countParts: string[] = [];
   if (todos.length) countParts.push("待办 " + completed + "/" + todos.length);
   if (files.length) countParts.push("文件 " + files.length);
+  if (tasks.length) countParts.push("子代理 " + tasks.length);
 
   return (
     <div className="task-panel" id="taskPanel" data-open={open ? "true" : "false"} hidden={!visible}>
@@ -91,6 +79,27 @@ export function TaskPanel({ projections, open, onToggle }: TaskPanelProps) {
               <li className="task-file" key={"file-" + index}>
                 <span className="task-file-path">{file.path}</span>
                 {file.description ? <span className="task-file-desc">{file.description}</span> : null}
+              </li>
+            ))}
+          </ul>
+        </section>
+        <section className="task-section" id="subagentsSection" hidden={tasks.length === 0}>
+          <h3 className="task-section-title">
+            子代理<span className="task-section-meta" id="subagentsMeta">{tasks.length ? tasks.length + " 个" : ""}</span>
+          </h3>
+          <ul className="task-subagents" id="subagentsList">
+            {tasks.map((task) => (
+              <li className="task-subagent" data-state={task.status} key={"subagent-" + task.taskId}>
+                <button
+                  className="task-subagent-row"
+                  type="button"
+                  title={"打开子会话 " + task.taskId}
+                  onClick={() => openSubagentSession(task.taskId)}
+                >
+                  <span className="task-subagent-dot" aria-hidden="true" />
+                  <span className="task-subagent-title">{task.title}</span>
+                  <span className="task-subagent-id" title={task.taskId}>{shortSessionId(task.taskId)}</span>
+                </button>
               </li>
             ))}
           </ul>

@@ -11,6 +11,7 @@ drust-session = { path = "../drust-session" }
 drust-agent = { path = "../drust-agent" }
 drust-tools = { path = "../drust-tools" }
 drust-llm = { path = "../drust-llm" }
+drust-sandbox = { path = "../drust-sandbox" }
 serde_json.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true

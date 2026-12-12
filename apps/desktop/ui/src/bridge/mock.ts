@@ -19,7 +19,7 @@ import type {
   WireMessage,
 } from "../types";
 
-type MockSession = SessionSummary & { cwd: string };
+type MockSession = SessionSummary & { cwd: string; hidden?: boolean };
 type DraftSession = SessionSummary & { draft: true; cwd: string };
 
 interface MockReplyTool {
@@ -41,6 +41,7 @@ interface MockStore {
   sessions: MockSession[];
   messages: Record<string, WireMessage[]>;
   compactions: Record<string, CompactionMarker[]>;
+  projections: Record<string, Record<string, unknown>>;
 }
 
 interface MockStep {
@@ -262,11 +263,119 @@ function buildMockStore(): MockStore {
   record("mock-chat", chat);
   sessions[1].title = "Tauri 命令没有被调用";
 
+  /* agent team 演示：taskId 就是子会话 id。子会话不列进侧栏，但 sessionLoad
+   * 能找到它们，所以 mock 里点击「子代理」行也走完整的会话加载流程。 */
+  const teamIds = {
+    contract: "session-1f4c8b2e-6a3d-4f5b-9c0e-7d2a4b6c8e01",
+    inspector: "session-9b7d3c5a-2e8f-4a6b-b1c4-5d9e0f2a3b02",
+    panel: "session-4e2a6c8f-1b3d-4c5e-a7f9-0b2d4f6a8c03",
+  };
+  const teamTasks = [
+    {
+      taskId: teamIds.contract,
+      title: "梳理 projections 数据契约",
+      status: "completed",
+      assignee: "sub-arch",
+      detail: null,
+      handoffs: [
+        {
+          from: "mock-chat",
+          to: teamIds.contract,
+          note: "把 todos / deliverables / tasks 三份投影整理成同一套字段约定",
+          result: true,
+          resultDetail: "契约已合入：taskId 即子会话 id",
+        },
+      ],
+    },
+    {
+      taskId: teamIds.inspector,
+      title: "实现 Inspector 子代理 section",
+      status: "completed",
+      assignee: "sub-ui",
+      detail: null,
+      handoffs: [
+        {
+          from: "mock-chat",
+          to: teamIds.inspector,
+          note: "状态点、handoff 文案与点击打开子会话",
+          result: true,
+          resultDetail: null,
+        },
+      ],
+    },
+    {
+      taskId: teamIds.panel,
+      title: "补齐 TaskPanel 子代理 section",
+      status: "running",
+      assignee: "sub-ui",
+      detail: "正在按待办 / 交付文件的头样式对齐",
+      handoffs: [
+        {
+          from: "mock-chat",
+          to: teamIds.panel,
+          note: "正在对齐头部样式与行高，完成后回传截图",
+          result: null,
+          resultDetail: null,
+        },
+      ],
+    },
+  ];
+  const childSessions: Array<{ id: string; title: string; messages: WireMessage[] }> = [
+    {
+      id: teamIds.contract,
+      title: "梳理 projections 数据契约",
+      messages: [
+        { role: "user", text: "把 todos / deliverables / tasks 三份投影整理成同一套字段约定，输出给主会话。" },
+        {
+          role: "assistant",
+          text: "已整理：taskId 即子会话 id，handoffs[].from 是父会话、to 是子会话；resultDetail 用于回传失败原因。字段全部保持 camelCase。",
+          usage: { inputTokens: 862, outputTokens: 128 },
+        },
+      ],
+    },
+    {
+      id: teamIds.inspector,
+      title: "实现 Inspector 子代理 section",
+      messages: [
+        { role: "user", text: "在检查器里加一个「子代理」section，只在 tasks 非空时渲染。" },
+        {
+          role: "assistant",
+          text: "已完成：状态点是 running 蓝/脉冲、completed 绿、failed 红、cancelled / pending 灰；运行中的行带 spinner，handoff 的 note 单行省略、resultDetail 失败时标红。点击整行走 dr:open-session。",
+          usage: { inputTokens: 1324, outputTokens: 256 },
+        },
+      ],
+    },
+    {
+      id: teamIds.panel,
+      title: "补齐 TaskPanel 子代理 section",
+      messages: [
+        { role: "user", text: "任务面板也加「子代理」section，头样式和待办 / 交付文件一致。" },
+        {
+          role: "assistant",
+          text: "正在做：复用 task-section-title + meta 的写法，行只留状态点、标题和缩短的会话 id；点行同样打开子会话。",
+          usage: { inputTokens: 946, outputTokens: 132 },
+        },
+      ],
+    },
+  ];
+  childSessions.forEach((child) => {
+    child.messages.forEach((message, index) => {
+      message.seq = index + 1;
+    });
+    record(child.id, child.messages);
+    const added = sessions[sessions.length - 1];
+    added.title = child.title;
+    added.hidden = true;
+  });
+
   return {
     sessions,
     messages,
     compactions: {
       "mock-chat": [{ id: "cmp-1", covered: 9, summaryTokens: 1843, afterSeq: 6 }],
+    },
+    projections: {
+      "mock-chat": { tasks: teamTasks },
     },
   };
 }
@@ -587,7 +696,7 @@ export function createMockBridge(): Bridge {
     sessionList(): Promise<SessionSummary[]> {
       return Promise.resolve(
         store.sessions
-          .filter((session) => session.messageCount > 0)
+          .filter((session) => session.messageCount > 0 && !session.hidden)
           .slice()
           .sort((a, b) => b.createdAt - a.createdAt)
           .map((session) => ({
@@ -611,9 +720,8 @@ export function createMockBridge(): Bridge {
         lastSeq: session.lastSeq,
         messages: (store.messages[sessionId] || []).slice(),
         compactions: (store.compactions[sessionId] || []).slice(),
-        /* Mock 的 projector 不产出东西：假回合从不调用 todo / deliverable 工具，
-         * 任务面板保持隐藏，和真实会话没用过这些工具时一样。 */
-        projections: {},
+        /* 只有示例会话带 projections；子会话像真实 projector 未产出时一样是空的。 */
+        projections: store.projections[sessionId] || {},
       });
     },
 

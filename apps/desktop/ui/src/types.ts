@@ -56,6 +56,27 @@ export interface SessionLoad {
   projections?: Record<string, unknown>;
 }
 
+/* `projections.tasks`：agent team 的可见性数据。taskId 就是子会话 id；
+ * handoffs[].from 是父会话，to 是实际执行这个子任务的子会话。 */
+export type SubagentTaskStatus = "running" | "completed" | "failed" | "cancelled" | "pending";
+
+export interface SubagentHandoff {
+  from: string;
+  to: string;
+  note: string | null;
+  result: boolean | null;
+  resultDetail: string | null;
+}
+
+export interface SubagentTask {
+  taskId: string;
+  title: string;
+  status: SubagentTaskStatus;
+  assignee: string | null;
+  detail: string | null;
+  handoffs: SubagentHandoff[];
+}
+
 export interface SettingsView {
   dataDir: string;
   baseUrl: string;

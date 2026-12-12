@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { SUBAGENT_STATUS_LABEL, openSubagentSession, projectionTasks, shortSessionId } from "../lib/projections";
 import type { ToolState, TurnStatus } from "../types";
 
 export interface InspectorProps {
@@ -18,6 +19,8 @@ export interface InspectorProps {
   outputTokens: number;
   todosDone: number;
   todosTotal: number;
+  /** session_load 的 projections：子代理 section 从这里读 tasks */
+  projections: Record<string, unknown>;
   runningTools: ToolState[];
   recentTools: ToolState[];
   onClose(): void;
@@ -110,6 +113,7 @@ export function Inspector({
   outputTokens,
   todosDone,
   todosTotal,
+  projections,
   runningTools,
   recentTools,
   onClose,
@@ -121,7 +125,9 @@ export function Inspector({
   const hasEnv = Boolean(sessionId || cwd);
   const hasAgent = status !== "idle" || messages > 0;
   const hasJobs = runningTools.length > 0 || recentTools.length > 0;
-  const visible = open && (hasEnv || hasAgent || hasJobs);
+  const subagents = projectionTasks(projections);
+  const hasSubagents = subagents.length > 0;
+  const visible = open && (hasEnv || hasAgent || hasJobs || hasSubagents);
 
   useEffect(() => {
     onVisibleChange?.(visible);
@@ -198,6 +204,58 @@ export function Inspector({
                 </ul>
               </>
             ) : null}
+          </section>
+        ) : null}
+
+        {hasSubagents ? (
+          <section className="inspector-section" id="inspectSubagents">
+            <h2 className="inspector-heading">
+              子代理
+              <span className="inspector-count">{subagents.length}</span>
+            </h2>
+            <ul className="inspector-tasks inspector-subagents" id="inspectSubagentsList">
+              {subagents.map((task) => {
+                const running = task.status === "running";
+                const failed = task.status === "failed";
+                return (
+                  <li className="inspector-task inspector-subagent" data-state={task.status} key={task.taskId}>
+                    <button
+                      className="inspector-subagent-row"
+                      type="button"
+                      title={"打开子会话 " + task.taskId}
+                      onClick={() => openSubagentSession(task.taskId)}
+                    >
+                      <span className="inspector-task-dot" aria-hidden="true" />
+                      <span className="inspector-subagent-title">{task.title}</span>
+                      <span className="inspector-subagent-id" title={task.taskId}>
+                        {shortSessionId(task.taskId)}
+                      </span>
+                      {running ? <span className="spinner" aria-hidden="true" /> : null}
+                      <span className="inspector-task-meta">{SUBAGENT_STATUS_LABEL[task.status]}</span>
+                    </button>
+                    {task.handoffs
+                      .filter((handoff) => handoff.note || handoff.resultDetail)
+                      .map((handoff, index) => (
+                        <p className="inspector-subagent-handoff" key={task.taskId + "-handoff-" + index}>
+                          {handoff.note ? (
+                            <span className="inspector-subagent-note" title={handoff.note}>
+                              {handoff.note}
+                            </span>
+                          ) : null}
+                          {handoff.resultDetail ? (
+                            <span
+                              className={"inspector-subagent-result" + (failed || handoff.result === false ? " is-error" : "")}
+                              title={handoff.resultDetail}
+                            >
+                              {handoff.resultDetail}
+                            </span>
+                          ) : null}
+                        </p>
+                      ))}
+                  </li>
+                );
+              })}
+            </ul>
           </section>
         ) : null}
       </div>

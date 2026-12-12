@@ -116,7 +116,8 @@ panel button in the topbar or **Ctrl+J**, and the choice is remembered in
 `localStorage["dr.inspector"]`.
 
 It **only appears when it has something to say**: `open && (hasEnv || hasAgent
-|| hasJobs)`, and each of its three sections is rendered conditionally:
+|| hasJobs || hasSubagents)`, and each of its four sections is rendered
+conditionally:
 
 * **环境** — working directory, model, endpoint, data directory, execution mode
   (`shell 调用需确认` when approval is on), shell (`Tauri` / `Mock`).
@@ -124,9 +125,14 @@ It **only appears when it has something to say**: `open && (hasEnv || hasAgent
   usage (`输入 … · 输出 …`, `—` when unknown), todo progress.
 * **后台任务** — tools still running (spinner, live duration) and the four most
   recent finished calls with state (`完成` / `失败 N ms`).
+* **子代理** — one row per `projections.tasks` entry (title, short session id,
+  `运行中` / `已完成` / `失败` / `已取消`, plus the handoff note and result).
+  Clicking a row opens that child session in the transcript; children never
+  show up in the sidebar, so this is the way back into the delegation tree.
 
-Values are derived from the same in-memory blocks as the transcript, so the
-panel never issues its own IPC calls; clicking a value copies it.
+The first three sections come from the same in-memory blocks as the transcript,
+so the panel never issues its own IPC calls; clicking a value copies it. The
+子代理 section reads the `tasks` projection from the last `session_load`.
 
 ## The page without Tauri
 
@@ -153,7 +159,10 @@ node fake-provider.mjs --port 8123 --delay-ms 800 --tools
   follow-up (a request whose last message is `role: "tool"`) with text. The
   prompt chooses the tool: "任务清单/todo" returns a `todo_write` call with
   three todos, "审批/命令/shell" returns a `shell` call (an approval
-  prompt), anything else `list_dir`.
+  prompt), "团队/team" returns a `team` call with two subagent tasks, and
+  anything else a `list_dir` call. Each subagent gets its own child session
+  and the parent turn writes `task.state` / `task.handoff` /
+  `task.handoff.result` for every one of them.
 
   It is optional: the loop polls the cancel token every `CANCEL_POLL` (100 ms)
   while waiting for provider events, so a stalled text-only turn stops too, and
@@ -223,9 +232,13 @@ Assertions worth knowing:
 
 Each run writes `e2e-normal.png`, `e2e-approval.png`, `e2e-approval-deny.png`,
 `e2e-d1-abort.png`, `e2e-d3-rename.png`, `e2e-l3-search.png`,
-`e2e-d2-settings.png`, `e2e-s4-usage.png` and `e2e-task-panel.png` into
-`--out` (default `apps/desktop/shots`). The checked-in `shots/e2e-*.png` were
-captured from the release binary with exactly these scenarios.
+`e2e-d2-settings.png`, `e2e-s4-usage.png`, `e2e-task-panel.png`, `e2e-team.png`
+and `e2e-team-child.png` into `--out` (default `apps/desktop/shots`). The
+`team` scenario drives a real `team` tool call, asserts that both subagent rows
+appear in the inspector, and clicks one to open the child session.
+`e2e-turns.png` is captured separately (collapse the first turn by hand). The
+checked-in `shots/e2e-*.png` were captured from the release binary with exactly
+these scenarios.
 Additional flags: `--port` (CDP
 port, default 9222), `--prompt`, `--data-dir` (default `$env:DRUST_HOME` or
 `apps/desktop/.e2e-data`; used to read the persisted event log).

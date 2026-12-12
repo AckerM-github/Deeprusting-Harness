@@ -311,3 +311,40 @@ async fn a_stream_reports_a_turn_in_order_and_ends_with_the_reason() {
     assert!(started["sessionId"].is_string());
     assert!(started["runId"].is_string());
 }
+/// Children are real logs, but they belong to the delegation tree, not the
+/// sidebar: `list_sessions` must hide sessions whose origin is `subagent`.
+#[test]
+fn subagent_sessions_stay_out_of_the_session_list() {
+    use drust_core::{now_ms, SessionId};
+    use drust_session::{Origin, SessionHeader, SessionWriter};
+
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let sessions = data_dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions).expect("sessions dir");
+    let cwd = data_dir.path().display().to_string();
+
+    let parent = SessionHeader::new(
+        SessionId::new(),
+        now_ms(),
+        cwd.clone(),
+        "standard",
+        Origin::Headless,
+    );
+    let writer = SessionWriter::create(&sessions, parent).expect("create parent");
+    let parent_id = writer.session_id().clone();
+    let child = SessionHeader::child(
+        SessionId::new(),
+        now_ms(),
+        cwd,
+        "standard",
+        parent_id,
+        Origin::Subagent,
+        1,
+    );
+    let _child = SessionWriter::create(&sessions, child).expect("create child");
+    drop(writer);
+
+    let rows = list_sessions(data_dir.path()).expect("list sessions");
+    assert_eq!(rows.len(), 1, "only the parent belongs in the sidebar");
+    assert_eq!(rows[0].origin, "headless");
+}

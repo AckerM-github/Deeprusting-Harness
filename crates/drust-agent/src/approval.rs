@@ -39,7 +39,7 @@ pub trait Approver: Send + Sync {
 }
 
 /// What the loop does when a tool asks for approval.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub enum ApprovalPolicy {
     /// Run the call without asking anyone.
     #[default]

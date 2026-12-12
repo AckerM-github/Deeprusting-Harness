@@ -57,6 +57,12 @@ pub fn list_sessions(data_dir: &Path) -> Result<Vec<SessionSummary>> {
         // A session we cannot read is still worth showing; skip its detail.
         match read_session(&dir, id.clone()) {
             Ok(loaded) => {
+                // Subagent sessions are real logs, but they belong to the
+                // delegation tree, not to the sidebar: the parent tool result
+                // and the inspector are where they are surfaced.
+                if loaded.header.origin == drust_session::Origin::Subagent {
+                    continue;
+                }
                 let view = fold(&loaded.header, &loaded.events);
                 summaries.push(SessionSummary {
                     id: id.to_string(),

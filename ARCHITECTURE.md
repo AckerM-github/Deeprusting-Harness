@@ -323,8 +323,14 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
    `tool-fs` / `tool-shell` / `tool-agent` 三个插件组分别注册，组可单独禁用。
 2. **MCP**（`config.mcp` 且 `<data_dir>/mcp.toml` 存在）：`drust-mcp` 拉起 stdio 服务器、
    握手、`tools/list`，每个上游工具适配成 `mcp__<server>__<tool>`（名字超 64 字符截断）。
-3. **子代理**（`config.subagents`）：`drust-team` 的 `subagent` 工具，**拿的是注册前的 registry 快照**，
-   所以子代理能用全部普通工具，却永远拿不到 subagent 工具——嵌套深度由宿主 `with_max_depth` 兜底。
+3. **委派**（`config.subagents`）：`drust-team` 注册两个工具，**都拿注册前的 registry 快照**，
+   所以子代理能用全部普通工具，却永远拿不到 `subagent` / `team`——嵌套深度由宿主 `with_max_depth` 兜底。
+   - `subagent {prompt, system?}`：一次一个子任务，返回最终文本；
+   - `team {tasks:[{prompt,system?,model?}], max_concurrency?}`：一次多个子任务，`Semaphore` 限并发
+     （默认 4，上限 8），结果按请求顺序返回；每个成功子任务返回三条 effect：
+     `task.state` → `task.handoff` → `task.handoff.result`（先建 task，fold 才不会记 issue）。
+   子代理**继承父的 sandbox 与审批策略**；父轮次取消时，子轮次由同一条 100ms 取消轮询停掉。
+   子会话是 `origin=subagent` 的真实日志，但不进侧栏（`list_sessions` 过滤），只在 `task.*` 与检查器里出现。
 
 工具只是"能做什么"的清单；谁能用、要不要确认、并发不安全全是 loop 的判断。
 
@@ -335,7 +341,7 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
 | M0 ✅ | core + session + tools + llm + agent + cli(headless)、run/resume | 真实模型两轮对话落盘（loopback llama.cpp），fold 一致，事件序与关联合规，`resume` 不重写历史 |
 | M1 完成 | 续跑 ✅、trace/usage ✅、compaction ✅、自动标题 ✅、审批策略 ✅、用量汇总 ✅、会话搜索 ✅、MCP ✅、子代理 ✅、bundle 装配 ✅ | 长会话自动压缩；traces 只存 hash/计数；崩溃后 `drust run --resume` 续跑；`drust usage` / `drust search` 可查 |
 | M2 完成 | Tauri 桌面 + 复用 dsh-ui-reference 组件 | 桌面端能流式显示、能取消（文本流也即时停）、能回放、能改名/删除/搜索会话、能看累计用量、能审批、能看任务面板 |
-| M3 进行中 | 架构对齐（投影注册表 ✅、执行器 seam ✅、离线评测 ✅、提示词装配 ✅、生命周期 ✅、task.* 事件链 ✅、skill/memory/jobs 工具 ✅）、Windows 沙箱 ✅ | `drust eval` 可离线回放；沙箱拒绝时工具 fail-closed |
+| M3 进行中 | 架构对齐（投影注册表 ✅、执行器 seam ✅、离线评测 ✅、提示词装配 ✅、生命周期 ✅、task.* 事件链 ✅、skill/memory/jobs 工具 ✅、团队并行 ✅）、Windows 沙箱 ✅ | `drust eval` 可离线回放；沙箱拒绝时工具 fail-closed |
 
 ## 7. 数据目录
 

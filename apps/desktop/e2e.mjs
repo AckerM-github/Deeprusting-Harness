@@ -16,7 +16,7 @@
 //   node e2e.mjs --scenario normal,abort
 //   node e2e.mjs --out D:/tmp/shots --prompt "hello"
 //
-// Scenarios: normal, abort, rename, search, settings, usage.
+// Scenarios: normal, approval, abort, rename, search, settings, usage, tasks, team.
 
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -34,7 +34,7 @@ const PROMPT = flag('--prompt', '请用一句中文说明这个仓库的 e2e 检
 const DATA_DIR = flag('--data-dir', process.env.DRUST_HOME || 'D:/Code/deeprusting/apps/desktop/.e2e-data')
   .replace(/\\/g, '/')
   .replace(/\/+$/, '');
-const SCENARIOS = flag('--scenario', 'normal,approval,abort,rename,search,settings,usage,tasks')
+const SCENARIOS = flag('--scenario', 'normal,approval,abort,rename,search,settings,usage,tasks,team')
   .split(',')
   .map((name) => name.trim())
   .filter(Boolean);
@@ -572,6 +572,58 @@ async function scenarioTasks() {
   return { done, panel, shotPath };
 }
 
+
+/* ----------------------------------------------------------------- team -- */
+
+async function scenarioTeam() {
+  const before = JSON.parse(await ev(PROBE));
+  await sendPrompt('请用团队并行处理这两个子任务');
+  const done = await waitTurnSettled(before.flowChars, 180000);
+  /* The inspector can be collapsed; the tree must still be reachable. */
+  await ev(
+    '(function(){var panel=document.getElementById("inspector");' +
+      'if(panel && panel.dataset.open !== "true"){document.getElementById("inspectorToggle").click();}' +
+      'return "ok";})()'
+  );
+  const tree = JSON.parse(
+    await waitFor(
+      'subagent rows in the inspector',
+      '(function(){var rows=document.querySelectorAll("#inspectSubagentsList .inspector-subagent");' +
+        'if(rows.length < 2) return null;' +
+        'var states=Array.prototype.map.call(rows,function(r){return r.dataset.state;});' +
+        'var titles=Array.prototype.map.call(rows,function(r){return r.querySelector(".inspector-subagent-title").textContent;});' +
+        'return JSON.stringify({rows:rows.length,states:states,titles:titles,' +
+        'count:(document.querySelector("#inspectSubagents .inspector-count")||{}).textContent});})()',
+      30000,
+      150
+    )
+  );
+  await sleep(250);
+  const shotPath = await shot('e2e-team');
+  check(!done.error, 'the team turn must not error: ' + JSON.stringify(done));
+  check(tree.rows >= 2, 'both subagents must be listed, got ' + tree.rows);
+  /* Clicking a row opens the child session, which is hidden from the sidebar. */
+  const opened = await ev(
+    '(function(){var row=document.querySelector("#inspectSubagentsList .inspector-subagent-row");' +
+      'if(!row) return "missing";row.click();return "clicked";})()'
+  );
+  check(opened === 'clicked', 'the subagent row must be clickable, got ' + opened);
+  const child = JSON.parse(
+    await waitFor(
+      'the child session to render',
+      '(function(){var title=(document.getElementById("sessionTitle")||{}).textContent;' +
+        'var text=(document.getElementById("flow")||{innerText:""}).innerText;' +
+        'if(!title || title.indexOf("子任务") < 0) return null;' +
+        'if(text.length < 10) return null;' +
+        'return JSON.stringify({title:title,flowChars:text.length});})()',
+      30000,
+      150
+    )
+  );
+  await sleep(250);
+  const shotChild = await shot('e2e-team-child');
+  return { done, tree, child, shotPath, shotChild };
+}
 /* -------------------------------------------------------------- scenario -- */
 
 const runners = {
@@ -584,6 +636,7 @@ const runners = {
   settings: scenarioSettings,
   usage: scenarioUsage,
   tasks: scenarioTasks,
+  team: scenarioTeam,
 };
 
 const results = {};

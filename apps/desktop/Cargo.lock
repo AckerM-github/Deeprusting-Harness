@@ -925,6 +925,7 @@ dependencies = [
  "drust-agent",
  "drust-core",
  "drust-llm",
+ "drust-sandbox",
  "drust-session",
  "drust-tools",
  "futures",

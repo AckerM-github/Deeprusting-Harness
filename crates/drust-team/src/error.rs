@@ -22,6 +22,9 @@ pub enum TeamError {
     /// The sessions directory could not be prepared.
     #[error("could not prepare the sessions directory: {0}")]
     Io(#[from] std::io::Error),
+    /// The parent turn was cancelled, so the child was stopped too.
+    #[error("the subagent was cancelled together with its parent turn")]
+    Cancelled,
 }
 
 /// Shorthand for delegation results.

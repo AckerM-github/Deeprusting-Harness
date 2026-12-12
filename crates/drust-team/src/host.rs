@@ -1,11 +1,14 @@
 //! The host that owns everything subagents share.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
-use drust_agent::{AgentLoop, RunHooks};
+use drust_agent::{AgentLoop, ApprovalPolicy, RunHooks};
 use drust_core::{now_ms, SessionId};
 use drust_llm::LlmProvider;
+use drust_sandbox::Sandbox;
 use drust_session::{Origin, SessionHeader, SessionWriter};
 use drust_tools::{Registry, Tool};
 
@@ -29,6 +32,8 @@ pub struct SubagentHost {
     sessions_dir: PathBuf,
     max_depth: u32,
     hooks: Option<Arc<dyn RunHooks>>,
+    sandbox: Option<Arc<dyn Sandbox>>,
+    approval: Option<ApprovalPolicy>,
 }
 
 impl SubagentHost {
@@ -47,6 +52,8 @@ impl SubagentHost {
             sessions_dir,
             max_depth: DEFAULT_MAX_DEPTH,
             hooks: None,
+            sandbox: None,
+            approval: None,
         }
     }
 
@@ -62,10 +69,30 @@ impl SubagentHost {
         self
     }
 
+    /// Run every child under the same OS sandbox as its parent.
+    ///
+    /// Without this a child would be unconfined even when the parent was
+    /// started with a restrictive sandbox mode.
+    pub fn with_sandbox(mut self, sandbox: Arc<dyn Sandbox>) -> Self {
+        self.sandbox = Some(sandbox);
+        self
+    }
+
+    /// Give every child the same approval policy as its parent.
+    pub fn with_approval(mut self, policy: ApprovalPolicy) -> Self {
+        self.approval = Some(policy);
+        self
+    }
+
     /// The `subagent` tool for a host's own model, spawning children under
     /// `parent`.
     pub fn tool(self: &Arc<Self>, parent: ParentInfo) -> Arc<dyn Tool> {
         Arc::new(SubagentTool::new(Arc::clone(self), parent))
+    }
+
+    /// The `team` tool: fan several children out in one call.
+    pub fn team_tool(self: &Arc<Self>, parent: ParentInfo) -> Arc<dyn Tool> {
+        Arc::new(crate::TeamTool::new(Arc::clone(self), parent))
     }
 
     /// Spawn one subagent, run it to completion, and return what it produced.
@@ -74,6 +101,29 @@ impl SubagentHost {
     /// touched. When `spec.model` is `None` the host's model is used.
     pub async fn run(&self, parent: &ParentInfo, spec: SubagentSpec) -> Result<SubagentOutcome> {
         self.spawn(parent, spec).await.1
+    }
+
+    /// Like [`SubagentHost::run`], but stop the child once `cancel` flips.
+    ///
+    /// The parent turn's cancel flag is polled every 100 ms; the child gets
+    /// its own cancel handle, so it stops the same way a user stop does.
+    pub async fn run_cancellable(
+        &self,
+        parent: &ParentInfo,
+        spec: SubagentSpec,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<SubagentOutcome> {
+        self.spawn_inner(parent, spec, cancel).await.1
+    }
+
+    /// Like [`SubagentHost::spawn`], but stop the child once `cancel` flips.
+    pub(crate) async fn spawn_cancellable(
+        &self,
+        parent: &ParentInfo,
+        spec: SubagentSpec,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> (Option<SessionId>, Result<SubagentOutcome>) {
+        self.spawn_inner(parent, spec, cancel).await
     }
 
     /// Spawn a child and report its session id alongside the result.
@@ -85,6 +135,16 @@ impl SubagentHost {
         parent: &ParentInfo,
         spec: SubagentSpec,
     ) -> (Option<SessionId>, Result<SubagentOutcome>) {
+        self.spawn_inner(parent, spec, None).await
+    }
+
+    /// The shared body of `run` and `spawn`, with an optional cancel flag.
+    async fn spawn_inner(
+        &self,
+        parent: &ParentInfo,
+        spec: SubagentSpec,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> (Option<SessionId>, Result<SubagentOutcome>) {
         // Refuse before touching the filesystem: exceeding the depth limit
         // must not leave a session behind.
         if parent.depth >= self.max_depth {
@@ -94,6 +154,12 @@ impl SubagentHost {
                     max: self.max_depth,
                 }),
             );
+        }
+        // A cancelled parent must not create a child session either.
+        if let Some(flag) = &cancel {
+            if flag.load(Ordering::SeqCst) {
+                return (None, Err(TeamError::Cancelled));
+            }
         }
         if let Err(err) = std::fs::create_dir_all(&self.sessions_dir) {
             return (None, Err(TeamError::Io(err)));
@@ -133,8 +199,33 @@ impl SubagentHost {
         if let Some(hooks) = &self.hooks {
             agent = agent.with_hooks(Arc::clone(hooks));
         }
+        if let Some(sandbox) = &self.sandbox {
+            agent = agent.with_sandbox(Arc::clone(sandbox));
+        }
+        if let Some(policy) = &self.approval {
+            agent = agent.with_approval(policy.clone());
+        }
 
-        match agent.run(&mut writer, &prompt).await {
+        let child_cancel = agent.cancel_handle();
+        let run = match &cancel {
+            None => agent.run(&mut writer, &prompt).await,
+            Some(flag) => {
+                let future = agent.run(&mut writer, &prompt);
+                tokio::pin!(future);
+                loop {
+                    tokio::select! {
+                        result = &mut future => break result,
+                        () = tokio::time::sleep(Duration::from_millis(100)) => {
+                            if flag.load(Ordering::SeqCst) {
+                                child_cancel.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        match run {
             Ok(result) => (
                 Some(session_id.clone()),
                 Ok(SubagentOutcome {

@@ -12,9 +12,11 @@
 
 mod error;
 mod host;
+mod team_tool;
 mod tool;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use drust_agent::BudgetLimits;
@@ -23,6 +25,7 @@ use drust_session::RunStatus;
 
 pub use error::{Result, TeamError};
 pub use host::SubagentHost;
+pub use team_tool::TeamTool;
 pub use tool::SubagentTool;
 
 /// Where a subagent sits in the delegation tree, as seen by the caller.
@@ -87,6 +90,40 @@ pub async fn run_all(
         let host = Arc::clone(host);
         let parent = parent.clone();
         async move { host.run(&parent, spec).await }
+    });
+    futures::future::join_all(tasks).await
+}
+
+/// Run several specs concurrently, never more than `max_concurrency` at once.
+///
+/// Order of the returned vector matches the order of `specs`; a failure in one
+/// spec does not stop the others. Once `cancel` flips, queued specs are refused
+/// and children that are already running are stopped.
+pub async fn run_all_with_limit(
+    host: &Arc<SubagentHost>,
+    parent: &ParentInfo,
+    specs: Vec<SubagentSpec>,
+    max_concurrency: usize,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Vec<Result<SubagentOutcome>> {
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrency.max(1)));
+    let tasks = specs.into_iter().map(|spec| {
+        let host = Arc::clone(host);
+        let parent = parent.clone();
+        let cancel = cancel.clone();
+        let semaphore = Arc::clone(&semaphore);
+        async move {
+            let _permit = match semaphore.acquire_owned().await {
+                Ok(permit) => permit,
+                Err(_) => return Err(TeamError::Cancelled),
+            };
+            if let Some(flag) = &cancel {
+                if flag.load(Ordering::SeqCst) {
+                    return Err(TeamError::Cancelled);
+                }
+            }
+            host.run_cancellable(&parent, spec, cancel).await
+        }
     });
     futures::future::join_all(tasks).await
 }

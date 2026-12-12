@@ -262,6 +262,20 @@ export default function App() {
     [runSearch],
   );
 
+  /* 子代理行通过 DOM CustomEvent 请求打开子会话：Inspector / TaskPanel 不直接
+   * 持有 bridge，App 统一走已有的 sessionLoad 流程。 */
+  useEffect(() => {
+    const onOpenSession = (event: Event) => {
+      const detail = (event as CustomEvent<{ sessionId?: unknown }>).detail;
+      const sessionId = detail && typeof detail.sessionId === "string" ? detail.sessionId : "";
+      if (!sessionId) return;
+      clearSearch();
+      void openSession(sessionId);
+    };
+    window.addEventListener("dr:open-session", onOpenSession);
+    return () => window.removeEventListener("dr:open-session", onOpenSession);
+  }, [clearSearch, openSession]);
+
   /* Copy-to-clipboard feedback arrives as a DOM CustomEvent so transcript
    * components do not need a toast prop threaded through every block. */
   useEffect(() => {
@@ -789,9 +803,10 @@ export default function App() {
           tools={tools}
           inputTokens={inputTotal}
           outputTokens={outputTotal}
-          todosDone={todosDone}
-          todosTotal={todosTotal}
-          runningTools={runningTools}
+            todosDone={todosDone}
+            todosTotal={todosTotal}
+            projections={state.projections}
+            runningTools={runningTools}
           recentTools={recentTools}
           onClose={() => toggleInspector(false)}
           onVisibleChange={setInspectorVisible}

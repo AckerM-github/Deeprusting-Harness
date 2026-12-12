@@ -22,3 +22,5 @@ apps/desktop/ui/dist/
 *.tsbuildinfo
 .ui-*/
 .ui-*
+.team-*/
+.team-*

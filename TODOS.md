@@ -18,6 +18,11 @@ L1 子代理、L2 MCP、L3 会话搜索——全部落地，实现说明见 `ARC
 （原先记在这里的 N7「审批 UI 还没有」也已补上：`apps/desktop/src/approval.rs` 的
 `TauriApprover` 把 `approval.requested` 推到窗口、`approval_decide` 收回决定，
 设置里的「shell 需要确认」打开后即走 Ask；Esc / 300 秒 / 前端丢失一律按拒绝处理。）
+本轮团队相关也已收口：`subagent` 继承父的 sandbox 与审批策略、父轮取消 100ms 内
+停掉子轮、新增 `team {tasks[], max_concurrency?}` 并行派工（Semaphore，默认 4、上限 8，
+每个子任务写 `task.state` → `task.handoff` → `task.handoff.result`），子会话是真实日志但
+`list_sessions` 不再把它们列进侧栏；桌面端检查器与任务面板都有「子代理」一节，点一行
+用 `session_load` 打开那个子会话（`e2e-team.png` / `e2e-team-child.png`）。
 
 ## 运行时
 
@@ -66,6 +71,18 @@ deeppyro 的 `schedule` 插件依赖常驻调度器：进程里要有一个 tick
 规则持久化到 `<data_dir>/schedules.json`、到点用现有 `turn_submit` 的路径起一轮。
 CLI 模式下只能是"下次启动时补跑最近一次错过"，与 DSH 的 missed-occurrence 语义一致。
 不先拍板宿主，写出来的只会是一个不会响的闹钟。
+### N9 子代理的账不计入父会话 · 待做
+`SubagentHost` 上的子 `AgentLoop` 没有接 telemetry hooks，所以子会话不写
+`traces/` 与 `usage/usage.jsonl`，父会话的 `usage` 也不含子代理消耗的 token。
+团队跑得越多，用量账本越少算。要么给子 loop 也装 hooks、把 run 记进同一本账
+（需要 `usage.jsonl` 能区分 parent/child），要么在 `team` 的 tool.result 里附上
+每个子任务的 usage 并让 UI 标出「不含子代理」——不能继续沉默地少算。
+
+### N10 team 没有逐任务进度流 · 待做
+父轮在 `team` 工具里并行跑子任务，UI 要等 tool.result 落盘后才会一次看到全部
+子代理行；运行中的子代理不显示各自进度（只有父轮整体 running）。要做就得从
+子 loop 的 hooks 里把 `text_delta` / `tool_call_started` 转发到父轮的 TurnEvent，
+并给检查器行加实时状态；这会改 `TurnEvent` 的 schema，先拍板再做。
 
 ## 已定的技术债（不是待办，是纪律）
 

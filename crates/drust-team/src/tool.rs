@@ -8,7 +8,7 @@ use drust_agent::BudgetLimits;
 use drust_session::RunStatus;
 use drust_tools::{Result, Tool, ToolContext, ToolError, ToolOutcome};
 
-use crate::{ParentInfo, SubagentHost, SubagentSpec};
+use crate::{ParentInfo, SubagentHost, SubagentSpec, TeamError};
 
 /// The `subagent` tool: run one child agent and return only its final text.
 ///
@@ -84,7 +84,7 @@ impl Tool for SubagentTool {
         true
     }
 
-    async fn call(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutcome> {
+    async fn call(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome> {
         let prompt = args
             .get("prompt")
             .and_then(Value::as_str)
@@ -103,7 +103,12 @@ impl Tool for SubagentTool {
             limits: BudgetLimits::default(),
         };
 
-        let (session_id, result) = self.host.spawn(&self.parent, spec).await;
+        // The child shares the parent turn's cancel flag, so stopping the
+        // turn stops the delegation instead of leaving it running.
+        let (session_id, result) = self
+            .host
+            .spawn_cancellable(&self.parent, spec, Some(ctx.cancel_flag()))
+            .await;
         let title = summarize(prompt, 40).unwrap_or_default();
         match result {
             Ok(outcome) => {
@@ -127,6 +132,22 @@ impl Tool for SubagentTool {
                 Ok(ToolOutcome::ok(text).with_effect("task.state", effect))
             }
             Err(err) => {
+                if matches!(err, TeamError::Cancelled) {
+                    let (content, status) = match &session_id {
+                        Some(id) => (format!("subagent cancelled (session {id})"), "cancelled"),
+                        None => (
+                            "subagent cancelled with the parent turn".to_string(),
+                            "cancelled",
+                        ),
+                    };
+                    return Ok(match &session_id {
+                        Some(id) => ToolOutcome::error(content).with_effect(
+                            "task.state",
+                            task_state_effect(id.as_str(), status, title, None),
+                        ),
+                        None => ToolOutcome::error(content),
+                    });
+                }
                 let content = match &session_id {
                     Some(id) => format!("subagent failed (session {id}): {err}"),
                     None => format!("subagent failed: {err}"),

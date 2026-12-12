@@ -345,21 +345,27 @@ async fn extend_tools(
     if config.subagents {
         let parent = SessionId::parse(session_id)
             .map_err(|_| HeadlessError::InvalidSessionId(session_id.to_string()))?;
-        let host = Arc::new(
-            drust_team::SubagentHost::new(
-                provider.clone(),
-                model.to_string(),
-                tools.clone(),
-                config.sessions_dir(),
-            )
-            .with_max_depth(2),
-        );
-        let tool = host.tool(drust_team::ParentInfo {
+        let mut host = drust_team::SubagentHost::new(
+            provider.clone(),
+            model.to_string(),
+            tools.clone(),
+            config.sessions_dir(),
+        )
+        .with_max_depth(2)
+        // A child must be confined and gated exactly like its parent;
+        // otherwise a sandboxed turn could escape through delegation.
+        .with_approval(config.approval_policy());
+        if let Some(sandbox) = build_sandbox(&config.sandbox)? {
+            host = host.with_sandbox(sandbox);
+        }
+        let host = Arc::new(host);
+        let info = drust_team::ParentInfo {
             session_id: parent,
             depth: 0,
             cwd: std::env::current_dir()?,
-        });
-        tools.register(tool)?;
+        };
+        tools.register(host.tool(info.clone()))?;
+        tools.register(host.team_tool(info))?;
     }
     Ok(())
 }

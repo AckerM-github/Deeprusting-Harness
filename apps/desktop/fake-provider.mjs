@@ -46,6 +46,13 @@ const TODO_ARGS = {
 
 const SHELL_ARGS = { command: 'echo drust-approval-probe' };
 
+const TEAM_ARGS = {
+  tasks: [
+    { prompt: '子任务甲：列出当前目录' },
+    { prompt: '子任务乙：用一句话说明 Rust 是什么' },
+  ],
+};
+
 /* The prompt picks the tool so one server can drive every scenario. Only tools
  * the client actually offered are eligible; list_dir is the safe fallback. */
 function chooseTool(messages, tools) {
@@ -59,11 +66,13 @@ function chooseTool(messages, tools) {
       break;
     }
   }
-  const pick = /任务清单|todo/i.test(text)
-    ? { name: 'todo_write', args: TODO_ARGS }
-    : /审批|命令|shell/i.test(text)
-      ? { name: 'shell', args: SHELL_ARGS }
-      : { name: 'list_dir', args: { path: '.' } };
+  const pick = /团队|team/i.test(text)
+    ? { name: 'team', args: TEAM_ARGS }
+    : /任务清单|todo/i.test(text)
+      ? { name: 'todo_write', args: TODO_ARGS }
+      : /审批|命令|shell/i.test(text)
+        ? { name: 'shell', args: SHELL_ARGS }
+        : { name: 'list_dir', args: { path: '.' } };
   if (offered.has(pick.name)) return pick;
   return { name: 'list_dir', args: { path: '.' } };
 }

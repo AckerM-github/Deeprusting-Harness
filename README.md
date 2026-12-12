@@ -49,7 +49,7 @@ drust --mode json run ...           # 每行一个 JSON 事件，便于管道处
 | `--compact-threshold` / `--compact-keep-recent` / `--compact-min-messages` / `--compact-target` | 6000 / 6 / 4 / 0（按阈值一半） | 上下文压缩；阈值 0 关闭 |
 | `--auto-title` | 关 | 第一轮结束后让模型给会话起标题，写成 `session.title` 事件 |
 | `--approval allow` / `deny` | allow | 声明要确认的工具（`shell`）放行还是直接拒 |
-| `--no-subagents` | 开 | 不注册 `subagent` 工具 |
+| `--no-subagents` | 开 | 不注册 `subagent` / `team` 工具（委派整体关闭） |
 | `--no-mcp` | 开 | 不加载 `<data-dir>/mcp.toml` |
 | `--preset standard` / `minimal` | 无（用内置工具表） | 用 bundle 预设决定工具来源；`drust presets` 可列出 |
 | `--sandbox read-only` / `workspace-write` / `danger-full-access` | danger-full-access | 用 OS 级沙箱约束每个工具调用；workspace-write 的根是当前目录 |
@@ -110,8 +110,8 @@ cargo build --offline          # 独立 workspace，不参与根 workspace 的�
   ```
 
   `e2e.mjs` 用 `Runtime.evaluate` 填输入框、点发送、轮询状态，再用 `Page.captureScreenshot`
-  存 `e2e-{1-boot,2-typed,3-running,4-done,5-settings}.png`，最后打印一段 JSON
-  （每步的 title/model/status/tokens/settings，以及 JS 侧所有 error）。
+  把九个场景（normal/approval/abort/rename/search/settings/usage/tasks/team）的截图写进
+  `apps/desktop/shots/`，最后打印一段 JSON（每步的 title/model/status/tokens 与 JS 侧 error）。
 - 字体是一套阶梯：latin 用打包进 exe 的 **Inter Variable**（`npm run fonts` 只拷 latin
   子集），等宽用 **JetBrains Mono Variable**；中文走系统的 **Noto Sans SC**（排在 YaHei
   之前，避免 YaHei 的拉丁字形与数字混进来）。字号全走 `--dr-fs-*` 变量，数字 `tabular-nums`。
@@ -120,8 +120,10 @@ cargo build --offline          # 独立 workspace，不参与根 workspace 的�
   失败步标红；点标题整轮折叠。检查器出现时转写列自动让出 316px 沟槽，气泡不会被压住。
 - 右侧有一个**浮动检查器**（`#inspector`，300px，`position:absolute`，不压窄对话区）：
   顶栏按钮或 Ctrl+J 折叠/展开，`localStorage["dr.inspector"]` 记住状态；**没有内容时整块不出现**。
-  三节全是内存里的投影，不发额外 IPC——环境（cwd/模型/接口/数据目录/执行模式/界面）、
-  智能体（状态/会话/消息/工具调用/上下文/待办）、后台任务（运行中的工具 + 最近四条完成记录）。
+  四节——环境（cwd/模型/接口/数据目录/执行模式/界面）、智能体（状态/会话/消息/工具调用/上下文/待办）、
+  后台任务（运行中的工具 + 最近四条完成记录）、子代理（每个 `task.state` 一行：标题、短 id、状态、
+  handoff 结果；**点一行打开那个子会话**，子会话不出现在侧栏）。前两节和后台任务来自内存投影，
+  子代理读最近一次 `session_load` 的 `tasks` 投影。
 - 顶栏标题与侧栏标题是**投影**：日志里没有 `session.title` 时，取首条 user 消息的第一行
   （去掉引号/括号、折叠空白、30 字截断加省略号），读的时候算，不落盘。
 - 窗口是**无边框 + 透明**的：12px 圆角由页面自己画，顶栏可拖动、双击切换最大化，
@@ -139,7 +141,7 @@ cargo build --offline          # 独立 workspace，不参与根 workspace 的�
 - **会话**：JSONL 追加、单写者锁、`fold` 投影、续跑（`--resume`）、标题投影与模型起标题、关键词搜索。
 - **循环**：预算（步数/时长/token/成本）、上下文计划、压缩、并行工具批次、取消。
 - **工具**：十个内置工具——`read_file` / `write_file` / `list_dir` / `shell` /
-  `working_directory` / `skill` / `memory` / `jobs` / `todo_write` / `present`，外加 MCP 服务器与子代理。
+  `working_directory` / `skill` / `memory` / `jobs` / `todo_write` / `present`，外加 MCP 服务器与委派工具（`subagent` 单个、`team` 并行多任务）。
   工具想改状态时返回 `ToolEffect`，由 loop 写成 `todo.written` / `deliverable.presented` / `task.state`
   事件（工具从不自己写日志）。`jobs` 是进程级后台命令表（start/list/output/kill），`skill` 读
   `<cwd>/.drust/skills/*/SKILL.md`，`memory` 读写 `<cwd>/.drust/MEMORY.md`。
@@ -181,7 +183,7 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "D:/work"]
 | `drust-kernel` | 类型化 DI 与插件装配（bundle / patch） |
 | `drust-presets` | bundle 预设：内置 TOML + 两层用户补丁 → 工具注册表 |
 | `drust-mcp` | MCP 子进程客户端与工具适配 |
-| `drust-team` | 子代理宿主（独立会话、深度上限） |
+| `drust-team` | 子代理与团队宿主（独立会话、深度上限、并发上限、继承沙箱/审批、取消传导） |
 | `drust-projection` | 界面投影注册表（日志 → 前端要的形状） |
 | `drust-prompt` | 系统提示装配（人格/环境/AGENTS.md/追加段） |
 | `drust-eval` | 录制与离线回放（`drust eval`） |
