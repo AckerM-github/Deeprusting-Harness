@@ -365,8 +365,25 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
   | `session_rename` | **追加一条 `session.title` 事件**（header 不可变，改名也是事实） |
   | `session_delete` | 删 `sessions/<id>.jsonl`；锁文件还在就拒绝（"正在被写入"） |
   | `usage_summary` / `session_search` | 转发 `drust_telemetry::summarize` / `drust_headless::search_sessions` |
+  | `window_control`（minimize / toggle-maximize / close） | 只动本窗口，不知道任何会话 |
+  | `window_is_maximized` / `window_start_drag` | 查询最大化 / 拖动窗口（无边框窗口必需） |
 
   绝不暴露 `read_file` / `exec` 这类通用能力，否则一次 XSS 就等于任意命令执行。
+  自绘窗口控件也走命令而不是前端的 `@tauri-apps/api`：页面只调用语义动作，
+  能力在 Rust 侧一眼可审。
+- **窗口是无边框 + 透明的**（`decorations:false`、`transparent:true`、`theme:"Dark"`）：
+  `.app` 自己画 12px 圆角 + 1px 边框，圆角外透出桌面；最大化时
+  `html.window-maximized` 去掉圆角。拖动靠顶栏上的 `data-tauri-drag-region`
+  加 `window_start_drag`，双击顶栏空白处切换最大化，最小化/最大化/关闭三个按钮
+  是自绘的（44px 宽，关闭悬停 `#e81123`）。
+- 视觉语言参考 SglyBot：单色深色底（`#0a0b0d`）+ 灰阶层（surface 1/2/3）+
+  1px 低对比边框，13px Inter、侧栏 204px、顶栏 48px、底部 30px 状态栏，
+  大写 10px 的分区标签。`web/styles/tokens.css` 现在只保留自建的 `--dr-*`
+  调色板（不再有 DSH 的 264 条 `--dsw-alias-*`），浅色主题是同一个变量的镜像。
+- 图标是单线 mark（A 变体）：圆环在右上留 26° 缺口，一条斜线从左下贯穿到右上，
+  `icons/mark.svg` 是同几何的应用内 20px logo，`icons/icon.*` 是磁贴版
+  （1024² 底 `#0E0F12`、圆角 22%），`build-icons.py` 一条命令重建全部尺寸
+  （含 7 帧 ICO：16/24/32/48/64/128/256）。顶栏的 `#i-mark` 与它是同一份几何。
 - 设置弹窗可编辑：API 地址 / 模型 / 系统提示词 / API Key（只回显"已配置/未配置"，不回填明文）。
   来自环境变量的字段带徽标，保存时**根本不发送**这些字段，所以不会把 env 值写进 `settings.json`。
 - 停止按钮独立于发送按钮（运行中发送按钮变停止），Esc 同样触发 `turn_abort`；
@@ -382,8 +399,8 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
   用 `Runtime.evaluate` 填输入框并点发送，用 `Page.captureScreenshot` 留证，
   最后打印每一步的 title/model/status/token 与 JS 侧全部 error。
   合成键鼠（`SendKeys` / `SetCursorPos`）打不进 WebView2，别再试了。
-- 截图留在 `apps/desktop/shots/`：e2e 六场景（normal/abort/rename/search/settings/usage）
-  加审批允许/拒绝、设置开关、任务面板，均由 release 二进制采集。
+- 截图留在 `apps/desktop/shots/`：e2e 八场景（normal/approval/abort/rename/search/
+  settings/usage/tasks）全部由 release 二进制采集；审批被拒与任务面板也在其中。
 - **草稿会话不是会话**：新建会话在前端只是个 `draft-<ms>` 占位对象（`bridge.js` 的
   `draftSession`），真正的 `session-<uuid>` 要等第一轮提交时由 Rust 侧建出来。
   所以 `send()` 必须把 draft 当作"没有会话"，给 `turn_submit` 传 `sessionId: null`，

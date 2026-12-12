@@ -1,66 +1,47 @@
-/* DeepRusting — base layer: derived tokens, reset, typography, scrollbar, focus.
- * Colours never appear literally here: everything resolves through tokens.css.
- * The DSH reference splits these into base.css / scrollbar.css / focus.css;
- * we keep one file so the zero-build page has a short, ordered stylesheet list. */
+/* DeepRusting — base layer: geometry, type, reset, scrollbar, focus.
+ * Colours live in tokens.css only. The shell is a 12px rounded surface that
+ * floats on a transparent window; in a plain browser (file:// mock) the page
+ * paints its own ground so the corners do not fall through to white. */
 
 :root {
-  /* type stacks (reference theme base.css; body text is Inter-first for latin,
-   * CJK falls through to PingFang/YaHei/Noto) */
   --dr-font-text: Inter, "PingFang SC", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif;
   --dr-font-mono: "JetBrains Mono", "Sarasa Mono SC", "Cascadia Code", Consolas, monospace;
 
-  /* shell geometry — mirrored from DSH columns.ts, dialled to our brief */
-  --dr-sidebar-w: 260px;
-  --dr-content-w: 760px;
-  --dr-hairline: 0.5px;
+  /* shell geometry */
+  --dr-sidebar-w: 204px;
+  --dr-content-w: 820px;
+  --dr-topbar-h: 48px;
+  --dr-statusbar-h: 30px;
+  --dr-shell-radius: 12px;
 
-  /* radii from the reference theme base.css */
   --dr-radius-xs: 4px;
-  --dr-radius-sm: 8px;
-  --dr-radius-md: 12px;
-  --dr-radius-lg: 16px;
-  --dr-radius-xl: 20px;
-  --dr-radius-panel: 28px;
+  --dr-radius-sm: 6px;
+  --dr-radius-md: 8px;
+  --dr-radius-lg: 10px;
+  --dr-radius-xl: 12px;
+  --dr-radius-full: 999px;
 
-  /* motion from the reference theme base.css */
   --dr-ease: cubic-bezier(0.4, 0, 0.2, 1);
-  --dr-dur-fast: 100ms;
-  --dr-dur: 200ms;
-  --dr-dur-slow: 300ms;
+  --dr-dur-fast: 90ms;
+  --dr-dur: 150ms;
 
-  /* elevation: the reference delegates --dsw-elevation-* to a sheet we do not
-   * receive, so derive shadows from the static neutral palette instead of
-   * inventing rgba() literals. */
-  --dr-shadow-soft: 0 1px 2px color-mix(in srgb, var(--dsw-static-neutral-1000) 16%, transparent);
-  --dr-shadow-card: 0 1px 2px color-mix(in srgb, var(--dsw-static-neutral-1000) 18%, transparent),
-    0 8px 24px -12px color-mix(in srgb, var(--dsw-static-neutral-1000) 40%, transparent);
-  --dr-shadow-pop: 0 4px 10px -4px color-mix(in srgb, var(--dsw-static-neutral-1000) 32%, transparent),
-    0 24px 48px -24px color-mix(in srgb, var(--dsw-static-neutral-1000) 56%, transparent);
+  /* elevation: one soft step, derived from ink so it follows the theme */
+  --dr-shadow-soft: 0 1px 2px var(--dr-glow);
+  --dr-shadow-card: 0 1px 2px var(--dr-glow), 0 8px 24px -16px var(--dr-glow);
+  --dr-shadow-pop: 0 18px 48px -18px rgba(0, 0, 0, 0.5), 0 2px 8px -4px rgba(0, 0, 0, 0.35);
 
-  /* focus ring, per the reference focus.css contract */
-  --dsw-focus-ring-width: 2px;
-  --dsw-focus-ring-offset: 2px;
-  --dsw-focus-ring-color: var(--dsw-alias-state-business-primary);
+  --dr-focus-ring: var(--dr-accent);
 
-  /* syntax colours: the reference shiki.css ships raw hex per theme; we map the
-   * same nine roles onto tokens so syntax colouring stays theme-driven. */
-  --shiki-token-constant: var(--dsw-alias-state-business-primary);
-  --shiki-token-string: var(--dsw-alias-state-success-primary);
-  --shiki-token-comment: var(--dsw-alias-label-tertiary);
-  --shiki-token-keyword: var(--dsw-static-violet-400);
-  --shiki-token-parameter: var(--dsw-alias-state-warn-primary);
-  --shiki-token-function: var(--dsw-alias-link);
-  --shiki-token-string-expression: var(--dsw-alias-state-success-secondary);
-  --shiki-token-punctuation: var(--dsw-alias-label-caption);
-  --shiki-token-link: var(--dsw-alias-link);
-}
-
-/* ---------------------------------------------------------------- reset -- */
-
-*,
-*::before,
-*::after {
-  box-sizing: border-box;
+  /* syntax roles (see tokens.css) */
+  --shiki-token-constant: var(--dr-syn-number);
+  --shiki-token-string: var(--dr-syn-string);
+  --shiki-token-comment: var(--dr-syn-comment);
+  --shiki-token-keyword: var(--dr-syn-keyword);
+  --shiki-token-parameter: var(--dr-syn-number);
+  --shiki-token-function: var(--dr-syn-function);
+  --shiki-token-string-expression: var(--dr-syn-string);
+  --shiki-token-punctuation: var(--dr-muted);
+  --shiki-token-link: var(--dr-info);
 }
 
 html,
@@ -68,26 +49,37 @@ body {
   height: 100%;
 }
 
+html:not([data-shell='window']) {
+  background: var(--dr-bg);
+}
+
 body {
   margin: 0;
   overflow: hidden;
-  background: var(--dsw-alias-bg-base);
-  color: var(--dsw-alias-label-primary);
+  background: transparent;
+  color: var(--dr-fg);
   font-family: var(--dr-font-text);
-  font-size: 14px;
-  line-height: 1.75;
-  letter-spacing: 0.01em;
+  font-size: 13px;
+  line-height: 1.7;
+  letter-spacing: 0;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
-  /* Chinese-first line breaking */
   word-break: break-word;
   line-break: strict;
-  color-scheme: dark;
+  -webkit-user-select: none;
+  user-select: none;
 }
 
-body:not([data-ds-dark-theme]) {
-  color-scheme: light;
+input,
+textarea,
+.md,
+.tool-pre,
+.code-pre,
+.msg-user,
+dialog {
+  -webkit-user-select: text;
+  user-select: text;
 }
 
 h1,
@@ -129,7 +121,7 @@ button {
 }
 
 a {
-  color: var(--dsw-alias-link);
+  color: var(--dr-info);
   text-decoration: none;
 }
 
@@ -148,7 +140,7 @@ hr {
   height: 0;
   margin: 0;
   border: 0;
-  border-top: var(--dr-hairline) solid var(--dsw-alias-border-l2);
+  border-top: 1px solid var(--dr-border);
 }
 
 pre,
@@ -156,12 +148,12 @@ code,
 kbd,
 samp {
   font-family: var(--dr-font-mono);
-  font-size: 13px;
+  font-size: 12px;
   font-variant-ligatures: none;
 }
 
 ::selection {
-  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 32%, transparent);
+  background: var(--dr-selection);
 }
 
 /* inline icon sizing helper: the sprite lives in index.html */
@@ -171,7 +163,7 @@ samp {
   flex: none;
   fill: none;
   stroke: currentColor;
-  stroke-width: 1.4;
+  stroke-width: 1.5;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
@@ -206,24 +198,20 @@ samp {
 }
 
 :focus-visible {
-  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color);
-  outline-offset: var(--dsw-focus-ring-offset);
+  outline: none;
+  box-shadow: 0 0 0 1px var(--dr-bg), 0 0 0 2px var(--dr-accent-ring);
 }
-
-/* pointer clicks should not paint the ring (reference focus.css does this with
- * html[data-input-modality='pointer']); we key off :focus-visible instead,
- * which is the same contract without a JS watchdog. */
 
 /* ---------------------------------------------------------- scrollbar -- */
 
 * {
   scrollbar-width: thin;
-  scrollbar-color: var(--dsw-alias-scrollbar-bg-l1) transparent;
+  scrollbar-color: var(--dr-scrollbar) transparent;
 }
 
 ::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+  width: 8px;
+  height: 8px;
 }
 
 ::-webkit-scrollbar-track,
@@ -233,29 +221,14 @@ samp {
 
 ::-webkit-scrollbar-thumb {
   min-height: 32px;
-  border: 3px solid transparent;
-  border-radius: 999px;
-  background: var(--dsw-alias-scrollbar-bg-l1);
+  border: 2px solid transparent;
+  border-radius: var(--dr-radius-full);
+  background: var(--dr-scrollbar);
   background-clip: content-box;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--dsw-alias-scrollbar-hover-l1);
-  background-clip: content-box;
-}
-
-/* elevated surfaces (menus, tool bodies, code blocks) use the l2 thumb tint */
-.scroll-elevated {
-  scrollbar-color: var(--dsw-alias-scrollbar-bg-l2) transparent;
-}
-
-.scroll-elevated::-webkit-scrollbar-thumb {
-  background: var(--dsw-alias-scrollbar-bg-l2);
-  background-clip: content-box;
-}
-
-.scroll-elevated::-webkit-scrollbar-thumb:hover {
-  background: var(--dsw-alias-scrollbar-hover-l2);
+  background: var(--dr-scrollbar-hover);
   background-clip: content-box;
 }
 

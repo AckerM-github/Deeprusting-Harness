@@ -505,6 +505,7 @@
     refs.cwdText.title = cwd;
     refs.metaSep.hidden = !cwd;
     refs.cwdText.hidden = !cwd;
+    refs.metaLabel.hidden = !cwd;
 
     var status = state.status;
     var label = '空闲';
@@ -514,6 +515,32 @@
     if (state.run && state.run.status === 'aborting') label = '正在停止';
     if (refs.statusPill.dataset.state !== status) refs.statusPill.dataset.state = status;
     if (refs.statusLabel.textContent !== label) refs.statusLabel.textContent = label;
+  }
+
+  /* The status bar is derived, not tracked: every number here is a projection
+   * of state the renderer already holds, so it can never drift from the flow. */
+  function paintStatusbar(state) {
+    var blocks = Array.isArray(state.blocks) ? state.blocks : [];
+    var tools = 0;
+    var tokens = 0;
+    blocks.forEach(function (block) {
+      if (block.kind === 'tool') tools += 1;
+      if (block.tools && block.tools.length) tools += block.tools.length;
+      if (block.usage) {
+        tokens += (block.usage.inputTokens || 0) + (block.usage.outputTokens || 0);
+      }
+    });
+    if (tokens === 0 && state.lastUsage) {
+      tokens = (state.lastUsage.inputTokens || 0) + (state.lastUsage.outputTokens || 0);
+    }
+    var cwd = state.session && state.session.cwd ? state.session.cwd : '';
+
+    if (refs.statMessages.textContent !== String(blocks.length)) refs.statMessages.textContent = String(blocks.length);
+    if (refs.statTools.textContent !== String(tools)) refs.statTools.textContent = String(tools);
+    if (refs.statTokens.textContent !== formatTokens(tokens)) refs.statTokens.textContent = formatTokens(tokens);
+    if (refs.statCwd.textContent !== (cwd || '—')) refs.statCwd.textContent = cwd || '—';
+    refs.statCwd.title = cwd;
+    if (refs.engineDot.dataset.state !== state.status) refs.engineDot.dataset.state = state.status;
   }
 
   function paintComposer(state) {
@@ -771,6 +798,7 @@
 
   function paint(state) {
     paintTopbar(state);
+    paintStatusbar(state);
     paintSidebar(state);
     paintSearch(state);
     paintFlow(state, false);
@@ -826,8 +854,14 @@
       modelChip: document.getElementById('modelChip'),
       cwdText: document.getElementById('cwdText'),
       metaSep: document.querySelector('.meta-sep'),
+      metaLabel: document.getElementById('metaLabel'),
       statusPill: document.getElementById('statusPill'),
       statusLabel: document.getElementById('statusLabel'),
+      statMessages: document.getElementById('statMessages'),
+      statTools: document.getElementById('statTools'),
+      statTokens: document.getElementById('statTokens'),
+      statCwd: document.getElementById('statCwd'),
+      engineDot: document.getElementById('engineDot'),
       scroll: document.getElementById('scroll'),
       hero: document.getElementById('hero'),
       flow: document.getElementById('flow'),

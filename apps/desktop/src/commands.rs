@@ -257,3 +257,37 @@ fn clean(value: String) -> Option<String> {
         Some(value)
     }
 }
+
+/// Window chrome for a frameless window.
+///
+/// The three buttons are commands rather than exposed Tauri APIs so the page
+/// can never do anything with the window besides minimise, toggle, and close.
+#[tauri::command]
+pub fn window_control(window: tauri::WebviewWindow, action: String) -> Result<bool, String> {
+    match action.as_str() {
+        "minimize" => window.minimize().map_err(|err| err.to_string())?,
+        "toggle-maximize" => {
+            if window.is_maximized().map_err(|err| err.to_string())? {
+                window.unmaximize().map_err(|err| err.to_string())?;
+            } else {
+                window.maximize().map_err(|err| err.to_string())?;
+            }
+        }
+        "close" => window.close().map_err(|err| err.to_string())?,
+        other => return Err(format!("unknown window action: {other}")),
+    }
+    Ok(true)
+}
+
+/// Whether the window is currently maximised, so the front end can swap the
+/// glyph and drop the shell's rounded corners.
+#[tauri::command]
+pub fn window_is_maximized(window: tauri::WebviewWindow) -> Result<bool, String> {
+    window.is_maximized().map_err(|err| err.to_string())
+}
+
+/// Start a native drag from the custom title bar.
+#[tauri::command]
+pub fn window_start_drag(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.start_dragging().map_err(|err| err.to_string())
+}

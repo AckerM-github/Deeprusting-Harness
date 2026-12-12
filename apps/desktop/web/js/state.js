@@ -527,8 +527,15 @@
       }
 
       case 'session/projections':
+        var loaded = action.load || {};
         return withState(state, {
-          projections: (action.load && action.load.projections) || {}
+          projections: loaded.projections || {},
+          /* A session created in this window starts as a draft with no cwd;
+           * the first projection reload is where its real cwd arrives. */
+          session:
+            state.session && !state.session.cwd && loaded.cwd
+              ? Object.assign({}, state.session, { cwd: loaded.cwd })
+              : state.session
         });
 
       case 'session/title':

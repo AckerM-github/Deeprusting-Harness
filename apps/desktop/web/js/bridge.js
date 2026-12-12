@@ -142,6 +142,20 @@
         var args = { query: query };
         if (limit != null) args.limit = limit;
         return invoke('session_search', args);
+      },
+
+      windowControl: function (action) {
+        return invoke('window_control', { action: action });
+      },
+
+      windowIsMaximized: function () {
+        return invoke('window_is_maximized').catch(function () {
+          return false;
+        });
+      },
+
+      windowStartDrag: function () {
+        return invoke('window_start_drag').catch(function () {});
       }
     };
   }
@@ -847,6 +861,21 @@
           hits: truncated ? hits.slice(0, maxHits) : hits,
           truncated: truncated
         });
+      },
+
+      /* The browser preview has no OS window to drive: the controls stay
+       * clickable but do nothing, exactly like the real chrome would on a
+       * page that is already maximised. */
+      windowControl: function () {
+        return Promise.resolve(false);
+      },
+
+      windowIsMaximized: function () {
+        return Promise.resolve(false);
+      },
+
+      windowStartDrag: function () {
+        return Promise.resolve();
       }
     };
   }

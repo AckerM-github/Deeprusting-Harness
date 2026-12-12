@@ -61,7 +61,87 @@
       var active = segments[i].getAttribute('data-theme') === (dark ? 'dark' : 'light');
       segments[i].setAttribute('aria-pressed', active ? 'true' : 'false');
     }
+    paintThemeToggle(dark);
     writeFlag(THEME_KEY, dark ? 'dark' : 'light');
+  }
+
+  /* The topbar toggle mirrors the same theme state as the settings segment;
+   * its glyph is the affordance for what the next click will do. */
+  function paintThemeToggle(dark) {
+    var btn = global.document.getElementById('themeToggle');
+    if (!btn) return;
+    btn.title = dark ? '切换到浅色' : '切换到深色';
+    btn.setAttribute('aria-label', btn.title);
+    var use = btn.querySelector('use');
+    if (use) use.setAttribute('href', dark ? '#i-sun' : '#i-moon');
+  }
+
+  /* ------------------------------------------------------ window chrome -- */
+
+  /* A frameless window has no OS title bar, so the topbar plays that role:
+   * it drags, it maximises on double click, and the three buttons on the right
+   * call narrow Rust commands instead of exposing a general window API. */
+  function bindWindowChrome() {
+    var doc = global.document;
+    var topbar = doc.querySelector('.topbar');
+    var minBtn = doc.getElementById('winMin');
+    var maxBtn = doc.getElementById('winMax');
+    var closeBtn = doc.getElementById('winClose');
+    var themeBtn = doc.getElementById('themeToggle');
+    if (!topbar) return;
+
+    if (bridge.kind !== 'mock') doc.documentElement.dataset.shell = 'window';
+
+    function control(action) {
+      if (!bridge || typeof bridge.windowControl !== 'function') return;
+      bridge.windowControl(action).catch(function () {});
+    }
+
+    function toggleMaximize() {
+      control('toggle-maximize');
+      global.setTimeout(syncMaximized, 60);
+    }
+
+    function syncMaximized() {
+      if (!bridge || typeof bridge.windowIsMaximized !== 'function') return;
+      bridge.windowIsMaximized().then(function (maximized) {
+        doc.documentElement.classList.toggle('window-maximized', !!maximized);
+        if (maxBtn) {
+          var use = maxBtn.querySelector('use');
+          if (use) use.setAttribute('href', maximized ? '#i-win-restore' : '#i-win-max');
+          maxBtn.title = maximized ? '还原' : '最大化';
+        }
+      });
+    }
+
+    if (minBtn) minBtn.addEventListener('click', function () { control('minimize'); });
+    if (maxBtn) maxBtn.addEventListener('click', toggleMaximize);
+    if (closeBtn) closeBtn.addEventListener('click', function () { control('close'); });
+    if (themeBtn) {
+      themeBtn.addEventListener('click', function () {
+        applyTheme(global.document.body.hasAttribute('data-ds-dark-theme') ? 'light' : 'dark');
+      });
+    }
+
+    /* Buttons and chips inside the bar keep their own clicks; everything else
+     * (empty bar areas, the brand) starts a native drag. */
+    topbar.addEventListener('mousedown', function (event) {
+      if (event.button !== 0) return;
+      if (event.target.closest('button, .chip, input, select, textarea')) return;
+      if (bridge && typeof bridge.windowStartDrag === 'function') bridge.windowStartDrag();
+    });
+
+    topbar.addEventListener('dblclick', function (event) {
+      if (event.target.closest('button, .chip, input, select, textarea')) return;
+      toggleMaximize();
+    });
+
+    var resizeTimer = 0;
+    global.addEventListener('resize', function () {
+      global.clearTimeout(resizeTimer);
+      resizeTimer = global.setTimeout(syncMaximized, 120);
+    });
+    syncMaximized();
   }
 
   function toggleSidebar(force) {
@@ -845,6 +925,7 @@
     bindSettings();
     bindTaskPanel();
     bindShortcuts();
+    bindWindowChrome();
     DR.render.autoGrow(input);
     DR.render.touchComposer(store.get());
 

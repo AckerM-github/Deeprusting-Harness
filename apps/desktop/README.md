@@ -31,7 +31,31 @@ environment.
 Tauri commands (all `Result<_, String>`): `settings_get`, `settings_set`,
 `session_list`, `session_load`, `session_delete`, `session_rename`,
 `usage_summary`, `session_search`, `turn_submit` (streams through a
-`Channel`), `turn_abort`, `turn_status`, `approval_decide`.
+`Channel`), `turn_abort`, `turn_status`, `approval_decide`, and the window
+chrome `window_control`, `window_is_maximized`, `window_start_drag`.
+
+## Window and look
+
+The window is frameless and transparent (`decorations: false`,
+`transparent: true`, `theme: "Dark"`, `backgroundColor: "#07080A"`). The page
+draws its own 12 px rounded shell with a 1 px border, so the desktop shows
+through the corners; `html.window-maximized` removes the radius when
+maximized. Dragging uses `data-tauri-drag-region` on the topbar plus
+`window_start_drag`; double-clicking an empty part of the topbar toggles
+maximize; the minimize/maximize/close buttons are drawn in HTML and call
+`window_control` / `window_is_maximized`.
+
+The visual language follows SglyBot: monochrome dark surfaces (`#0a0b0d` base,
+`surface-1/2/3` steps), 1 px low-contrast borders, 13 px Inter, a 204 px
+sidebar with a 10 px uppercase `WORKSPACE` label, a 48 px topbar and a 30 px
+status bar. `web/styles/tokens.css` is now a self-contained `--dr-*` palette
+(the DSH `--dsw-alias-*` layer is gone); light mode mirrors the same variables.
+
+`icons/` holds the monoline mark (A variant: ring with a 26° gap at the top
+right, one slash from bottom-left to top-right) as `mark.svg` for the in-app
+20 px logo, plus tile versions `icon.svg` / `icon.png` (1024²), the sized PNGs
+and a 7-frame `icon.ico` (16/24/32/48/64/128/256). Run
+`python icons/build-icons.py` to regenerate every artifact from one geometry.
 
 Approvals: with 「执行命令前需要确认」 enabled (default) the loop runs with
 `ApprovalPolicy::Ask` and a `TauriApprover`. A tool that declares
@@ -65,7 +89,10 @@ node fake-provider.mjs --port 8123 --delay-ms 800 --tools
 * `--delay-ms` spaces the streamed frames so the stop button can be tested
   mid-turn.
 * `--tools` answers the first step with a `list_dir` tool call and the
-  follow-up (a request whose last message is `role: "tool"`) with text.
+  follow-up (a request whose last message is `role: "tool"`) with text. The
+  prompt chooses the tool: "任务清单/todo" returns a `todo_write` call with
+  three todos, "审批/命令/shell" returns a `shell` call (an approval
+  prompt), anything else `list_dir`.
 
   It is optional: the loop polls the cancel token every `CANCEL_POLL` (100 ms)
   while waiting for provider events, so a stalled text-only turn stops too, and
@@ -106,12 +133,14 @@ node e2e.mjs
 node e2e.mjs --scenario normal,abort --out D:/tmp/shots
 ```
 
-Scenarios: `normal`, `abort`, `rename`, `search`, `delete`, `settings`, `usage`
-(approval and task-panel screenshots were captured with dedicated throwaway
-providers; `e2e.mjs` itself covers the seven above)
-(default: all except `delete`, which wipes the session it just created).
+Scenarios: `normal`, `approval`, `abort`, `rename`, `search`, `delete`,
+`settings`, `usage`, `tasks` (default: all except `delete`, which wipes the
+session it just created).
 Assertions worth knowing:
 
+* `approval` waits for `#approvalDialog.open` on a `shell` call, screenshots
+  it, denies it, and requires the turn to finish anyway with the rejection
+  recorded.
 * `abort` sends a prompt, waits about 800 ms, clicks `#stopBtn`, requires the
   UI to leave the running state and show "已停止", then reads the persisted
   session log and requires the `run.finished` event to be
@@ -127,12 +156,15 @@ Assertions worth knowing:
   the open session through the sidebar action + confirmation dialog and
   requires the sidebar, the conversation area and the file on disk to be gone.
 * `usage` waits for the accumulated usage block in the settings dialog.
+* `tasks` sends a prompt that produces `todo_write`, opens the task panel
+  (`#taskPanel[data-open="true"]`) and requires at least three todos across
+  the three states.
 
-Each run writes `e2e-normal.png`, `e2e-d1-abort.png`, `e2e-d3-rename.png`,
-`e2e-l3-search.png`, `e2e-d2-settings.png` and `e2e-s4-usage.png` into
+Each run writes `e2e-normal.png`, `e2e-approval.png`, `e2e-approval-deny.png`,
+`e2e-d1-abort.png`, `e2e-d3-rename.png`, `e2e-l3-search.png`,
+`e2e-d2-settings.png`, `e2e-s4-usage.png` and `e2e-task-panel.png` into
 `--out` (default `apps/desktop/shots`). The checked-in `shots/e2e-*.png` were
-captured from the release binary with exactly these scenarios (plus
-`e2e-approval*.png` and `e2e-task-panel.png` from dedicated throwaway providers).
+captured from the release binary with exactly these scenarios.
 Additional flags: `--port` (CDP
 port, default 9222), `--prompt`, `--data-dir` (default `$env:DRUST_HOME` or
 `apps/desktop/.e2e-data`; used to read the persisted event log).

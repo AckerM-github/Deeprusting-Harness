@@ -14,6 +14,13 @@
     <!-- inline icon sprite: zero requests, works from file:// and Tauri alike -->
     <svg class="icon-sprite" aria-hidden="true" focusable="false">
       <defs>
+        <!-- the app mark: one ring, one slash, one weight (see icons/mark.svg) -->
+        <symbol id="i-mark" viewBox="0 0 100 100">
+          <g fill="none" stroke="currentColor" stroke-width="9" stroke-linecap="round">
+            <path d="M69.607 18.622A37 37 0 1 0 81.378 30.393" stroke-linecap="butt" />
+            <path d="M16.766 83.234 86.77 13.23" />
+          </g>
+        </symbol>
         <symbol id="i-plus" viewBox="0 0 16 16">
           <path d="M8 3.2v9.6M3.2 8h9.6" />
         </symbol>
@@ -74,17 +81,30 @@
         <symbol id="i-brain" viewBox="0 0 16 16">
           <path d="M6.2 3.2a2 2 0 0 0-2 2v.2a1.9 1.9 0 0 0-.9 3.3 1.9 1.9 0 0 0 1.2 3.2c.2 1 .9 1.6 1.9 1.6.6 0 1.1-.3 1.4-.7V3.7a1.5 1.5 0 0 0-1.6-.5zM9.8 3.2a2 2 0 0 1 2 2v.2a1.9 1.9 0 0 1 .9 3.3 1.9 1.9 0 0 1-1.2 3.2c-.2 1-.9 1.6-1.9 1.6-.6 0-1.1-.3-1.4-.7" />
         </symbol>
+        <symbol id="i-moon" viewBox="0 0 16 16">
+          <path d="M13 9.4A5.4 5.4 0 0 1 6.6 3a5.4 5.4 0 1 0 6.4 6.4z" />
+        </symbol>
+        <symbol id="i-sun" viewBox="0 0 16 16">
+          <circle cx="8" cy="8" r="2.9" />
+          <path d="M8 1.6v1.5M8 12.9v1.5M14.4 8h-1.5M3.1 8H1.6M12.5 3.5l-1 1M4.5 11.5l-1 1M12.5 12.5l-1-1M4.5 4.5l-1-1" />
+        </symbol>
+        <symbol id="i-win-min" viewBox="0 0 16 16">
+          <path d="M3.6 8.4h8.8" />
+        </symbol>
+        <symbol id="i-win-max" viewBox="0 0 16 16">
+          <rect x="3.9" y="3.9" width="8.2" height="8.2" rx="1.2" />
+        </symbol>
+        <symbol id="i-win-restore" viewBox="0 0 16 16">
+          <rect x="3.1" y="5.4" width="7.5" height="7.5" rx="1.2" />
+          <path d="M5.6 5.2V4.2c0-.6.5-1.1 1.1-1.1h5.1c.6 0 1.1.5 1.1 1.1v5.1c0 .6-.5 1.1-1.1 1.1h-1" />
+        </symbol>
       </defs>
     </svg>
 
     <div class="app" id="app" data-collapsed="false">
       <aside class="sidebar" id="sidebar" aria-label="会话侧栏">
         <div class="sidebar-head">
-          <div class="brand" id="brand">
-            <span class="brand-mark" aria-hidden="true">R</span>
-            <span class="brand-name">DeepRusting</span>
-            <span class="brand-badge" id="versionBadge">v0.1</span>
-          </div>
+          <span class="workspace-label">WORKSPACE</span>
           <button class="icon-btn sidebar-collapse" id="sidebarCollapse" type="button" aria-label="收起侧栏" title="收起侧栏">
             <svg class="icon" aria-hidden="true"><use href="#i-panel"></use></svg>
           </button>
@@ -111,7 +131,7 @@
               spellcheck="false"
             />
           </div>
-          <p class="session-group-label" id="sessionGroupLabel">最近</p>
+          <p class="sidebar-section-label" id="sessionGroupLabel">最近</p>
           <div class="session-list" id="sessionList" role="list"></div>
           <p class="session-empty" id="sessionEmpty" hidden>还没有会话</p>
           <div class="search-results" id="searchResults" role="list" hidden></div>
@@ -122,34 +142,74 @@
           <button class="foot-btn" id="settingsBtn" type="button" aria-label="打开设置">
             <svg class="icon" aria-hidden="true"><use href="#i-gear"></use></svg>
             <span>设置</span>
-            <span class="mode-badge" id="modeBadge" title="当前数据来源">Mock</span>
           </button>
+          <p class="sidebar-version">
+            <span id="versionBadge">v0.1</span>
+            <span class="sidebar-version-sep" aria-hidden="true">·</span>
+            <span class="sidebar-engine"><span class="sidebar-engine-dot" aria-hidden="true"></span><span id="modeBadge" title="当前数据来源">Mock</span></span>
+          </p>
         </div>
       </aside>
 
       <main class="main" id="main">
-        <header class="topbar" id="topbar">
+        <header class="topbar" id="topbar" data-tauri-drag-region="deep">
           <button class="icon-btn topbar-expand" id="sidebarExpand" type="button" aria-label="展开侧栏" title="展开侧栏" hidden>
             <svg class="icon" aria-hidden="true"><use href="#i-panel"></use></svg>
           </button>
-          <div class="topbar-title">
-            <h1 class="session-title" id="sessionTitle">新会话</h1>
-            <div class="session-meta">
-              <span class="model-chip" id="modelChip">deepseek-chat</span>
-              <span class="meta-sep" aria-hidden="true">·</span>
-              <span class="cwd-text" id="cwdText"></span>
+          <div class="brand" id="brand" data-tauri-drag-region="deep">
+            <span class="brand-mark" aria-hidden="true">
+              <svg class="brand-logo" viewBox="0 0 100 100"><use href="#i-mark"></use></svg>
+            </span>
+            <span class="brand-name">DeepRusting</span>
+            <span class="brand-badge">CORE</span>
+            <span class="brand-tag">Rust 编码 agent</span>
+          </div>
+          <div class="topbar-chips">
+            <div class="chip chip-model" title="当前模型">
+              <span class="chip-key">模型</span>
+              <span class="chip-value" id="modelChip">deepseek-chat</span>
+            </div>
+            <div class="chip chip-status" id="statusPill" data-state="idle" title="本轮状态">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span class="status-label" id="statusLabel">空闲</span>
             </div>
           </div>
-          <div class="topbar-status" id="statusPill" data-state="idle">
-            <span class="status-dot" aria-hidden="true"></span>
-            <span class="status-label" id="statusLabel">空闲</span>
+          <div class="topbar-right">
+            <button class="icon-btn theme-btn" id="themeToggle" type="button" aria-label="切换主题" title="切换主题">
+              <svg class="icon" aria-hidden="true"><use href="#i-moon"></use></svg>
+            </button>
+            <div class="window-controls" id="windowControls" aria-label="窗口控制">
+              <button class="window-btn" id="winMin" type="button" aria-label="最小化" title="最小化">
+                <svg class="icon" aria-hidden="true"><use href="#i-win-min"></use></svg>
+              </button>
+              <button class="window-btn" id="winMax" type="button" aria-label="最大化" title="最大化">
+                <svg class="icon" aria-hidden="true"><use href="#i-win-max"></use></svg>
+              </button>
+              <button class="window-btn window-btn-close" id="winClose" type="button" aria-label="关闭" title="关闭">
+                <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
+              </button>
+            </div>
           </div>
         </header>
 
         <section class="view" id="view" aria-label="对话">
+          <div class="page-head">
+            <div class="page-head-text">
+              <h1 class="session-title" id="sessionTitle">新会话</h1>
+              <p class="session-meta">
+                <span class="meta-label" id="metaLabel" hidden>CWD</span>
+                <span class="cwd-text" id="cwdText"></span>
+                <span class="meta-sep" aria-hidden="true"></span>
+                <span class="meta-hint">日志即事实 · append-only · 单写者</span>
+              </p>
+            </div>
+          </div>
+
           <div class="scroll" id="scroll" role="log" aria-live="polite" aria-relevant="additions text" aria-label="消息流" tabindex="-1">
             <div class="hero" id="hero">
-              <div class="hero-glow" aria-hidden="true"></div>
+              <div class="hero-mark" aria-hidden="true">
+                <svg viewBox="0 0 100 100"><use href="#i-mark"></use></svg>
+              </div>
               <h2 class="hero-title">DeepRusting</h2>
               <p class="hero-sub">用 Rust 写的编码 agent。读代码、跑命令、改文件，全程可中断。</p>
               <ul class="hero-cards" id="heroCards">
@@ -235,12 +295,11 @@
               ></textarea>
               <div class="composer-row">
                 <div class="composer-hint">
-                  <kbd>Enter</kbd> 发送
-                  <span class="hint-sep" aria-hidden="true">·</span>
-                  <kbd>Shift</kbd><span class="hint-plus">+</span><kbd>Enter</kbd> 换行
+                  <span class="composer-key composer-key-enter"><kbd>Enter</kbd> 发送</span>
+                  <span class="token-count" id="tokenCount" aria-live="off">0 tokens</span>
                 </div>
                 <div class="composer-actions">
-                  <span class="token-count" id="tokenCount" aria-live="off">0 tokens</span>
+                  <span class="composer-key"><kbd>Shift</kbd><span class="hint-plus">+</span><kbd>Enter</kbd> 换行</span>
                   <button class="send-btn stop-btn" id="stopBtn" type="button" aria-label="停止本轮" title="停止（Esc）" hidden>
                     <svg class="icon" aria-hidden="true"><use href="#i-stop"></use></svg>
                   </button>
@@ -252,6 +311,26 @@
             </div>
           </div>
         </section>
+
+        <footer class="statusbar" aria-label="运行状态">
+          <div class="statusbar-left">
+            <span class="statusbar-item"><span class="statusbar-num" id="statMessages">0</span> 条消息</span>
+            <span class="statusbar-sep" aria-hidden="true"></span>
+            <span class="statusbar-item"><span class="statusbar-num" id="statTools">0</span> 次工具</span>
+            <span class="statusbar-sep" aria-hidden="true"></span>
+            <span class="statusbar-item"><span class="statusbar-num" id="statTokens">0</span> tokens</span>
+            <span class="statusbar-sep" aria-hidden="true"></span>
+            <span class="statusbar-item statusbar-cwd" id="statCwd">—</span>
+          </div>
+          <div class="statusbar-right">
+            <span class="statusbar-item statusbar-mono">rust · single-writer</span>
+            <span class="statusbar-sep" aria-hidden="true"></span>
+            <span class="statusbar-engine">
+              <span class="statusbar-dot" id="engineDot" aria-hidden="true"></span>
+              <span class="statusbar-engine-name">CORE</span>
+            </span>
+          </div>
+        </footer>
       </main>
     </div>
 

@@ -103,8 +103,8 @@ cargo build --offline          # 独立 workspace，不参与根 workspace 的�
   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=9222'
   Start-Process .\target\debug\drust-desktop.exe
   node e2e.mjs "列一下当前目录" apps/desktop/e2e
-  # 六个场景一起跑（假 provider 就够，不需要真模型）：
-  node e2e.mjs --scenario normal,abort,rename,search,settings,usage
+  # 八个场景一起跑（假 provider 就够，不需要真模型）：
+  node e2e.mjs --scenario normal,approval,abort,rename,search,settings,usage,tasks
   ```
 
   `e2e.mjs` 用 `Runtime.evaluate` 填输入框、点发送、轮询状态，再用 `Page.captureScreenshot`
@@ -112,6 +112,9 @@ cargo build --offline          # 独立 workspace，不参与根 workspace 的�
   （每步的 title/model/status/tokens/settings，以及 JS 侧所有 error）。
 - 顶栏标题与侧栏标题是**投影**：日志里没有 `session.title` 时，取首条 user 消息的第一行
   （去掉引号/括号、折叠空白、30 字截断加省略号），读的时候算，不落盘。
+- 窗口是**无边框 + 透明**的：12px 圆角由页面自己画，顶栏可拖动、双击切换最大化，
+  右上角是最小化/最大化/关闭三个自绘按钮（走 `window_control` 等窄命令），
+  左上太阳/月亮切浅色/深色。视觉语言与图标（单线环 + 斜线）参考 SglyBot。
 - 窗口里能做的事：发送 / **停止本轮**（独立停止按钮或 Esc）、行内**改名**（追加 `session.title` 事件）、
   **删除**会话（锁被占用时拒绝）、侧栏**搜索**（高亮片段）、设置里改 API 地址/模型/系统提示词/API Key
   （来自环境变量的字段带徽标且保存时不发送）、设置底部看**累计用量**。

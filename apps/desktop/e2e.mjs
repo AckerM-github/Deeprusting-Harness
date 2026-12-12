@@ -34,7 +34,7 @@ const PROMPT = flag('--prompt', '请用一句中文说明这个仓库的 e2e 检
 const DATA_DIR = flag('--data-dir', process.env.DRUST_HOME || 'D:/Code/deeprusting/apps/desktop/.e2e-data')
   .replace(/\\/g, '/')
   .replace(/\/+$/, '');
-const SCENARIOS = flag('--scenario', 'normal,abort,rename,search,settings,usage')
+const SCENARIOS = flag('--scenario', 'normal,approval,abort,rename,search,settings,usage,tasks')
   .split(',')
   .map((name) => name.trim())
   .filter(Boolean);
@@ -269,6 +269,33 @@ async function scenarioNormal() {
   check(after.flowChars > before.flowChars, 'the conversation must grow');
   check(after.stopVisible === false, 'stop button must hide after the turn ends');
   return { elapsedMs, done, before, after };
+}
+
+/* ----------------------------------------------------------------- abort -- */
+
+async function scenarioApproval() {
+  const before = JSON.parse(await ev(PROBE));
+  await sendPrompt('请运行一个命令验证审批 zeta');
+  await waitFor(
+    'approval dialog',
+    "!!(document.getElementById('approvalDialog') || {}).open",
+    60000,
+    120
+  );
+  const tool = await ev("(document.getElementById('approvalTool') || {}).textContent");
+  const argsText = await ev("(document.getElementById('approvalArgs') || {}).textContent");
+  await sleep(250);
+  const shotPath = await shot('e2e-approval');
+  const denied = await ev(clickExpr('#approvalDeny'));
+  check(denied === 'clicked', 'the deny button must be clickable, got ' + denied);
+  const done = await waitTurnSettled(before.flowChars, 120000);
+  const after = JSON.parse(await ev(PROBE));
+  await sleep(300);
+  const shotDenied = await shot('e2e-approval-deny');
+  check(tool && tool.indexOf('shell') >= 0, 'the dialog must name the shell tool, got ' + tool);
+  check(!done.error, 'a denied approval must still finish the turn: ' + JSON.stringify(done));
+  check(after.state !== 'running', 'the turn must settle after the denial');
+  return { tool, argsText, done, shotPath, shotDenied };
 }
 
 /* ----------------------------------------------------------------- abort -- */
@@ -513,14 +540,50 @@ async function scenarioUsage() {
 
 /* -------------------------------------------------------------- scenario -- */
 
+async function scenarioTasks() {
+  const before = JSON.parse(await ev(PROBE));
+  await sendPrompt('请更新任务清单 zeta-todos');
+  const done = await waitTurnSettled(before.flowChars, 120000);
+  /* The panel defaults to open; make sure it is, without assuming the state. */
+  const opened = await ev(
+    '(function(){var panel=document.getElementById("taskPanel");' +
+      'if(!panel) return "missing";' +
+      'if(panel.dataset.open !== "true"){document.getElementById("taskPanelToggle").click();}' +
+      'return panel.dataset.open;})()'
+  );
+  check(opened === 'true', 'the task panel must be open, got ' + opened);
+  const panel = JSON.parse(
+    await waitFor(
+      'task panel rows',
+      '(function(){var panel=document.getElementById("taskPanel");' +
+        'var rows=document.querySelectorAll("#todosList .task-todo");' +
+        'if(!panel || panel.hidden || rows.length < 3) return null;' +
+        'var live=document.querySelectorAll("#todosList .task-todo[data-status=\\"in_progress\\"]").length;' +
+        'return JSON.stringify({rows:rows.length,live:live,' +
+        'count:(document.getElementById("taskPanelCount")||{}).textContent});})()',
+      20000,
+      150
+    )
+  );
+  await sleep(250);
+  const shotPath = await shot('e2e-task-panel');
+  check(!done.error, 'the todo turn must not error: ' + JSON.stringify(done));
+  check(panel.rows >= 3, 'the panel must list every todo, got ' + panel.rows);
+  return { done, panel, shotPath };
+}
+
+/* -------------------------------------------------------------- scenario -- */
+
 const runners = {
   normal: scenarioNormal,
+  approval: scenarioApproval,
   abort: scenarioAbort,
   rename: scenarioRename,
   search: scenarioSearch,
   delete: scenarioDelete,
   settings: scenarioSettings,
   usage: scenarioUsage,
+  tasks: scenarioTasks,
 };
 
 const results = {};

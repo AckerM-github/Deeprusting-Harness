@@ -45,6 +45,9 @@ pub fn run() {
             commands::turn_submit,
             commands::turn_abort,
             commands::turn_status,
+            commands::window_control,
+            commands::window_is_maximized,
+            commands::window_start_drag,
         ])
         .build(tauri::generate_context!());
 

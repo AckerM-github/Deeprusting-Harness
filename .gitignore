@@ -17,3 +17,5 @@ apps/desktop/.desktop-data/
 
 # local build output: the packaged desktop app is built, not committed
 /dist/
+.ui-*/
+.ui-*

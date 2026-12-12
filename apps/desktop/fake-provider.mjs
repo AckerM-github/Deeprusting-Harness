@@ -17,6 +17,10 @@
 //   --tools     first request answers with a list_dir tool call; the request
 //               that follows it (with a role=tool message) answers with text
 //
+// With --tools the tool is chosen from the prompt: 「任务清单」 asks for
+// todo_write, 「命令」/「审批」 asks for shell (which the window gates behind a
+// confirmation), anything else asks for list_dir.
+//
 // Every request is logged on stdout as one JSON line so a test can inspect it.
 
 import http from 'node:http';
@@ -31,6 +35,38 @@ function flag(name, fallback) {
 const PORT = Number(flag('--port', process.env.FAKE_PROVIDER_PORT || 8123));
 const DELAY_MS = Number(flag('--delay-ms', 0));
 const TOOLS = args.includes('--tools');
+
+const TODO_ARGS = {
+  todos: [
+    { content: '把外壳换成 SglyBot 的单色调', status: 'completed' },
+    { content: '图标改成最简线条', status: 'in_progress' },
+    { content: '跑一遍 e2e 并截图', status: 'pending' },
+  ],
+};
+
+const SHELL_ARGS = { command: 'echo drust-approval-probe' };
+
+/* The prompt picks the tool so one server can drive every scenario. Only tools
+ * the client actually offered are eligible; list_dir is the safe fallback. */
+function chooseTool(messages, tools) {
+  const offered = new Set(
+    (Array.isArray(tools) ? tools : []).map((tool) => tool && tool.function && tool.function.name)
+  );
+  let text = '';
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i] && messages[i].role === 'user') {
+      text = String(messages[i].content || '');
+      break;
+    }
+  }
+  const pick = /任务清单|todo/i.test(text)
+    ? { name: 'todo_write', args: TODO_ARGS }
+    : /审批|命令|shell/i.test(text)
+      ? { name: 'shell', args: SHELL_ARGS }
+      : { name: 'list_dir', args: { path: '.' } };
+  if (offered.has(pick.name)) return pick;
+  return { name: 'list_dir', args: { path: '.' } };
+}
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -92,6 +128,7 @@ async function streamCompletion(res, body) {
   };
 
   if (wantsTool) {
+    const pick = chooseTool(messages, tools);
     await emit({ role: 'assistant', content: '' }, null);
     await emit(
       {
@@ -100,7 +137,7 @@ async function streamCompletion(res, body) {
             index: 0,
             id: 'call_fake_' + created,
             type: 'function',
-            function: { name: 'list_dir', arguments: '{"path":"."}' },
+            function: { name: pick.name, arguments: JSON.stringify(pick.args) },
           },
         ],
       },
