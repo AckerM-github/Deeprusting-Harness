@@ -414,13 +414,22 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
   浮动检查器出现时，转写列靠 `.app[data-inspector-visible='true'] .scroll{padding-right:316px}`
   + `.flow{width:auto;box-sizing:border-box}` 让出沟槽——只加 padding 不够，因为 `.flow` 是
   content-box + `width:100%`，会绕开 padding 继续压到卡片下面（踩过的真坑）。
+- **输入区只放任务与目标**：composer 上方只有 `#taskPanel` 一块，消费 `todos` 与 `goal` 两个投影
+  （待办三态 + 完成数；目标正文 + 状态/轮次），两样都空就整块 `hidden`。交付物与子代理不进这里——
+  输入区保持是一个输入框，而不是仪表盘。
+  composer 的 `<textarea>` 显式去掉 `:focus-visible` 的 2px 环（`.composer-input:focus{box-shadow:none}`），
+  焦点反馈交给外层 `.composer:focus-within` 的边框；否则键入时输入框会多出一圈白框（真出现过）。
 - **右侧浮动检查器**（`#inspector`）：`position:absolute` 的 300px 卡片，`top` 在顶栏之下、
-  `right:12px`，带 14px 模糊与 `--dr-shadow-pop`，所以**不占布局宽度**、不压窄对话（`#main` 仍是满宽）。
-  顶栏 `#inspectorToggle` 与 Ctrl+J 折叠/展开，状态记在 `localStorage["dr.inspector"]`。
-  可见性由内容决定：`open && (hasEnv || hasAgent || hasJobs)`，三个 section 各自条件渲染，
-  空会话时整块不出现。全部数值来自内存 blocks/projections（不发额外 IPC）：环境（cwd/模型/
-  接口/数据目录/执行模式/界面）、智能体（状态/会话/消息/工具调用/上下文/待办）、后台任务
-  （运行中的工具带 spinner + 最近四条完成记录，失败标红）。
+  `right:12px`，`max-height` 预留 140px 给 composer，带 14px 模糊与 `--dr-shadow-pop`，所以
+  **不占布局宽度**、不压窄对话（`#main` 仍是满宽）。顶栏 `#inspectorToggle` 与 Ctrl+J 折叠/展开，
+  状态记在 `localStorage["dr.inspector"]`。可见性由内容决定：
+  `open && (hasEnv || hasSession || hasJobs || hasSubagents)`，空会话时整块不出现。
+  四节都是可折叠小节（`<button.inspector-heading>` + chevron + 右侧值 + 计数徽章，
+  `data-open=false` 时 `.inspector-part{display:none}`，chevron 转 -90°）：环境（标题右侧就是 cwd，
+  点击复制；正文模型/接口/数据目录/执行模式/界面）、会话（状态/id/消息/工具/上下文/待办）、
+  子智能体（`projections.tasks` 每个 `task.state` 一行，点一行用 `session_load` 打开子会话）、
+  后台任务（运行中带 spinner + 最近四条完成记录，失败标红）。全部数值来自内存 blocks/projections，
+  不发额外 IPC。
 - `frontendDist` 是**编译期嵌入**的：改完 `ui/src/**` 要先 `npm run build`，再 `cargo build`，
   否则窗口还是旧页面。
 - `settings_get` 回报**生效值**而不是文件值：文件 → `DRUST_*` 环境变量 → 默认值，
@@ -431,8 +440,8 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
   用 `Runtime.evaluate` 填输入框并点发送，用 `Page.captureScreenshot` 留证，
   最后打印每一步的 title/model/status/token 与 JS 侧全部 error。
   合成键鼠（`SendKeys` / `SetCursorPos`）打不进 WebView2，别再试了。
-- 截图留在 `apps/desktop/shots/`：e2e 八场景（normal/approval/abort/rename/search/
-  settings/usage/tasks）全部由 release 二进制采集；审批被拒与任务面板也在其中。
+- 截图留在 `apps/desktop/shots/`：e2e 九场景（normal/approval/abort/rename/search/
+  settings/usage/tasks/team）全部由 release 二进制采集；审批被拒、任务面板与子代理树也在其中。
 - **草稿会话不是会话**：新建会话在前端只是个 `draft-<ms>` 占位对象（`bridge.js` 的
   `draftSession`），真正的 `session-<uuid>` 要等第一轮提交时由 Rust 侧建出来。
   所以 `send()` 必须把 draft 当作"没有会话"，给 `turn_submit` 传 `sessionId: null`，

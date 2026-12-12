@@ -118,12 +118,17 @@ cargo build --offline          # 独立 workspace，不参与根 workspace 的�
 - 转写区**按轮分组**：每轮一个可折叠标题（「已处理 N 步 · M 次工具 · 时长 · 输入/输出」），
   轮内每一步一行并带步号；assistant 的思考默认收起、工具调用 ≥2 个时显示「工具调用 ×N」，
   失败步标红；点标题整轮折叠。检查器出现时转写列自动让出 316px 沟槽，气泡不会被压住。
-- 右侧有一个**浮动检查器**（`#inspector`，300px，`position:absolute`，不压窄对话区）：
-  顶栏按钮或 Ctrl+J 折叠/展开，`localStorage["dr.inspector"]` 记住状态；**没有内容时整块不出现**。
-  四节——环境（cwd/模型/接口/数据目录/执行模式/界面）、智能体（状态/会话/消息/工具调用/上下文/待办）、
-  后台任务（运行中的工具 + 最近四条完成记录）、子代理（每个 `task.state` 一行：标题、短 id、状态、
-  handoff 结果；**点一行打开那个子会话**，子会话不出现在侧栏）。前两节和后台任务来自内存投影，
-  子代理读最近一次 `session_load` 的 `tasks` 投影。
+- 输入框上方只有一块紧凑面板（`#taskPanel`），只放**待办**和**目标**：待办三态 + `完成/总数`，
+  目标是日志里的 `goal` 投影（目标正文 + `进行中 · 第 N 轮`）；两样都没有就整块隐藏。
+  交付物和子代理都不放在这里，输入区保持是一个输入框而不是仪表盘。
+- 右侧有一个**浮动检查器**（`#inspector`，300px，`position:absolute`，不压窄对话区，
+  高度留出输入区的空间）：顶栏按钮或 Ctrl+J 折叠/展开，`localStorage["dr.inspector"]` 记住状态；
+  **没有内容时整块不出现**。四节都是可折叠小节（标题行带 chevron、右侧值、计数徽章）——
+  环境（标题右侧就是 cwd，点一下复制；正文模型/接口/数据目录/执行模式/界面）、
+  会话（状态/会话 id/消息/工具调用/上下文/待办）、
+  子智能体（每个 `task.state` 一行：标题、短 id、状态、handoff 结果；**点一行打开那个子会话**，
+  子会话不出现在侧栏）、后台任务（运行中的工具 + 最近四条完成记录）。前三节来自内存投影，
+  子智能体读最近一次 `session_load` 的 `tasks` 投影。
 - 顶栏标题与侧栏标题是**投影**：日志里没有 `session.title` 时，取首条 user 消息的第一行
   （去掉引号/括号、折叠空白、30 字截断加省略号），读的时候算，不落盘。
 - 窗口是**无边框 + 透明**的：12px 圆角由页面自己画，顶栏可拖动、双击切换最大化，
@@ -147,7 +152,7 @@ cargo build --offline          # 独立 workspace，不参与根 workspace 的�
   `<cwd>/.drust/skills/*/SKILL.md`，`memory` 读写 `<cwd>/.drust/MEMORY.md`。
 - **界面投影**：`drust-projection` 的注册表把 fold 结果算成
   `transcript/todos/approvals/deliverables/session/goal/planMode/tasks` 八份文档，
-  桌面端直接渲染（任务面板消费 `todos`/`deliverables`）。
+  桌面端直接渲染（输入框上方消费 `todos`/`goal`，检查器消费 `tasks`）。
 - **沙箱**：`--sandbox workspace-write` 用 Windows 受限 token + 合成 workspace SID 真的挡住越界写入，
   `read-only` 连读也按策略拒绝。
 - **评测**：`drust-eval` 录制模型回复并离线回放（`drust eval`），无需网络即可断言一次对话的行为。

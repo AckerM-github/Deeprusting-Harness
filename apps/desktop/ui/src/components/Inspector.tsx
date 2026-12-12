@@ -1,4 +1,5 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
+import type { ReactNode } from "react";
 import { SUBAGENT_STATUS_LABEL, openSubagentSession, projectionTasks, shortSessionId } from "../lib/projections";
 import type { ToolState, TurnStatus } from "../types";
 
@@ -19,7 +20,7 @@ export interface InspectorProps {
   outputTokens: number;
   todosDone: number;
   todosTotal: number;
-  /** session_load 的 projections：子代理 section 从这里读 tasks */
+  /** session_load 的 projections：子智能体 section 从这里读 tasks */
   projections: Record<string, unknown>;
   runningTools: ToolState[];
   recentTools: ToolState[];
@@ -35,6 +36,8 @@ const STATUS_TEXT: Record<TurnStatus, string> = {
   done: "已完成",
   error: "出错",
 };
+
+type SectionId = "env" | "session" | "subagents" | "jobs";
 
 function copyText(text: string): void {
   if (!text) return;
@@ -90,6 +93,49 @@ function Row({ label, value, mono, copy }: RowProps) {
   );
 }
 
+interface SectionProps {
+  id: string;
+  title: string;
+  value?: string;
+  /** header value is a path: clicking it copies */
+  copyValue?: boolean;
+  count?: number;
+  open: boolean;
+  onToggle(): void;
+  children: ReactNode;
+}
+
+/* DSH 式折叠小节：标题行永远在，点一下收/放，计数露在标题里。 */
+function Section({ id, title, value, copyValue, count, open, onToggle, children }: SectionProps) {
+  return (
+    <section className="inspector-section" id={id} data-open={open ? "true" : "false"}>
+      <button className="inspector-heading" type="button" aria-expanded={open} onClick={onToggle}>
+        <svg className="icon inspector-caret" aria-hidden="true"><use href="#i-chevron" /></svg>
+        <span className="inspector-heading-text">{title}</span>
+        {value ? (
+          copyValue ? (
+            <button
+              className="inspector-heading-value"
+              type="button"
+              title={value + "（点击复制）"}
+              onClick={(event) => {
+                event.stopPropagation();
+                copyText(value);
+              }}
+            >
+              {value}
+            </button>
+          ) : (
+            <span className="inspector-heading-value" title={value}>{value}</span>
+          )
+        ) : null}
+        {count ? <span className="inspector-count">{count}</span> : null}
+      </button>
+      <div className="inspector-part">{children}</div>
+    </section>
+  );
+}
+
 function toolStateText(tool: ToolState): string {
   if (tool.status === "running") return "运行中";
   if (tool.status === "error") return "失败";
@@ -119,15 +165,23 @@ export function Inspector({
   onClose,
   onVisibleChange,
 }: InspectorProps) {
+  const [sections, setSections] = useState<Record<SectionId, boolean>>({
+    env: true,
+    session: true,
+    subagents: true,
+    jobs: true,
+  });
+  const toggle = (id: SectionId) => setSections((current) => ({ ...current, [id]: !current[id] }));
+
   /* Every section is conditional, and the panel itself only exists while at
    * least one section has something to report — an empty floating card is
    * noise, not information. */
-  const hasEnv = Boolean(sessionId || cwd);
-  const hasAgent = status !== "idle" || messages > 0;
-  const hasJobs = runningTools.length > 0 || recentTools.length > 0;
+  const hasEnv = Boolean(cwd || model);
+  const hasSession = Boolean(sessionId || messages > 0 || status !== "idle");
   const subagents = projectionTasks(projections);
   const hasSubagents = subagents.length > 0;
-  const visible = open && (hasEnv || hasAgent || hasJobs || hasSubagents);
+  const hasJobs = runningTools.length > 0 || recentTools.length > 0;
+  const visible = open && (hasEnv || hasSession || hasSubagents || hasJobs);
 
   useEffect(() => {
     onVisibleChange?.(visible);
@@ -146,22 +200,19 @@ export function Inspector({
 
       <div className="inspector-body">
         {hasEnv ? (
-          <section className="inspector-section" id="inspectEnv">
-            <h2 className="inspector-heading">环境</h2>
+          <Section id="inspectEnv" title="环境" value={cwd} copyValue open={sections.env} onToggle={() => toggle("env")}>
             <dl className="inspector-rows">
-              <Row label="工作目录" value={cwd} mono copy />
               <Row label="模型" value={model} />
               <Row label="接口" value={baseUrl} mono copy />
               <Row label="数据目录" value={dataDir} mono copy />
               <Row label="执行" value={askShell ? "shell 调用需确认" : "shell 直接执行"} />
               <Row label="界面" value={modeLabel} />
             </dl>
-          </section>
+          </Section>
         ) : null}
 
-        {hasAgent ? (
-          <section className="inspector-section" id="inspectAgent">
-            <h2 className="inspector-heading">智能体</h2>
+        {hasSession ? (
+          <Section id="inspectSession" title="会话" open={sections.session} onToggle={() => toggle("session")}>
             <dl className="inspector-rows">
               <Row label="状态" value={STATUS_TEXT[status] || STATUS_TEXT.idle} />
               <Row label="会话" value={sessionId || "未建立"} mono copy />
@@ -170,49 +221,17 @@ export function Inspector({
               <Row label="上下文" value={inputTokens || outputTokens ? "输入 " + inputTokens + " · 输出 " + outputTokens : "—"} />
               <Row label="待办" value={todosTotal ? todosDone + " / " + todosTotal : "无"} />
             </dl>
-          </section>
-        ) : null}
-
-        {hasJobs ? (
-          <section className="inspector-section" id="inspectJobs">
-            <h2 className="inspector-heading">
-              后台任务
-              {runningTools.length ? <span className="inspector-count">{runningTools.length}</span> : null}
-            </h2>
-            {runningTools.length ? (
-              <ul className="inspector-tasks" id="inspectRunning">
-                {runningTools.map((tool) => (
-                  <li className="inspector-task" key={tool.callId} data-state="running">
-                    <span className="spinner" aria-hidden="true" />
-                    <span className="inspector-task-name">{tool.name}</span>
-                    <span className="inspector-task-meta">运行中</span>
-                  </li>
-                ))}
-              </ul>
-            ) : null}
-            {recentTools.length ? (
-              <>
-                <h3 className="inspector-subheading">最近</h3>
-                <ul className="inspector-tasks" id="inspectRecent">
-                  {recentTools.map((tool) => (
-                    <li className="inspector-task" key={tool.callId} data-state={tool.status}>
-                      <span className="inspector-task-dot" aria-hidden="true" />
-                      <span className="inspector-task-name">{tool.name}</span>
-                      <span className="inspector-task-meta">{toolStateText(tool)}</span>
-                    </li>
-                  ))}
-                </ul>
-              </>
-            ) : null}
-          </section>
+          </Section>
         ) : null}
 
         {hasSubagents ? (
-          <section className="inspector-section" id="inspectSubagents">
-            <h2 className="inspector-heading">
-              子代理
-              <span className="inspector-count">{subagents.length}</span>
-            </h2>
+          <Section
+            id="inspectSubagents"
+            title="子智能体"
+            count={subagents.length}
+            open={sections.subagents}
+            onToggle={() => toggle("subagents")}
+          >
             <ul className="inspector-tasks inspector-subagents" id="inspectSubagentsList">
               {subagents.map((task) => {
                 const running = task.status === "running";
@@ -256,7 +275,37 @@ export function Inspector({
                 );
               })}
             </ul>
-          </section>
+          </Section>
+        ) : null}
+
+        {hasJobs ? (
+          <Section id="inspectJobs" title="后台任务" count={runningTools.length || undefined} open={sections.jobs} onToggle={() => toggle("jobs")}>
+            {runningTools.length ? (
+              <ul className="inspector-tasks" id="inspectRunning">
+                {runningTools.map((tool) => (
+                  <li className="inspector-task" key={tool.callId} data-state="running">
+                    <span className="spinner" aria-hidden="true" />
+                    <span className="inspector-task-name">{tool.name}</span>
+                    <span className="inspector-task-meta">运行中</span>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            {recentTools.length ? (
+              <>
+                <h3 className="inspector-subheading">最近</h3>
+                <ul className="inspector-tasks" id="inspectRecent">
+                  {recentTools.map((tool) => (
+                    <li className="inspector-task" key={tool.callId} data-state={tool.status}>
+                      <span className="inspector-task-dot" aria-hidden="true" />
+                      <span className="inspector-task-name">{tool.name}</span>
+                      <span className="inspector-task-meta">{toolStateText(tool)}</span>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            ) : null}
+          </Section>
         ) : null}
       </div>
     </aside>

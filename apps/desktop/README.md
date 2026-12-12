@@ -115,24 +115,43 @@ A floating panel on the right of the conversation (`#inspector`, 300 px,
 panel button in the topbar or **Ctrl+J**, and the choice is remembered in
 `localStorage["dr.inspector"]`.
 
-It **only appears when it has something to say**: `open && (hasEnv || hasAgent
+It **only appears when it has something to say**: `open && (hasEnv || hasSession
 || hasJobs || hasSubagents)`, and each of its four sections is rendered
-conditionally:
+conditionally. Every section is a collapsible row (`<button class="inspector-heading">`
+with a chevron, a right-aligned value and a count badge); all four start expanded:
 
-* **环境** — working directory, model, endpoint, data directory, execution mode
-  (`shell 调用需确认` when approval is on), shell (`Tauri` / `Mock`).
-* **智能体** — turn status, session id, message count, tool calls, last context
+* **环境** — header shows the working directory (click it to copy), body has
+  model, endpoint, data directory, execution mode (`shell 调用需确认` when
+  approval is on) and shell (`Tauri` / `Mock`).
+* **会话** — turn status, session id, message count, tool calls, last context
   usage (`输入 … · 输出 …`, `—` when unknown), todo progress.
+* **子智能体** — one row per `projections.tasks` entry (title, short session id,
+  `运行中` / `已完成` / `失败` / `已取消`, plus the handoff note and result);
+  the count badge is the number of delegation rows in this run. Clicking a row
+  opens that child session in the transcript; children never show up in the
+  sidebar, so this is the way back into the delegation tree.
 * **后台任务** — tools still running (spinner, live duration) and the four most
   recent finished calls with state (`完成` / `失败 N ms`).
-* **子代理** — one row per `projections.tasks` entry (title, short session id,
-  `运行中` / `已完成` / `失败` / `已取消`, plus the handoff note and result).
-  Clicking a row opens that child session in the transcript; children never
-  show up in the sidebar, so this is the way back into the delegation tree.
 
+The panel is capped so it never covers the composer:
+`max-height: calc(100% - topbar - statusbar - 140px)`, and the body scrolls.
 The first three sections come from the same in-memory blocks as the transcript,
 so the panel never issues its own IPC calls; clicking a value copies it. The
-子代理 section reads the `tasks` projection from the last `session_load`.
+子智能体 section reads the `tasks` projection from the last `session_load`.
+
+## The task panel
+
+Above the composer there is exactly one compact panel (`#taskPanel`), and it
+carries only two things:
+
+* **待办** — the `todos` projection, one row per item with a three-state mark
+  (`completed` / `in_progress` / `pending`) and a `完成数/总数` meta.
+* **目标** — the `goal` projection when the log has one: the objective text plus
+  `进行中 · 第 N 轮` (or `已暂停` / `受阻` / `已完成`).
+
+Deliverables and subagents deliberately live in the inspector instead, so the
+input area stays a text field rather than a dashboard. The panel hides itself
+when both lists are empty.
 
 ## The page without Tauri
 

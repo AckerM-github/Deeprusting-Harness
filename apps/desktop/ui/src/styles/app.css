@@ -1782,6 +1782,14 @@ html.window-maximized .app {
   box-shadow: var(--dr-shadow-soft);
 }
 
+/* 全局 :focus-visible 的 2px ring 会在这里变成一圈白框，输入区只要光标，
+ * 焦点反馈交给外层 .composer:focus-within。 */
+.composer-input:focus,
+.composer-input:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
 .composer-input {
   display: block;
   width: 100%;
@@ -2407,6 +2415,15 @@ html.window-maximized .app {
   gap: 1px;
 }
 
+.task-goal {
+  margin: 2px 0 0;
+  font-size: var(--dr-fs-sm);
+  line-height: 1.6;
+  color: var(--dr-muted-fg);
+  max-height: 6.4em;
+  overflow: hidden;
+}
+
 .task-todo {
   display: flex;
   align-items: flex-start;
@@ -2673,12 +2690,72 @@ html.window-maximized .app {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin: 0 0 9px;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  text-align: left;
   font-size: var(--dr-fs-xs);
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: var(--dr-ws-caps);
   color: var(--dr-muted);
+}
+
+.inspector-heading:hover {
+  color: var(--dr-muted-fg);
+}
+
+.inspector-caret {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  color: var(--dr-faint);
+  transition: transform var(--dr-dur-fast) var(--dr-ease);
+}
+
+.inspector-section[data-open='false'] .inspector-caret {
+  transform: rotate(-90deg);
+}
+
+.inspector-heading-text {
+  flex: none;
+}
+
+.inspector-heading-value {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-transform: none;
+  letter-spacing: 0;
+  font-weight: 400;
+  font-family: var(--dr-font-mono);
+  font-size: var(--dr-fs-micro);
+  color: var(--dr-faint);
+  text-align: right;
+}
+
+button.inspector-heading-value {
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
+button.inspector-heading-value:hover {
+  color: var(--dr-muted-fg);
+}
+
+.inspector-part {
+  margin-top: 9px;
+}
+
+.inspector-section[data-open='false'] .inspector-part {
+  display: none;
 }
 
 .inspector-count {
@@ -2958,7 +3035,8 @@ button.inspector-value:hover {
   z-index: 30;
   display: flex;
   width: 300px;
-  max-height: calc(100% - var(--dr-topbar-h) - var(--dr-statusbar-h) - 22px);
+  /* 给输入区留出位置：卡片再长也不许压住 composer。 */
+  max-height: calc(100% - var(--dr-topbar-h) - var(--dr-statusbar-h) - 140px);
   overflow: hidden;
   border: 1px solid var(--dr-border-strong);
   border-radius: var(--dr-radius-xl);
