@@ -5,8 +5,9 @@
 >
 > 状态：`待做` / `占位`（有 UI 或接口但没有真实实现）/ `待定`（需要先拍板）
 >
-> 与 deeppyro / DSH 的架构差异见 [`docs/ALIGNMENT.md`](docs/ALIGNMENT.md)；
-> 下面的 N 条目按那里的 P0/P1/P2 归口，拍板后再动手。
+> 架构差异：历史版见 [`docs/ALIGNMENT.md`](docs/ALIGNMENT.md)；
+> **与 DSH 最新版（app.asar 2026-12-12）的逐项差距与取舍见
+> [`docs/ALIGNMENT-LATEST.md`](docs/ALIGNMENT-LATEST.md)** —— 那里的 P0/P1 就是下面的 A 条目。
 
 ## 上一轮已清空（留作索引，不再是待办）
 
@@ -23,6 +24,52 @@ L1 子代理、L2 MCP、L3 会话搜索——全部落地，实现说明见 `ARC
 每个子任务写 `task.state` → `task.handoff` → `task.handoff.result`），子会话是真实日志但
 `list_sessions` 不再把它们列进侧栏；桌面端检查器与任务面板都有「子代理」一节，点一行
 用 `session_load` 打开那个子会话（`e2e-team.png` / `e2e-team-child.png`）。
+
+## 对齐 DSH 最新版（拍板后按序做）
+
+详见 [`docs/ALIGNMENT-LATEST.md`](docs/ALIGNMENT-LATEST.md)。结论是「主干已对齐，只有一条架构欠账 + 五个功能缺口」。
+
+### A1 `edit_file`：精确编辑 · 待做（P0）
+现在只有 `write_file` 整文件覆盖。编码 agent 改一行要重写整篇，费 token 也容易改坏。
+先做 `str_replace` 语义：`{path, old, new, replace_all?}`，`old` 必须唯一（0 次报 not found、多次报 ambiguous 并回显命中上下文），
+成功后返回改动行与附近 3 行。够用后再考虑 Codex 式 patch。
+
+### A2 `ask_user_question`：让 agent 问人 · 待做（P0）
+DSH/Codex 都有；我们只有审批弹框，需求含糊时 agent 只能猜。
+要加 `question.requested` / `question.answered` 事件（`fold` 出 pending questions）、桌面弹框、超时 fail-closed；
+子代理不能直接问人，必须由父轮转问（与 DSH 一致）。
+
+### A3 system prompt 去易变内容 · 待做（P0，性能）
+`run.rs::default_system` 把 cwd 与「现在是 …」拼进系统提示，**每轮都变**，prefix cache 每轮全 miss。
+改成：系统提示只留 persona / 工具约定 / AGENTS.md；cwd、时间、待办摘要作为每轮 user 消息前的 context 块注入。
+
+### A4 工具结果剪枝 · 待做（P0，性能）
+DSH 的 `tool-result-pruner`：阈值 8192 字符，head 4096 / tail 1024，只在压缩触发后、选区间前跑，原文留日志。
+纯本地字符串操作，约 100 行，省 token 不丢事实。
+
+### A5 运行时插件化 · 待做（P0，架构）
+`drust-kernel` 的插件契约 / bundle / effect 都已就绪，但生产路径只有 presets 用它；
+llm / session / tools / hooks / approval / sandbox / prompt / projections 全在 `run.rs::build_agent` 手写。
+做法：新增 `drust-runtime` 装配层，把上面每样能力做成一个插件行（`LlmFactory`/`SessionStore`/`ToolHost`/
+`HookSink`/`Approver`/`SandboxFactory`/`PromptAssembler`/projection 注册），headless 与桌面共用；
+`presets/standard.toml` 变成真正的产品定义。硬边界不变（agent 不依赖 kernel）。
+
+### A6 持久 shell · 待做（P1）
+每次 `pwsh -Command` 都是新进程，`cd`/环境变量/venv 不保留。改成每会话一个长驻 pwsh + 哨兵行协议，
+超时/取消重开；失败回退现有 one-shot。Windows 编码场景刚需。
+
+### A7 子代理异步 + 控制 · 待做（P1）
+现在 `subagent`/`team` 是同步 fork-join，父轮要等子代理跑完。DSH 是 spawn 立即返回名字，
+父轮继续，用 `wait_agent`/`list_agents`/`send_message`/`interrupt_agent` 交互；这也是 N10 实时进度的前置。
+
+### A8 权限预设 + 桌面默认沙箱 · 待做（P1，安全）
+DSH 默认 `read-only`，我们桌面与 CLI 都默认 `danger-full-access`。
+桌面设置里加「只读 / 可写 / 完全」三个预设（映射到已有 sandbox + approval 两旋钮），默认改为 `workspace-write`；
+危险模式要显式选。
+
+### 明确不抄（详见 docs/ALIGNMENT-LATEST.md 第 3 节）
+cordis 隐式 fiber 树 · 整行覆盖 patch · 65 事件/surfaceOp · Typert/API gateway · profile/.env/HMR ·
+SQLite/投影缓存/FTS · workflow · PTC `run_code` · Office 工具 · exec-host · 跨会话 query/control 工具。
 
 ## 运行时
 
