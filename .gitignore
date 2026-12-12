@@ -8,6 +8,7 @@
 *.log
 *.out
 *.err
+.commit-msg.tmp
 apps/desktop/.desktop-data/
 
 # local demo data

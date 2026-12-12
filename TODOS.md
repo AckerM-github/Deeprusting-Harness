@@ -15,6 +15,10 @@ S1 `session.title` 写入、S2 审批策略、S3 presets/bundle 运行时、S4 u
 L1 子代理、L2 MCP、L3 会话搜索——全部落地，实现说明见 `ARCHITECTURE.md` 与
 `README.md`。下面只列这轮**新暴露**的问题。
 
+（原先记在这里的 N7「审批 UI 还没有」也已补上：`apps/desktop/src/approval.rs` 的
+`TauriApprover` 把 `approval.requested` 推到窗口、`approval_decide` 收回决定，
+设置里的「shell 需要确认」打开后即走 Ask；Esc / 300 秒 / 前端丢失一律按拒绝处理。）
+
 ## 运行时
 
 ### N1 成本永远是 0 · 待做
@@ -53,14 +57,6 @@ CLI 有三个 flag，桌面端没有 UI。要在设置里加三个数字，还�
 headless 层没有对应函数，所以 CLI 没有 `drust delete` / `drust rename`。
 如果 CLI 也要，应该把逻辑下沉到 `crates/drust-headless`（带锁检查与事件追加），
 桌面端只剩转发。
-
-### N7 审批 UI 还没有 · 待定
-loop 支持 `ApprovalPolicy::Ask`（`approval.requested/decided` 事件、串行等待、
-超时`unavailable`），CLI 只暴露 `--approval allow|deny`，桌面端固定 `Allow`。
-真正的「弹框问人」需要一个 `Approver` 实现把请求送进 UI、再等用户点。
-`presets/standard.toml` 的 shell 行已声明 `require_approval = true`，
-一旦接上 Ask 策略就会真的开始问。
-
 
 ### N8 schedule 工具族没有宿主可跑 · 待定
 deeppyro 的 `schedule` 插件依赖常驻调度器：进程里要有一个 ticker 按时把 prompt
