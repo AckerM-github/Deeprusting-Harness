@@ -102,26 +102,15 @@ CLI 模式下只能是"下次启动时补跑最近一次错过"，与 DSH 的 mi
 ### N10 子代理只有快照，没有逐 token 进度 · 待做
 同步 `team` 仍要等 tool.result；异步那组（`spawn_agent`/`wait_agent`/`list_agents`）能给
 到 `AgentHandle` 快照（status/steps/tokens/最终文本），但**运行中没有逐任务事件流**：
-会话日志里父轮只有 `task.state{running}`，完成状态在 `list_agents` 的文本里。
-要实时进度就得从子 loop hooks 把 `text_delta`/`tool_call_started` 转发到父轮 TurnEvent，
+子代理跑到一半时父轮只知道它 `running`，看不到它在调哪个工具、生成了多少字。
+要做实时进度就得从子 loop hooks 把 `text_delta`/`tool_call_started` 转发到父轮 TurnEvent，
 并给检查器行加实时状态；这会改 `TurnEvent` schema，先拍板再做。
-
-### N11 异步委派的终态不写进父日志 · 待定
-`spawn_agent` 只能在它自己的调用期间写 effect，所以父会话日志里只有
-`task.state{status:"running"}`；子代理完成/失败/取消后的状态只存在于
-`list_agents`/`wait_agent` 的文本和子会话 JSONL 里。fold 出来的任务板会一直显示 running。
-两个选项：让 `wait_agent` 在拿到终态时补写 `task.state`（写入时刻是「父轮问的时候」，
-不是「真的完成时」），或引入宿主级回调把终态写回父日志（需要 AgentLoop 暴露事件写入口）。
+（终态已经在观测时补写 `task.state`，见 ARCHITECTURE §2.20；这一条只剩「进行中」。）
 
 ### N12 桌面设置里没有沙箱与异步开关 · 待做
 窗口默认已经是 `workspace-write`、异步委派默认开，但设置弹窗只有 baseUrl/model/key/system/审批。
 `--sandbox` 三档与 `--async-agents` 在桌面端不可见也不可改（改 `apps/desktop/src/state.rs` 写死）。
 要做就在设置里加两个下拉，写进 `settings.json` 再重建 config。
-
-### N13 headless 的传递依赖没清 · 待做
-`crates/drust-headless/Cargo.toml` 里 tools-builtin / team / mcp / presets / prompt / sandbox-windows
-在 A5 之后已经只经 `drust-runtime` 传递使用，但直接依赖还在。清掉能证明「装配只有一条路」，
-代价是 headless 自己的测试若直接用这些类型就要改 import。
 
 ## 已定的技术债（不是待办，是纪律）
 

@@ -4,9 +4,68 @@
 //! user touched, so a hand-edit in one field survives a change in another.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use drust_headless::HeadlessConfig;
 use serde::{Deserialize, Serialize};
+
+/// Stored name for the read-only sandbox level.
+pub const SANDBOX_READ_ONLY: &str = "read-only";
+/// Stored name for the workspace-write sandbox level.
+pub const SANDBOX_WORKSPACE_WRITE: &str = "workspace-write";
+/// Stored name for the unrestricted sandbox level.
+pub const SANDBOX_DANGER_FULL_ACCESS: &str = "danger-full-access";
+
+/// The sandbox level a stored settings value names.
+///
+/// Kept as an explicit parse step rather than a serde enum: a hand-edited file
+/// with a bad value must not make the whole settings file unreadable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxLevel {
+    /// Read anywhere, write nowhere.
+    ReadOnly,
+    /// Read anywhere, write below the process working directory.
+    WorkspaceWrite,
+    /// No confinement at all.
+    DangerFullAccess,
+}
+
+impl SandboxLevel {
+    /// Parse a stored value. An unknown value falls back to `workspace-write`
+    /// and is reported once; empty counts as unset and silently defaults.
+    pub fn parse(value: &str) -> Self {
+        match value.trim() {
+            SANDBOX_READ_ONLY => Self::ReadOnly,
+            SANDBOX_DANGER_FULL_ACCESS => Self::DangerFullAccess,
+            SANDBOX_WORKSPACE_WRITE | "" => Self::WorkspaceWrite,
+            other => {
+                warn_unknown_sandbox(other);
+                Self::WorkspaceWrite
+            }
+        }
+    }
+
+    /// The canonical stored value.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ReadOnly => SANDBOX_READ_ONLY,
+            Self::WorkspaceWrite => SANDBOX_WORKSPACE_WRITE,
+            Self::DangerFullAccess => SANDBOX_DANGER_FULL_ACCESS,
+        }
+    }
+}
+
+/// Report a bad stored sandbox value once, so a repeated `settings_get` does
+/// not spam the console.
+fn warn_unknown_sandbox(value: &str) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "[drust-desktop] unknown sandbox setting {value:?}; using \"{SANDBOX_WORKSPACE_WRITE}\" \
+             (expected \"{SANDBOX_READ_ONLY}\", \"{SANDBOX_WORKSPACE_WRITE}\" or \"{SANDBOX_DANGER_FULL_ACCESS}\")"
+        );
+    }
+}
 
 /// One stored field, for the trimmed lookups.
 #[derive(Debug, Clone, Copy)]
@@ -30,6 +89,10 @@ pub struct Settings {
     pub system: Option<String>,
     /// Whether shell-ish tool calls need a confirmation in the window.
     pub ask_shell: bool,
+    /// Sandbox level for tool file and command access, as a stored name.
+    pub sandbox: String,
+    /// Whether subagents can be spawned asynchronously.
+    pub async_agents: bool,
 }
 
 impl Default for Settings {
@@ -41,6 +104,10 @@ impl Default for Settings {
             system: None,
             // Confirm before executing a command unless the user turns it off.
             ask_shell: true,
+            // Confine writes to the workspace unless the user opts out.
+            sandbox: SANDBOX_WORKSPACE_WRITE.to_string(),
+            // The window keeps the process alive, so async delegation works.
+            async_agents: true,
         }
     }
 }
@@ -108,6 +175,8 @@ impl Settings {
             system: self.system.clone(),
             api_key_set: api_key.is_some_and(|key| !key.is_empty()),
             ask_shell: self.ask_shell,
+            sandbox: self.sandbox_level().name().to_string(),
+            async_agents: self.async_agents,
         }
     }
 
@@ -124,6 +193,11 @@ impl Settings {
         } else {
             Some(value.to_string())
         }
+    }
+
+    /// The effective sandbox level; a bad stored value falls back to default.
+    pub fn sandbox_level(&self) -> SandboxLevel {
+        SandboxLevel::parse(&self.sandbox)
     }
 }
 
@@ -158,5 +232,9 @@ pub struct SettingsView {
     pub api_key_set: bool,
     /// Whether tool calls must be confirmed in the window first.
     pub ask_shell: bool,
+    /// Effective sandbox level: `read-only`, `workspace-write` or
+    /// `danger-full-access`.
+    pub sandbox: String,
+    /// Whether asynchronous delegation is enabled.
+    pub async_agents: bool,
 }
-

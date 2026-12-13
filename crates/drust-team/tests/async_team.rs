@@ -251,6 +251,56 @@ async fn two_agents_run_concurrently_and_both_finish() {
 }
 
 #[tokio::test]
+async fn wait_agent_records_terminal_states_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runtime = new_runtime(
+        dir.path(),
+        Arc::new(Scripted::new(vec![
+            reply("first done"),
+            reply("second done"),
+        ])),
+    );
+    let wait = runtime.tool(ToolKind::WaitAgent);
+    let ctx = ToolContext::new(dir.path());
+    let first = runtime
+        .spawn(spec("first task"))
+        .await
+        .expect("spawn first");
+    let second = runtime
+        .spawn(spec("second task"))
+        .await
+        .expect("spawn second");
+    let names = vec![first.name.clone(), second.name.clone()];
+
+    let outcome = wait
+        .call(json!({ "names": names, "timeout_ms": 5000 }), &ctx)
+        .await
+        .expect("wait");
+    assert!(!outcome.is_error);
+    let states: Vec<_> = outcome
+        .effects
+        .iter()
+        .filter(|effect| effect.kind == "task.state")
+        .collect();
+    assert_eq!(states.len(), 2, "each finished child is reported once");
+    let titles = ["first task", "second task"];
+    for ((effect, spawned), title) in states.iter().zip([&first, &second]).zip(titles) {
+        assert_eq!(effect.data["task_id"], spawned.task_id);
+        assert_eq!(effect.data["status"], "completed");
+        assert_eq!(effect.data["title"], title);
+    }
+
+    let again = wait
+        .call(json!({ "names": names, "timeout_ms": 5000 }), &ctx)
+        .await
+        .expect("wait again");
+    assert!(
+        again.effects.is_empty(),
+        "a terminal state is reported once, not on every snapshot"
+    );
+}
+
+#[tokio::test]
 async fn interrupt_stops_a_running_agent() {
     let dir = tempfile::tempdir().expect("tempdir");
     let runtime = new_runtime(dir.path(), Arc::new(Slow::new(Duration::from_secs(5))));

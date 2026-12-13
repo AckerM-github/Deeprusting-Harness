@@ -437,6 +437,8 @@ export function createMockBridge(): Bridge {
     apiKeySet: true,
     system: "",
     askShell: true,
+    sandbox: "workspace-write",
+    asyncAgents: true,
     baseUrlFromEnv: false,
     modelFromEnv: false,
   };
@@ -449,6 +451,8 @@ export function createMockBridge(): Bridge {
       apiKeySet: settings.apiKeySet,
       system: settings.system,
       askShell: settings.askShell,
+      sandbox: settings.sandbox,
+      asyncAgents: settings.asyncAgents,
       baseUrlFromEnv: settings.baseUrlFromEnv,
       modelFromEnv: settings.modelFromEnv,
     };
@@ -773,6 +777,10 @@ export function createMockBridge(): Bridge {
       }
       if (typeof patch.system === "string") settings.system = patch.system;
       if (typeof patch.askShell === "boolean") settings.askShell = patch.askShell;
+      if (patch.sandbox === "read-only" || patch.sandbox === "workspace-write" || patch.sandbox === "danger-full-access") {
+        settings.sandbox = patch.sandbox;
+      }
+      if (typeof patch.asyncAgents === "boolean") settings.asyncAgents = patch.asyncAgents;
       if (typeof patch.apiKey === "string" && patch.apiKey.trim() !== "") settings.apiKeySet = true;
       return Promise.resolve(settingsCopy());
     },

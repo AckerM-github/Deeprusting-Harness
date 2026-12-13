@@ -77,6 +77,9 @@ export interface SubagentTask {
   handoffs: SubagentHandoff[];
 }
 
+/** 沙箱级别；与 Rust `SandboxMode` 的 wire 名称一一对应。 */
+export type SandboxLevel = "read-only" | "workspace-write" | "danger-full-access";
+
 export interface SettingsView {
   dataDir: string;
   baseUrl: string;
@@ -84,6 +87,8 @@ export interface SettingsView {
   apiKeySet: boolean;
   system: string;
   askShell: boolean;
+  sandbox: SandboxLevel;
+  asyncAgents: boolean;
   baseUrlFromEnv: boolean;
   modelFromEnv: boolean;
 }
@@ -94,6 +99,8 @@ export interface SettingsPatch {
   apiKey?: string;
   system?: string;
   askShell?: boolean;
+  sandbox?: SandboxLevel;
+  asyncAgents?: boolean;
 }
 
 export interface UsageTotals {

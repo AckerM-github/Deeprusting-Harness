@@ -293,7 +293,17 @@ headless 不再自己决定工具集、MCP、委派、沙箱、提示词。`drus
 
 `--sandbox` 仍是显式可选（read-only / workspace-write / danger-full-access），CLI 默认不变。
 桌面窗口把默认改成 `workspace-write{cwd}`：提示注入即使骗模型跑命令，也写不出当前工作区。
-审批另有一档：窗口底部设置里的「执行命令前需要确认」映射到 `ApprovalMode::Ask` + `TauriApprover`。
+
+权限与开关都落在 `settings.json` 里，改完即时重建配置、下一轮生效：
+
+- `sandbox`: `read-only` / `workspace-write` / `danger-full-access`，缺省 `workspace-write`；
+  坏值回退到 `workspace-write` 并在 stderr 提示一次（不让一个手误把窗口降成完全访问）。
+- `asyncAgents`: 是否用 `spawn_agent` 那组异步委派工具（默认 `true`）。
+- `askShell`: 是否对声明需要确认的工具（`shell`、`shell_persistent`）逐个人工确认，
+  映射到 `ApprovalMode::Ask` + `TauriApprover`。
+
+`settings_get` 回报的是**生效值**（含环境变量来源），不是文件里的原样，
+因此界面上看到的就是本轮真正会用的权限。
 
 ### 2.20 异步委派：spawn 立刻返回
 
@@ -304,8 +314,11 @@ headless 不再自己决定工具集、MCP、委派、沙箱、提示词。`drus
   用户消息；`interrupt_agent` 置取消位（沿用 100ms 轮询）。
 - 运行时按父会话缓存（进程级 `OnceLock<Mutex<HashMap>>`）：装配是每轮重来的，而子代理活过多轮，
   不缓存的话第二轮 `list_agents` 就是空的。
-- 终态**不伪造事件**：工具只在自己调用期间能写 effect，`spawn_agent` 只记 `running`；完成状态在
-  `list_agents`/`wait_agent` 的文本快照里，子会话 JSONL 仍是持久记录。
+- 终态在**观测时**记一次，不回溯造事件：工具只在自己调用期间能写 effect，所以 `spawn_agent` 只
+  记 `running`；第一次看见某个子代理进入终态的 `wait_agent` / `list_agents` 调用会补一条
+  `task.state{status:completed|failed|cancelled}`（每行只报一次，`AgentRuntime` 里 `reported` 位去重）。
+  事件时间等于观测时间，不是完成时间——这一点写在这里，免得以后把 `ts` 当成完成时刻。
+  子会话 JSONL 仍是完整记录，文本快照同时给模型。
 
 ## 3. 事件与关联
 
@@ -435,7 +448,7 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
   （`tsc -b && vite build`）产出 `ui/dist`，`frontendDist` 指向它并在编译期嵌入。
   `ui/src/bridge/*` 有两套实现——`file://` 下走 mock，Tauri 下走 `invoke` / `Channel`——
   组件里没有 `if (window.__TAURI__)` 分支。`ui/node_modules`、`ui/dist` 不入库。
-- 只暴露九个窄语义命令，全部是"会话/设置"级别的动作，没有一个能跑任意命令：
+- 只暴露十六个窄语义命令，全部是"会话/设置/窗口"级别的动作，没有一个能跑任意命令：
   | 命令 | 作用 |
   |---|---|
   | `settings_get` / `settings_set` | 读生效值 / 写 `settings.json` 并重建配置 |
@@ -445,6 +458,8 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
   | `session_rename` | **追加一条 `session.title` 事件**（header 不可变，改名也是事实） |
   | `session_delete` | 删 `sessions/<id>.jsonl`；锁文件还在就拒绝（"正在被写入"） |
   | `usage_summary` / `session_search` | 转发 `drust_telemetry::summarize` / `drust_headless::search_sessions` |
+  | `approval_decide` | 把窗口里的允许/拒绝交回正在等待的 `TauriApprover` |
+  | `question_answer` | 把「需要你回答」的文本/选项/Esc 交回 `TauriAsker`（超时由 Rust 侧兜底） |
   | `window_control`（minimize / toggle-maximize / close） | 只动本窗口，不知道任何会话 |
   | `window_is_maximized` / `window_start_drag` | 查询最大化 / 拖动窗口（无边框窗口必需） |
 

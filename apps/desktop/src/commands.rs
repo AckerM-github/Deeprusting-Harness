@@ -14,9 +14,9 @@ use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::State;
 
-use crate::settings::SettingsView;
-use crate::state::AppState;
 use crate::question::Reply;
+use crate::settings::{SandboxLevel, SettingsView};
+use crate::state::AppState;
 
 /// Longest title a rename accepts, in characters.
 const MAX_TITLE_CHARS: usize = 60;
@@ -41,16 +41,39 @@ pub fn settings_get(state: State<'_, AppState>) -> SettingsView {
     state.settings_view()
 }
 
+/// A partial settings update.
+///
+/// Omitted (`None`) fields are left alone; an empty string clears a field.
+/// This is a struct rather than loose arguments because a Tauri command maps
+/// one IPC argument per parameter, and seven optionals would be unreadable
+/// (and trip clippy's `too_many_arguments`).
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SettingsPatch {
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub api_key: Option<String>,
+    pub system: Option<String>,
+    pub ask_shell: Option<bool>,
+    pub sandbox: Option<String>,
+    pub async_agents: Option<bool>,
+}
+
 /// Change settings. An empty string clears a field; omitting it leaves it alone.
 #[tauri::command]
 pub fn settings_set(
     state: State<'_, AppState>,
-    base_url: Option<String>,
-    model: Option<String>,
-    api_key: Option<String>,
-    system: Option<String>,
-    ask_shell: Option<bool>,
+    patch: SettingsPatch,
 ) -> Result<SettingsView, String> {
+    let SettingsPatch {
+        base_url,
+        model,
+        api_key,
+        system,
+        ask_shell,
+        sandbox,
+        async_agents,
+    } = patch;
     let mut settings = state.settings();
     if let Some(value) = base_url {
         settings.base_url = clean(value);
@@ -67,6 +90,14 @@ pub fn settings_set(
     if let Some(value) = ask_shell {
         settings.ask_shell = value;
     }
+    // Store the canonical name: an unknown incoming value (never the dialog, but
+    // possibly a hand-written IPC call) is normalized like a bad file value.
+    if let Some(value) = sandbox {
+        settings.sandbox = SandboxLevel::parse(&value).name().to_string();
+    }
+    if let Some(value) = async_agents {
+        settings.async_agents = value;
+    }
     state.update_settings(settings)?;
     Ok(state.settings_view())
 }
@@ -82,9 +113,7 @@ pub fn approval_decide(
     allowed: bool,
 ) -> Result<bool, String> {
     let found = state.decide_approval(&approval_id, allowed);
-    eprintln!(
-        "[drust-desktop] approval_decide {approval_id} allowed={allowed} found={found}"
-    );
+    eprintln!("[drust-desktop] approval_decide {approval_id} allowed={allowed} found={found}");
     Ok(found)
 }
 
@@ -105,9 +134,7 @@ pub fn question_answer(
         Reply::Answered(answer.unwrap_or_default())
     };
     let found = state.resolve_question(&question_id, reply);
-    eprintln!(
-        "[drust-desktop] question_answer {question_id} dismissed={dismissed} found={found}"
-    );
+    eprintln!("[drust-desktop] question_answer {question_id} dismissed={dismissed} found={found}");
     Ok(found)
 }
 

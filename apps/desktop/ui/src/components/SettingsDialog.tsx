@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import type { SettingsPatch, SettingsView, UsageSummary } from "../types";
+import type { SandboxLevel, SettingsPatch, SettingsView, UsageSummary } from "../types";
 
 export interface SettingsDialogProps {
   open: boolean;
@@ -31,6 +31,35 @@ const NOTE_MOCK =
 const NOTE_TAURI =
   "这里显示的是本轮实际生效的值（settings_get）；标了「环境变量」的来自进程环境，改配置文件不会覆盖它。";
 
+/* 沙箱下拉的选项：value 就是 Rust 侧存下的 wire 名称，risk 是选中时的风险说明。 */
+const SANDBOX_OPTIONS: ReadonlyArray<{ value: SandboxLevel; label: string; risk: string }> = [
+  { value: "read-only", label: "只读", risk: "工具只能读取文件，写入文件或改动系统都会被拒绝。" },
+  { value: "workspace-write", label: "工作区可写（推荐）", risk: "只能改动当前工作目录内的文件，目录之外保持只读。" },
+  { value: "danger-full-access", label: "完全访问", risk: "不再限制读写范围，被注入的命令可以改到磁盘任意位置，只在信任当前任务时使用。" },
+];
+
+/* Rust 侧可能送来旧版本不认识的字符串；兜底到默认级别。 */
+function normalizeSandbox(value: string | null | undefined): SandboxLevel {
+  for (const option of SANDBOX_OPTIONS) {
+    if (option.value === value) return option.value;
+  }
+  return "workspace-write";
+}
+
+function sandboxLabel(level: SandboxLevel): string {
+  for (const option of SANDBOX_OPTIONS) {
+    if (option.value === level) return option.label;
+  }
+  return "";
+}
+
+function sandboxRisk(level: SandboxLevel): string {
+  for (const option of SANDBOX_OPTIONS) {
+    if (option.value === level) return option.risk;
+  }
+  return "";
+}
+
 /* 设置弹窗：受控表单，open 时从 view 重置字段，保存时只发改动过的值。 */
 export function SettingsDialog(props: SettingsDialogProps) {
   const { open, view, usage, usageState, dark, onClose, onSave, onThemeChange } = props;
@@ -41,6 +70,8 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const [apiKey, setApiKey] = useState("");
   const [system, setSystem] = useState("");
   const [askShell, setAskShell] = useState(true);
+  const [sandbox, setSandbox] = useState<SandboxLevel>("workspace-write");
+  const [asyncAgents, setAsyncAgents] = useState(true);
 
   /* App 里 state.settings 可能是 null；声明按契约非空，运行时兜底。 */
   const shown: SettingsView | null = view;
@@ -62,6 +93,8 @@ export function SettingsDialog(props: SettingsDialogProps) {
       setSystem(text(current && current.system));
       setApiKey("");
       setAskShell(current ? current.askShell !== false : true);
+      setSandbox(normalizeSandbox(current && current.sandbox));
+      setAsyncAgents(current ? current.asyncAgents !== false : true);
       if (!dialog.open) dialog.showModal();
     } else if (dialog.open) {
       dialog.close();
@@ -75,6 +108,8 @@ export function SettingsDialog(props: SettingsDialogProps) {
     const prevModel = text(prev && prev.model);
     const prevSystem = text(prev && prev.system);
     const prevAskShell = prev ? prev.askShell !== false : true;
+    const prevSandbox = normalizeSandbox(prev && prev.sandbox);
+    const prevAsyncAgents = prev ? prev.asyncAgents !== false : true;
     const nextBaseUrl = text(baseUrl).trim();
     const nextModel = text(model).trim();
     const nextSystem = text(system).trim();
@@ -84,6 +119,8 @@ export function SettingsDialog(props: SettingsDialogProps) {
     if (nextSystem !== prevSystem) patch.system = nextSystem;
     if (apiKey) patch.apiKey = apiKey;
     if (askShell !== prevAskShell) patch.askShell = askShell;
+    if (sandbox !== prevSandbox) patch.sandbox = sandbox;
+    if (asyncAgents !== prevAsyncAgents) patch.asyncAgents = asyncAgents;
     onSave(patch);
   };
 
@@ -202,6 +239,36 @@ export function SettingsDialog(props: SettingsDialogProps) {
               <span>需要审批的工具（例如 shell）在窗口里询问后再执行</span>
             </label>
             <p className="settings-hint">关闭后这些工具会直接执行、不再询问；只在信任当前任务时关闭。</p>
+          </div>
+
+          <div className="settings-field">
+            <div className="settings-field-head">
+              <label className="settings-label" htmlFor="setSandboxSelect">文件与命令权限</label>
+              <span className="settings-value" id="setSandboxValue">{sandboxLabel(sandbox)}</span>
+            </div>
+            <select
+              className="settings-input"
+              id="setSandboxSelect"
+              value={sandbox}
+              onChange={(event) => setSandbox(normalizeSandbox(event.target.value))}
+            >
+              {SANDBOX_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>{option.label}</option>
+              ))}
+            </select>
+            <p className="settings-hint" id="setSandboxHint">{sandboxRisk(sandbox)}</p>
+          </div>
+
+          <div className="settings-field">
+            <div className="settings-field-head">
+              <span className="settings-label">异步委派</span>
+              <span className="settings-value" id="setAsyncAgentsValue">{asyncAgents ? "开启" : "关闭"}</span>
+            </div>
+            <label className="settings-check" id="setAsyncAgentsCheck" data-on={asyncAgents ? "true" : "false"}>
+              <input id="setAsyncAgentsInput" type="checkbox" checked={asyncAgents} onChange={(event) => setAsyncAgents(event.target.checked)} />
+              <span>spawn_agent 立刻返回，用 list_agents / wait_agent 跟进</span>
+            </label>
+            <p className="settings-hint">关闭后子 agent 只能同步跑完再返回，长任务会占住当前这一轮。</p>
           </div>
         </div>
 

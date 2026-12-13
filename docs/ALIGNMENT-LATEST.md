@@ -119,12 +119,28 @@ OpenAI/DeepSeek 的 prefix cache 每轮都 miss（DSH 专门把 cwd 做成 per-r
 1–4 可以并行派工；5 只由一个人做（会碰 headless/desktop/CLI 三条装配线）；
 6–8 等 5 落地后再做，否则装配线要改两次。
 
+## 4.1 本轮落地（A1–A8 全部完成）
+
+| 事项 | 落点 | 验证 |
+|---|---|---|
+| A1 `edit_file` | `crates/drust-tools-builtin/src/fs.rs`（唯一匹配，0/多次报错并回显行号，保留 CRLF） | tools-builtin 套件 |
+| A2 `ask_user_question` | 事件 `question.requested/answered` + `SessionState.pending_questions` + `questions` 投影（第 9 个）+ 工具 + `QuestionAsker` seam + 桌面弹框 | `crates/drust-agent/tests/question.rs`、e2e `question` 场景 |
+| A3 稳定系统提示 | `drust_prompt::render_runtime_context` → 每轮注入最新 user 消息（`context.rs::attach_runtime_context`），系统提示逐字节稳定 | `drust-prompt` 24 tests、`crates/drust-agent` 套装 |
+| A4 工具结果剪枝 | `drust_agent::prune_tool_results`（8192/4096/1024），压缩触发后、选区间前运行 | `crates/drust-agent` 套装 |
+| A5 运行时插件化 | `crates/drust-runtime`：`runtime-provider` → `runtime-tools` → `runtime-policy`，`runtime-prompt`；`assemble()` 用 kernel 拓扑装配 | `crates/drust-runtime/tests/assemble.rs`（14 tests） |
+| A6 持久 shell | `crates/drust-tools-builtin/src/persistent_shell.rs`（哨兵行、超时重置、沙箱下拒绝） | tools-builtin 74 tests |
+| A7 异步委派 | `crates/drust-team/src/runtime.rs`（spawn/wait/list/send/interrupt，按父会话缓存）；`--async-agents`；桌面默认开 | `crates/drust-team/tests/async_team.rs`（11 tests）、e2e `tools=19` |
+| A8 权限默认 | 桌面默认 `workspace-write{cwd}`；CLI 仍显式 `--sandbox` | 桌面 e2e 全场景 |
+
+额外修掉的两个缝：异步子代理的终态在 `wait_agent`/`list_agents` **观测时**补写 `task.state`（不再永远 running）；
+`drust-headless` 删掉了 tools-builtin/team/mcp/presets/prompt/sandbox-windows 的直接依赖（只剩 `drust-runtime` 一条装配路）。
+
 ## 5. 附：证据位置
 
-- 我们的装配入口：`crates/drust-headless/src/run.rs`（`build_agent` / `base_tools` / `extend_tools`）
+- 我们的装配入口：`crates/drust-runtime/src/plugin.rs`（四个插件）+ `crates/drust-headless/src/run.rs`（只剩入口职责）
 - 插件契约：`crates/drust-kernel/src/plugin.rs`；生命周期：`crates/drust-kernel/src/ctx.rs`；bundle：`crates/drust-kernel/src/bundle.rs`
-- 工具：`crates/drust-tools-builtin/src/lib.rs`（10 个）；执行器：`crates/drust-agent/src/executor.rs`
-- 事件：`crates/drust-session/src/event.rs`（30 种）；投影：`crates/drust-projection/src/builtin.rs`（8 个）
-- 提示词：`crates/drust-prompt/src/lib.rs` + `run.rs::default_system`
+- 工具：`crates/drust-tools-builtin/src/lib.rs`（14 个）；执行器：`crates/drust-agent/src/executor.rs`
+- 事件：`crates/drust-session/src/event.rs`（32 种，含 question.*）；投影：`crates/drust-projection/src/builtin.rs`（9 个）
+- 提示词：`crates/drust-prompt/src/lib.rs`（稳定段 + `render_runtime_context`）+ `crates/drust-runtime/src/prompt.rs`
 - DSH 侧证据（本次侦察）：`dsh-agent-loop/lib/index.js`、`dsh-tool-registry-ptc`、`dsh-compaction-tool-result-pruner`、
   `dsh-session-projection/README.md`、`cordis/src/fiber.ts`、`dsh-app-boot/README.md`（构建时已从 `app.asar` 解出，未入库）

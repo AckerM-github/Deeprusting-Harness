@@ -11,9 +11,11 @@
 //!
 //! A child started here outlives the tool call that started it. A tool may
 //! only emit effects during its own call, so the spawn records the initial
-//! `task.state` (status `running`) and nothing after that: the terminal state
-//! is reported in the text of the next `list_agents` or `wait_agent` call,
-//! never as a fabricated event. The child session log is the durable record.
+//! `task.state` (status `running`) and nothing after that. The first
+//! `list_agents` or `wait_agent` call that observes a terminal state records it
+//! as a `task.state` effect at *observation* time (each transition is reported
+//! once), so the parent log does not stay stuck on `running`. The child session
+//! log remains the durable record.
 //!
 //! # Follow-up messages
 //!
@@ -106,6 +108,10 @@ struct Slot {
     handle: AgentHandle,
     cancel: Arc<AtomicBool>,
     inbox: Option<mpsc::Sender<String>>,
+    /// One-line title recorded with the initial `task.state` effect.
+    title: String,
+    /// Whether a terminal `task.state` effect was already emitted for this row.
+    reported: bool,
 }
 
 impl TeamRuntime {
@@ -135,6 +141,7 @@ impl TeamRuntime {
         let (inbox, receiver) = mpsc::channel(INBOX_CAPACITY);
         let cancel = Arc::new(AtomicBool::new(false));
         let task_id = session_id.as_str().to_string();
+        let title = title_of(&spec.prompt);
         let name = {
             let mut inner = self.inner();
             inner.next_seq += 1;
@@ -153,6 +160,8 @@ impl TeamRuntime {
                 },
                 cancel: Arc::clone(&cancel),
                 inbox: Some(inbox),
+                title,
+                reported: false,
             });
             name
         };
@@ -304,6 +313,50 @@ impl TeamRuntime {
     /// Build every model-facing tool, in registration order.
     pub fn tools(self: &Arc<Self>) -> Vec<Arc<dyn Tool>> {
         ToolKind::ALL.iter().map(|kind| self.tool(*kind)).collect()
+    }
+
+    /// Record the terminal states this observation is the first to see.
+    ///
+    /// A background child outlives the call that spawned it, so its terminal
+    /// state can only be written while some later tool call is still open.
+    /// Returning the effects from `wait_agent` / `list_agents` keeps the log
+    /// honest: the event time is the observation time, and each transition is
+    /// reported exactly once.
+    fn observe_terminal(&self, handles: &[AgentHandle]) -> Vec<(String, Value)> {
+        let mut inner = self.inner();
+        let mut effects = Vec::new();
+        for handle in handles {
+            if handle.status == RunStatus::Running {
+                continue;
+            }
+            let Some(slot) = inner
+                .slots
+                .iter_mut()
+                .find(|slot| slot.handle.name == handle.name)
+            else {
+                continue;
+            };
+            if slot.reported {
+                continue;
+            }
+            slot.reported = true;
+            let detail = slot
+                .handle
+                .text
+                .as_deref()
+                .map(|text| summarize(text, 200))
+                .filter(|text| !text.is_empty());
+            effects.push((
+                "task.state".to_string(),
+                json!({
+                    "task_id": slot.handle.session_id.as_str(),
+                    "status": status_str(slot.handle.status),
+                    "title": slot.title,
+                    "detail": detail,
+                }),
+            ));
+        }
+        effects
     }
 
     /// Snapshot the named children, or all of them when `names` is empty.
@@ -610,12 +663,22 @@ impl RuntimeTool {
             .runtime
             .wait(&names, Some(Duration::from_millis(timeout_ms)))
             .await;
-        Ok(ToolOutcome::ok(format_handles(&handles)))
+        Ok(self.with_terminal_effects(ToolOutcome::ok(format_handles(&handles)), &handles))
     }
 
     /// `list_agents`: a snapshot, never a wait.
     fn list_agents(&self) -> ToolOutcome {
-        ToolOutcome::ok(format_handles(&self.runtime.list()))
+        let handles = self.runtime.list();
+        self.with_terminal_effects(ToolOutcome::ok(format_handles(&handles)), &handles)
+    }
+
+    /// Attach the `task.state` effects for terminal states seen for the first time.
+    fn with_terminal_effects(&self, outcome: ToolOutcome, handles: &[AgentHandle]) -> ToolOutcome {
+        let mut outcome = outcome;
+        for (kind, data) in self.runtime.observe_terminal(handles) {
+            outcome = outcome.with_effect(kind, data);
+        }
+        outcome
     }
 
     /// `send_message`: queue another user message for a running child.

@@ -550,7 +550,66 @@ async function scenarioSettings() {
     15000,
     200
   );
-  return { original, changed, savedModel: view.model, restored: restored.model, shotPath };
+  /* Sandbox level: it must round-trip through settings.json and the dialog. */
+  await ev(clickExpr('#settingsBtn'));
+  await waitFor('settings dialog for the sandbox', "!!(document.getElementById('settingsDialog') || {}).open", 5000, 100);
+  const originalSandbox = await ev("(document.getElementById('setSandboxSelect')||{}).value");
+  check(typeof originalSandbox === 'string' && originalSandbox.length > 0, 'the sandbox select must have a value');
+  const readOnly = 'read-only';
+  await ev(
+    '(function(){var select=document.getElementById("setSandboxSelect");' +
+      'if(!select) return "missing";' +
+      'select.value=' + JSON.stringify(readOnly) + ';' +
+      "select.dispatchEvent(new Event('change',{bubbles:true}));" +
+      'return select.value;})()'
+  );
+  await sleep(200);
+  await ev(clickExpr('#settingsSave'));
+  await waitFor('settings dialog to close after the sandbox change', "!(document.getElementById('settingsDialog') || {}).open", 10000, 100);
+  const sandboxView = await waitFor(
+    'settings_get to report the read-only sandbox',
+    "window.__TAURI__.core.invoke('settings_get').then(function(view){" +
+      "return view && view.sandbox === " + JSON.stringify(readOnly) +
+      " ? view : null;})",
+    15000,
+    200
+  );
+  check(sandboxView.sandbox === readOnly, 'settings_get must report the saved sandbox, got ' + sandboxView.sandbox);
+  check(typeof sandboxView.asyncAgents === 'boolean', 'settings_get must report asyncAgents as a boolean');
+  const storedSettings = JSON.parse(readFileSync(join(DATA_DIR, 'settings.json'), 'utf8'));
+  check(storedSettings.sandbox === readOnly, 'settings.json must persist the sandbox level');
+  /* Reopen: the dialog must echo what was saved. */
+  await ev(clickExpr('#settingsBtn'));
+  await waitFor('settings dialog to reopen for the sandbox echo', "!!(document.getElementById('settingsDialog') || {}).open", 5000, 100);
+  const echoed = await ev("(document.getElementById('setSandboxSelect')||{}).value");
+  check(echoed === readOnly, 'the dialog must echo the saved sandbox, got ' + echoed);
+  const asyncEchoed = await ev("(document.getElementById('setAsyncAgentsInput')||{}).checked");
+  check(typeof asyncEchoed === 'boolean', 'the async delegation checkbox must be present');
+  /* Restore. */
+  await ev(
+    '(function(){var select=document.getElementById("setSandboxSelect");' +
+      'if(!select) return "missing";' +
+      'select.value=' + JSON.stringify(originalSandbox) + ';' +
+      "select.dispatchEvent(new Event('change',{bubbles:true}));" +
+      'return select.value;})()'
+  );
+  await ev(clickExpr('#settingsSave'));
+  await waitFor('settings dialog to close after the sandbox restore', "!(document.getElementById('settingsDialog') || {}).open", 10000, 100);
+  const sandboxRestored = await waitFor(
+    'settings_get to report the original sandbox',
+    "window.__TAURI__.core.invoke('settings_get').then(function(view){" +
+      'return view && view.sandbox === ' + JSON.stringify(originalSandbox) + ' ? view : null;})',
+    15000,
+    200
+  );
+  return {
+    original,
+    changed,
+    savedModel: view.model,
+    restored: restored.model,
+    sandbox: { original: originalSandbox, saved: sandboxView.sandbox, echoed, asyncEchoed, restored: sandboxRestored.sandbox },
+    shotPath
+  };
 }
 
 /* ----------------------------------------------------------------- usage -- */

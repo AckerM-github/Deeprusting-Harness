@@ -10,7 +10,7 @@ use drust_headless::{CancelToken, CompactionPolicy, HeadlessConfig, OutputMode};
 
 use crate::approval::TauriApprover;
 use crate::question::{Reply, TauriAsker};
-use crate::settings::Settings;
+use crate::settings::{SandboxLevel, Settings};
 
 /// Everything a command needs, held for the life of the window.
 pub struct AppState {
@@ -28,7 +28,7 @@ impl AppState {
     pub fn new() -> Result<Self, String> {
         let data_dir = drust_headless::data_dir().map_err(|err| err.to_string())?;
         let settings = Settings::load(&data_dir);
-        let config = build_config(&data_dir, &settings, None, None);
+        let config = build_config(&data_dir, &settings, None, None)?;
         Ok(Self {
             data_dir,
             settings: Mutex::new(settings),
@@ -68,7 +68,7 @@ impl AppState {
     /// Replace the settings, persist them, and rebuild the configuration.
     pub fn update_settings(&self, settings: Settings) -> Result<(), String> {
         settings.save(&self.data_dir)?;
-        let config = build_config(&self.data_dir, &settings, self.approver(), self.asker());
+        let config = build_config(&self.data_dir, &settings, self.approver(), self.asker())?;
         if let Ok(mut slot) = self.config.lock() {
             *slot = config;
         }
@@ -89,18 +89,22 @@ impl AppState {
             *slot = Some(approver);
         }
         let settings = self.settings();
-        let config = build_config(&self.data_dir, &settings, Some(attached), self.asker());
-        if let Ok(mut slot) = self.config.lock() {
-            *slot = config;
+        match build_config(&self.data_dir, &settings, Some(attached), self.asker()) {
+            Ok(config) => {
+                if let Ok(mut slot) = self.config.lock() {
+                    *slot = config;
+                }
+            }
+            Err(err) => eprintln!("[drust-desktop] cannot rebuild the configuration: {err}"),
         }
     }
 
     /// The window approver, when one is attached.
     fn approver(&self) -> Option<Arc<dyn Approver>> {
-        self.approver
-            .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|approver| approver.clone() as Arc<dyn Approver>))
+        self.approver.lock().ok().and_then(|slot| {
+            slot.as_ref()
+                .map(|approver| approver.clone() as Arc<dyn Approver>)
+        })
     }
 
     /// 挂上窗口提问器，并按它重建配置。
@@ -112,18 +116,22 @@ impl AppState {
             *slot = Some(asker);
         }
         let settings = self.settings();
-        let config = build_config(&self.data_dir, &settings, self.approver(), Some(attached));
-        if let Ok(mut slot) = self.config.lock() {
-            *slot = config;
+        match build_config(&self.data_dir, &settings, self.approver(), Some(attached)) {
+            Ok(config) => {
+                if let Ok(mut slot) = self.config.lock() {
+                    *slot = config;
+                }
+            }
+            Err(err) => eprintln!("[drust-desktop] cannot rebuild the configuration: {err}"),
         }
     }
 
     /// 窗口提问器，挂上之后才有。
     fn asker(&self) -> Option<Arc<dyn QuestionAsker>> {
-        self.asker
-            .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|asker| asker.clone() as Arc<dyn QuestionAsker>))
+        self.asker.lock().ok().and_then(|slot| {
+            slot.as_ref()
+                .map(|asker| asker.clone() as Arc<dyn QuestionAsker>)
+        })
     }
 
     /// Resolve one pending confirmation. Returns whether the id was waiting.
@@ -141,7 +149,11 @@ impl AppState {
 
     /// 回答一个待处理的提问。返回该 id 是否还在等待。
     pub fn resolve_question(&self, question_id: &str, reply: Reply) -> bool {
-        let asker = self.asker.lock().ok().and_then(|slot| slot.as_ref().cloned());
+        let asker = self
+            .asker
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().cloned());
         match asker {
             Some(asker) => asker.resolve(question_id, reply),
             None => false,
@@ -184,8 +196,8 @@ fn build_config(
     settings: &Settings,
     approver: Option<Arc<dyn Approver>>,
     asker: Option<Arc<dyn QuestionAsker>>,
-) -> HeadlessConfig {
-    HeadlessConfig {
+) -> Result<HeadlessConfig, String> {
+    Ok(HeadlessConfig {
         data_dir: data_dir.to_path_buf(),
         model: settings
             .model
@@ -220,17 +232,34 @@ fn build_config(
         },
         subagents: true,
         // The window keeps a process alive across turns, so async delegation is
-        // actually usable here: spawn in one turn, wait/list in the next.
-        async_agents: true,
+        // actually usable here: spawn in one turn, wait/list in the next. The
+        // setting lets the user turn that off when it is not wanted.
+        async_agents: settings.async_agents,
         mcp: true,
         preset: None,
         approver: if settings.ask_shell { approver } else { None },
         asker,
-        // The window confines tool calls to the workspace by default, so a
-        // prompt-injected command cannot reach the rest of the disk. Reading and
-        // writing inside the current directory keeps working as before.
-        sandbox: drust_headless::SandboxMode::WorkspaceWrite {
-            root: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        // The sandbox level comes from the settings; `workspace-write` anchors
+        // at the process working directory so a prompt-injected command cannot
+        // reach the rest of the disk.
+        sandbox: sandbox_mode(settings)?,
+    })
+}
+
+/// Map the stored sandbox level to the runtime mode.
+///
+/// `workspace-write` needs a root, resolved once here; the other two levels map
+/// straight through. A working directory that cannot be resolved is an error
+/// rather than a silent fallback, so the window never runs less confined than
+/// the settings say.
+fn sandbox_mode(settings: &Settings) -> Result<drust_headless::SandboxMode, String> {
+    Ok(match settings.sandbox_level() {
+        SandboxLevel::ReadOnly => drust_headless::SandboxMode::ReadOnly,
+        SandboxLevel::WorkspaceWrite => drust_headless::SandboxMode::WorkspaceWrite {
+            root: std::env::current_dir().map_err(|err| {
+                format!("cannot resolve the working directory for the sandbox: {err}")
+            })?,
         },
-    }
+        SandboxLevel::DangerFullAccess => drust_headless::SandboxMode::DangerFullAccess,
+    })
 }

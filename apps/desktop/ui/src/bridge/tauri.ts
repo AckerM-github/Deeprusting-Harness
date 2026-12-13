@@ -136,7 +136,9 @@ export function createTauriBridge(invoke: TauriInvoke, Channel: ChannelCtor<unkn
       if (patch.apiKey !== undefined) args.apiKey = patch.apiKey;
       if (patch.system !== undefined) args.system = patch.system;
       if (patch.askShell !== undefined) args.askShell = patch.askShell;
-      return (await invoke("settings_set", args)) as SettingsView;
+      if (patch.sandbox !== undefined) args.sandbox = patch.sandbox;
+      if (patch.asyncAgents !== undefined) args.asyncAgents = patch.asyncAgents;
+      return (await invoke("settings_set", { patch: args })) as SettingsView;
     },
 
     async decideApproval(approvalId: string, allowed: boolean): Promise<boolean> {
