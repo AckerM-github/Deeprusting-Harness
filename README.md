@@ -145,12 +145,12 @@ cargo build --offline          # 独立 workspace，不参与根 workspace 的�
   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=9222'
   Start-Process .\target\debug\drust-desktop.exe
   node e2e.mjs "列一下当前目录" apps/desktop/e2e
-# 十一个场景一起跑（假 provider 就够，不需要真模型）：
-  node e2e.mjs --scenario normal,approval,abort,rename,search,settings,usage,tasks,team,question,workspace
+# 十三个场景一起跑（假 provider 就够，不需要真模型）：
+  node e2e.mjs --scenario normal,approval,abort,rename,search,settings,usage,tasks,team,question,workspace,delete,parallel
   ```
 
   `e2e.mjs` 用 `Runtime.evaluate` 填输入框、点发送、轮询状态，再用 `Page.captureScreenshot`
-把十一个场景（normal/approval/abort/rename/search/settings/usage/tasks/team/question/workspace）的截图写进
+把十三个场景（normal/approval/abort/rename/search/settings/usage/tasks/team/question/workspace/delete/parallel）的截图写进
   `apps/desktop/shots/`，最后打印一段 JSON（每步的 title/model/status/tokens 与 JS 侧 error）。
 - mock 分支也有端到端：`npm run preview` 后在 `apps/desktop` 跑 `node mock-e2e.mjs`，它用 Edge
   headless + CDP 打开 `?mock=chat`，真发一轮、开设置、读插件页与计划任务，断言没有 JS 错误。

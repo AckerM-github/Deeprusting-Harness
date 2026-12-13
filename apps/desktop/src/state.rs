@@ -1,27 +1,28 @@
-//! 进程级状态：设置、provider 配置，以及当前唯一在跑的那个 turn。
+//! 进程级状态：设置、数据目录、会话槽登记表与计划任务。
 //!
 //! 由 Tauri 托管、所有命令共享；锁只保护短小的读写，不跨 await 持有。
-//! 这里只保存内存态并组装配置，业务逻辑仍在各 crate 中。
+//! 每个 turn 的配置在提交时冻结进它自己的槽，运行中改设置不影响已经在跑的那一轮。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use drust_agent::{Approver, QuestionAsker};
-use drust_headless::{CancelToken, CompactionPolicy, HeadlessConfig, OutputMode};
+use drust_headless::{CompactionPolicy, HeadlessConfig, OutputMode};
 
-use crate::approval::TauriApprover;
-use crate::question::{Reply, TauriAsker};
+use crate::approval::{SessionApprover, TauriApprover};
+use crate::question::{Reply, SessionAsker, TauriAsker};
 use crate::schedule::ScheduleHost;
 use crate::settings::{SandboxLevel, Settings};
+use crate::slots::{SessionRegistry, MAX_CONCURRENT_TURNS};
 
 /// 命令所需的一切，在整个窗口生命周期内持有。
 pub struct AppState {
     data_dir: PathBuf,
     settings: Mutex<Settings>,
+    /// 只给设置视图用的基础配置（不含会话级审批器/提问器）。
     config: Mutex<HeadlessConfig>,
-    cancel: Mutex<CancelToken>,
-    running: AtomicBool,
+    /// 全部会话槽；turn 的启动、停止与状态查询都从这里路由。
+    sessions: SessionRegistry,
     approver: Mutex<Option<Arc<TauriApprover>>>,
     asker: Mutex<Option<Arc<TauriAsker>>>,
     schedules: ScheduleHost,
@@ -35,11 +36,10 @@ impl AppState {
         let config = build_config(&data_dir, &settings, None, None)?;
         Ok(Self {
             schedules: ScheduleHost::new(&data_dir),
+            sessions: SessionRegistry::new(MAX_CONCURRENT_TURNS),
             data_dir,
             settings: Mutex::new(settings),
             config: Mutex::new(config),
-            cancel: Mutex::new(CancelToken::new()),
-            running: AtomicBool::new(false),
             approver: Mutex::new(None),
             asker: Mutex::new(None),
         })
@@ -48,6 +48,11 @@ impl AppState {
     /// 数据根目录。
     pub fn data_dir(&self) -> &PathBuf {
         &self.data_dir
+    }
+
+    /// 会话槽登记表。
+    pub fn sessions(&self) -> &SessionRegistry {
+        &self.sessions
     }
 
     /// 计划任务表及其 ticker。
@@ -80,15 +85,35 @@ impl AppState {
         settings.view(&self.data_dir, config.as_ref())
     }
 
-    /// 为一次 turn 复制一份 provider 配置。
+    /// 基础配置（不含会话级审批/提问器），只用于设置视图与兼容旧调用点。
     pub fn config(&self) -> Option<HeadlessConfig> {
         self.config.lock().ok().map(|config| config.clone())
     }
 
-    /// 替换设置、持久化，并重建配置。
+    /// 为某个会话冻结一份提交用的配置：审批与提问都会带上会话 id 与标题。
+    pub fn turn_config(
+        &self,
+        session: &str,
+        title: Option<&str>,
+    ) -> Result<HeadlessConfig, String> {
+        let approver = self.approver_handle().map(|inner| {
+            Arc::new(SessionApprover::new(
+                inner,
+                session,
+                title.map(str::to_string),
+            )) as Arc<dyn Approver>
+        });
+        let asker = self.asker_handle().map(|inner| {
+            Arc::new(SessionAsker::new(inner, session, title.map(str::to_string)))
+                as Arc<dyn QuestionAsker>
+        });
+        build_config(&self.data_dir, &self.settings(), approver, asker)
+    }
+
+    /// 替换设置、持久化，并重建基础配置。
     pub fn update_settings(&self, settings: Settings) -> Result<(), String> {
         settings.save(&self.data_dir)?;
-        let config = build_config(&self.data_dir, &settings, self.approver(), self.asker())?;
+        let config = build_config(&self.data_dir, &settings, None, None)?;
         if let Ok(mut slot) = self.config.lock() {
             *slot = config;
         }
@@ -98,120 +123,51 @@ impl AppState {
         Ok(())
     }
 
-    /// 挂上窗口审批器，并围绕它重建配置。
+    /// 挂上窗口审批器。
     ///
-    /// 只在 Tauri setup 钩子里调用一次：句柄要等 builder 启动后才存在，而窗口不能持有
-    /// 一份“审批模式期望审批器、实际却没有”的配置。
+    /// 只在 Tauri setup 钩子里调用一次：句柄要等 builder 启动后才存在。
     pub fn set_approver(&self, approver: Arc<TauriApprover>) {
-        let attached: Arc<dyn Approver> = approver.clone();
         if let Ok(mut slot) = self.approver.lock() {
             *slot = Some(approver);
         }
-        let settings = self.settings();
-        match build_config(&self.data_dir, &settings, Some(attached), self.asker()) {
-            Ok(config) => {
-                if let Ok(mut slot) = self.config.lock() {
-                    *slot = config;
-                }
-            }
-            Err(err) => eprintln!("[drust-desktop] cannot rebuild the configuration: {err}"),
-        }
     }
 
-    /// 来自窗口的审批器（挂上之后才有）。
-    fn approver(&self) -> Option<Arc<dyn Approver>> {
-        self.approver.lock().ok().and_then(|slot| {
-            slot.as_ref()
-                .map(|approver| approver.clone() as Arc<dyn Approver>)
-        })
+    /// 来自窗口的审批器句柄（挂上之后才有）。
+    fn approver_handle(&self) -> Option<Arc<TauriApprover>> {
+        self.approver.lock().ok().and_then(|slot| slot.clone())
     }
 
-    /// 挂上窗口提问器，并按它重建配置。
-    ///
-    /// 与 set_approver 同理：只在 Tauri setup 里调用一次，配置和真实能力必须同步。
+    /// 挂上窗口提问器。
     pub fn set_asker(&self, asker: Arc<TauriAsker>) {
-        let attached: Arc<dyn QuestionAsker> = asker.clone();
         if let Ok(mut slot) = self.asker.lock() {
             *slot = Some(asker);
         }
-        let settings = self.settings();
-        match build_config(&self.data_dir, &settings, self.approver(), Some(attached)) {
-            Ok(config) => {
-                if let Ok(mut slot) = self.config.lock() {
-                    *slot = config;
-                }
-            }
-            Err(err) => eprintln!("[drust-desktop] cannot rebuild the configuration: {err}"),
-        }
     }
 
-    /// 窗口提问器，挂上之后才有。
-    fn asker(&self) -> Option<Arc<dyn QuestionAsker>> {
-        self.asker.lock().ok().and_then(|slot| {
-            slot.as_ref()
-                .map(|asker| asker.clone() as Arc<dyn QuestionAsker>)
-        })
+    /// 窗口提问器句柄（挂上之后才有）。
+    fn asker_handle(&self) -> Option<Arc<TauriAsker>> {
+        self.asker.lock().ok().and_then(|slot| slot.clone())
     }
 
-    /// 结束一个待处理的确认请求，返回该 id 是否仍在等待。
-    pub fn decide_approval(&self, approval_id: &str, allowed: bool) -> bool {
-        let approver = self
-            .approver
-            .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().cloned());
-        match approver {
-            Some(approver) => approver.resolve(approval_id, allowed),
+    /// 结束某个会话里的待处理确认请求，返回该 id 是否仍在等待。
+    pub fn decide_approval(&self, session: &str, approval_id: &str, allowed: bool) -> bool {
+        match self.approver_handle() {
+            Some(approver) => approver.resolve(session, approval_id, allowed),
             None => false,
         }
     }
 
-    /// 回答一个待处理的提问。返回该 id 是否还在等待。
-    pub fn resolve_question(&self, question_id: &str, reply: Reply) -> bool {
-        let asker = self
-            .asker
-            .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().cloned());
-        match asker {
-            Some(asker) => asker.resolve(question_id, reply),
+    /// 回答某个会话里的提问。返回该 id 是否还在等待。
+    pub fn resolve_question(&self, session: &str, question_id: &str, reply: Reply) -> bool {
+        match self.asker_handle() {
+            Some(asker) => asker.resolve(session, question_id, reply),
             None => false,
         }
-    }
-
-    /// 占用唯一运行中 turn 的槽位。
-    pub fn begin_turn(&self) -> bool {
-        !self.running.swap(true, Ordering::SeqCst)
-    }
-
-    /// 释放运行中 turn 的槽位。
-    pub fn end_turn(&self) {
-        self.running.store(false, Ordering::SeqCst);
-    }
-
-    /// 是否有 turn 正在运行。
-    pub fn is_running(&self) -> bool {
-        self.running.load(Ordering::SeqCst)
-    }
-
-    /// 把停止按钮指向一个即将开始的 turn。
-    pub fn set_cancel(&self, token: CancelToken) {
-        if let Ok(mut slot) = self.cancel.lock() {
-            *slot = token;
-        }
-    }
-
-    /// 请求正在运行的 turn 停止，返回是否附着过 turn。
-    pub fn abort(&self) -> bool {
-        self.cancel
-            .lock()
-            .map(|token| token.cancel())
-            .unwrap_or(false)
     }
 }
 
-// 由设置、环境变量与已挂上的审批/提问器，拼出这一 turn 使用的 HeadlessConfig。
-fn build_config(
+// 由设置、环境变量与本次会话的审批/提问器，拼出这一 turn 使用的 HeadlessConfig。
+pub(crate) fn build_config(
     data_dir: &std::path::Path,
     settings: &Settings,
     approver: Option<Arc<dyn Approver>>,
@@ -249,40 +205,34 @@ fn build_config(
             target_tokens: None,
         }),
         // 给会话命名会在其首次运行后花一次小模型调用，而这正是侧边栏显示标题、
-        // 而不是派生首行的原因。
-        // 用户可以在设置里关掉这次额外请求；关掉后侧边栏改用首条用户消息推导标题。
+        // 而不是派生首行的原因。用户可以在设置里关掉这次额外请求。
         auto_title: settings.auto_title,
-        // 挂上窗口的确认对话框后，需要审批的工具都以它为准。没有对话框时（运行中的应用
-        // 不会出现，但测试里可能）headless 默认保持 Allow。
+        // 挂上窗口的确认对话框后，需要审批的工具都以它为准；没有对话框时默认 Allow。
         approval: if settings.ask_shell {
             drust_headless::ApprovalMode::Ask
         } else {
             drust_headless::ApprovalMode::Allow
         },
         subagents: true,
-        // 窗口让进程跨 turn 存活，所以异步委托在这里真正可用：一个 turn 派生、
-        // 下一个 turn wait/list。用户不想要时可以用设置关掉。
+        // 窗口让进程跨 turn 存活，所以异步委托在这里真正可用。
         async_agents: settings.async_agents,
         mcp: true,
         preset: None,
         approver: if settings.ask_shell { approver } else { None },
         asker,
-        // 沙箱级别来自设置；`workspace-write` 锚定在进程工作目录，因此被注入的命令
-        // 碰不到磁盘的其余部分。
+        // 沙箱级别来自设置；`workspace-write` 锚定在进程工作目录。
         sandbox: sandbox_mode(settings)?,
-        // plan 模式是 loop 上的按会话标志；窗口允许用户从设置对话框以该模式开新会话。
+        // plan 模式是 loop 上的按会话标志。
         plan_mode: settings.plan_mode,
-        // 每个 turn 只跑一轮：goal 驱动的续跑是 CLI 的能力，窗口保持 turn 显式
-        // （用户可自行再发一条）。
+        // 每个 turn 只跑一轮：goal 驱动的续跑是 CLI 的能力。
         goal_rounds: 1,
-        // 价格取内置表；窗口还没有按模型编辑价格的界面，未知模型直接把运行记为未定价。
+        // 价格取内置表；窗口还没有按模型编辑价格的界面。
         price_input: None,
         price_output: None,
         // 窗口正是值得展示 diff 卡片的地方，所以保留按 turn 的工作区快照。
         workspace_diff: true,
         ptc: false,
-        // 窗口暂不挂工具调用策略钩子：钩子是宿主注入的扩展点，桌面没有对应设置项，
-        // 先留空，需要时再从这里传入。
+        // 窗口暂不挂工具调用策略钩子：钩子是宿主注入的扩展点，桌面没有对应设置项。
         event_bus: None,
     })
 }

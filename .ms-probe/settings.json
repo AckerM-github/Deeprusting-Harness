@@ -1,0 +1,1 @@
+{"baseUrl":"http://127.0.0.1:8124/v1","model":"fake-chat-e2e","askShell":true,"sandbox":"workspace-write","asyncAgents":true,"autoTitle":true}

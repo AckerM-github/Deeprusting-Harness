@@ -1,0 +1,5 @@
+{"kind":"run_started","provider":"deepseek","model":"fake-chat-e2e"}
+{"kind":"model_call","step":1,"duration_ms":3646,"input_tokens":41,"output_tokens":12,"finish_reason":"tool_calls","request_hash":"7097f58b473efc9ae31d320f603b243c097e992714bc04cc5af1661eb5f6daa2"}
+{"kind":"tool_call","call_id":"call_c6233081bdcf44e8","name":"list_dir","duration_ms":2,"is_error":false,"args_hash":"4ae486c3a48f8dc732af672b138b438a1d96960304cc334d46bbc2687d169cbb"}
+{"kind":"model_call","step":2,"duration_ms":3637,"input_tokens":58,"output_tokens":24,"finish_reason":"stop","request_hash":"de7c90de35c806a16e78d8a3f5360a79ec9a3da198e5e391530afff6df049d3f"}
+{"kind":"run_finished","status":"completed","wall_ms":7352}

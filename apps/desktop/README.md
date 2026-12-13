@@ -33,16 +33,16 @@ cargo clippy --offline --all-targets -- -D warnings
 `DRUST_BASE_URL` / `DRUST_MODEL` / `DRUST_API_KEY` 优先于设置文件：`settings_get` 回的是
 **本轮实际生效的值**，来自环境的那几行带「环境变量」标记；在弹窗里保存不会覆盖环境。
 
-## Tauri 命令（共 22 个，均返回 `Result<_, String>`）
+## Tauri 命令（共 26 个，均返回 `Result<_, String>`）
 
 | 分组 | 命令 |
 |---|---|
 | 设置 | `settings_get` / `settings_set` |
 | 会话 | `session_list` / `session_load` / `session_delete` / `session_rename` |
-| 回合 | `turn_submit`（经 `Channel` 流式回推）/ `turn_abort` / `turn_status` |
+| 回合 | `turn_submit`（经 `Channel` 流式回推）/ `turn_abort` / `turn_status` / `turn_running`（多会话运行中列表） |
 | 交互 | `approval_decide` / `question_answer` |
-| 查询 | `usage_summary` / `session_search` |
-| 计划任务 | `schedule_list` / `schedule_create` / `schedule_toggle` / `schedule_delete` |
+| 查询 | `usage_summary` / `session_search` / `workspace_diff`（点开工作区改动时按需取补丁） |
+| 计划任务 | `schedule_list` / `schedule_create` / `schedule_toggle` / `schedule_delete` / `schedule_update` / `schedule_cancel` |
 | 插件 | `plugins_get` / `plugins_set`（读预设清单、写用户层 `plugins.toml`） |
 | 窗口 | `window_control` / `window_is_maximized` / `window_start_drag` |
 
@@ -210,8 +210,8 @@ node e2e.mjs
 node e2e.mjs --scenario normal,abort --out D:/tmp/shots
 ```
 
-默认十一场景：`normal`、`approval`、`abort`、`rename`、`search`、`settings`、`usage`、`tasks`、
-`team`、`question`、`workspace`。`delete` 要显式指定（它会把刚建的会话删掉）。几条值得知道的断言：
+默认十三个场景：`normal`、`approval`、`abort`、`rename`、`search`、`settings`、`usage`、`tasks`、
+`team`、`question`、`workspace`、`delete`、`parallel`。几条值得知道的断言：
 
 * `approval` 等到 `#approvalDialog.open`（`shell` 调用）截图，然后**拒绝**，要求本轮仍然正常结束且
   拒绝记录落盘。
@@ -225,6 +225,10 @@ node e2e.mjs --scenario normal,abort --out D:/tmp/shots
 * `usage` 等设置弹窗里的累计用量块。
 * `tasks` 用 `todo_write` 造出三条待办，打开 `#taskPanel[data-open="true"]`，要求三种状态都在。
 * `team` 走真实 `team` 工具，要求检查器出现两个子智能体行，并点开其中一个子会话。
+* `parallel` 点两次「新会话」，在第一个 turn 还在跑时提交第二个，要求检查器运行中列表同时出现两行、
+  侧栏有运行脉冲，最后两个会话都落盘、状态点回到空闲。
+* `workspace` 先开新会话（工作区快照的根是会话创建时的 cwd），让假 provider 调 `write_file`，
+  再点开「工作区改动」里的未跟踪文件，要求 `git diff --no-index` 兜底的补丁渲染出来。
 
 截图写到 `--out`（默认 `apps/desktop/shots`）：`e2e-normal.png`、`e2e-approval.png`、
 `e2e-approval-deny.png`、`e2e-d1-abort.png`、`e2e-d3-rename.png`、`e2e-l3-search.png`、

@@ -76,18 +76,29 @@ function chooseTool(messages, tools) {
       break;
     }
   }
-  const pick = /团队|team/i.test(text)
+  /* 桌面的 RuntimeContext 会在用户文字前加 cwd/时间两行；cwd 本身可能含
+   * "workspace"（本仓库就在 D:\\dshworkspace 旁边跑），所以匹配前先剥掉这两行，
+   * 否则工作区分支会抢走本该走 shell 的提示词。 */
+  const focus = text
+    .split('\n')
+    .filter((line) => !/^(Current working directory|Local time):/.test(line))
+    .join('\n');
+  const pick = /团队|team/i.test(focus)
     ? { name: 'team', args: TEAM_ARGS }
-    : /改文件|工作区|workspace/i.test(text)
-        ? { name: 'write_file', args: EDIT_ARGS }
-    : /任务清单|todo/i.test(text)
-      ? { name: 'todo_write', args: TODO_ARGS }
-      : /提问|问题|question/i.test(text)
-        ? { name: 'ask_user_question', args: QUESTION_ARGS }
-        : /审批|命令|shell/i.test(text)
-          ? { name: 'shell', args: SHELL_ARGS }
-          : { name: 'list_dir', args: { path: '.' } };
-  if (offered.has(pick.name)) return pick;
+    : /改文件|工作区|workspace/i.test(focus)
+      ? { name: 'write_file', args: EDIT_ARGS }
+      : /任务清单|todo/i.test(focus)
+        ? { name: 'todo_write', args: TODO_ARGS }
+        : /提问|问题|question/i.test(focus)
+          ? { name: 'ask_user_question', args: QUESTION_ARGS }
+          : /审批|命令|shell/i.test(focus)
+            ? { name: 'shell', args: SHELL_ARGS }
+            : { name: 'list_dir', args: { path: '.' } };
+  if (offered.has(pick.name)) {
+    log('pick ' + pick.name);
+    return pick;
+  }
+  log('pick list_dir (fallback; wanted ' + pick.name + ')');
   return { name: 'list_dir', args: { path: '.' } };
 }
 

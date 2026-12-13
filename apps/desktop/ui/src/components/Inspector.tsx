@@ -12,7 +12,7 @@ import {
   projectionWorkspace,
   shortSessionId,
 } from "../lib/projections";
-import type { ToolState, TurnStatus } from "../types";
+import type { RunInfo, ToolState, TurnStatus } from "../types";
 
 /** 检查器入参；所有字段都是 App 已算好的展示值。 */
 export interface InspectorProps {
@@ -36,6 +36,8 @@ export interface InspectorProps {
   status: TurnStatus;
   /** 当前会话消息条数。 */
   messages: number;
+  /** 正在跑的轮次（含后台会话），由 App 每秒轮询 turn_running 得到。 */
+  runs: RunInfo[];
   /** 工具调用总次数。 */
   tools: number;
   /** 累计输入 token（本轮上下文）。 */
@@ -67,7 +69,7 @@ const STATUS_TEXT: Record<TurnStatus, string> = {
 };
 
 /** 可折叠小节的 id，与 sections 状态一一对应。 */
-type SectionId = "env" | "session" | "subagents" | "files" | "jobs";
+type SectionId = "env" | "session" | "subagents" | "files" | "runs" | "jobs";
 
 /** git 文件状态 → 中文；未知状态原样展示。 */
 const FILE_STATUS_LABEL: Record<string, string> = {
@@ -202,6 +204,7 @@ export function Inspector({
   askShell,
   status,
   messages,
+  runs,
   tools,
   inputTokens,
   outputTokens,
@@ -219,6 +222,7 @@ export function Inspector({
     subagents: true,
     jobs: true,
     files: true,
+    runs: true,
   });
   const toggle = (id: SectionId) => setSections((current) => ({ ...current, [id]: !current[id] }));
 
@@ -230,8 +234,9 @@ export function Inspector({
   const hasSubagents = subagents.length > 0;
   const workspace = projectionWorkspace(projections);
   const hasWorkspace = workspace.files.length > 0;
+  const hasRuns = runs.length > 0;
   const hasJobs = runningTools.length > 0 || recentTools.length > 0;
-  const visible = open && (hasEnv || hasSession || hasSubagents || hasWorkspace || hasJobs);
+  const visible = open && (hasEnv || hasSession || hasSubagents || hasWorkspace || hasRuns || hasJobs);
 
   /* 把最终可见性回抛给 App（依赖 visible，避免每帧都通知）。 */
   useEffect(() => {
@@ -350,6 +355,24 @@ export function Inspector({
             <p className="inspector-file-total">
               {"合计 +" + workspace.additions + " / −" + workspace.deletions}
             </p>
+          </Section>
+        ) : null}
+
+        {hasRuns ? (
+          <Section id="inspectRuns" title="运行中" count={runs.length} open={sections.runs} onToggle={() => toggle("runs")}>
+            <ul className="inspector-tasks" id="inspectRunsList">
+              {runs.map((run) => (
+                <li className="inspector-task" key={run.sessionId + "·" + (run.runId || "")} data-state="running">
+                  <span className="spinner" aria-hidden="true" />
+                  <span className="inspector-task-name" title={run.title || run.sessionId}>
+                    {run.title?.trim() || shortSessionId(run.sessionId)}
+                  </span>
+                  <span className="inspector-task-meta">
+                    {(run.kind === "schedule" ? "schedule" : "user") + (run.runId ? " · " + shortSessionId(run.runId) : "")}
+                  </span>
+                </li>
+              ))}
+            </ul>
           </Section>
         ) : null}
 

@@ -585,7 +585,7 @@ applied/skipped/failed（`PluginReport`），运行时行没有 schema。桌面 
 但渲染层把 `repair == true` 且原因是中止的卡片画成中性的「已停止」而不是红色失败；
 `UiMessage` 因此带一个 `repair` 标志，判断在投影侧、不在日志侧。
 
-+### 2.36 审查修复轮（REVIEW-B1-B10）
+### 2.36 审查修复轮（REVIEW-B1-B10）
 
 `docs/REVIEW-B1-B10.md` 对 B1–B10 逐条复核后，把「代码写了但真实路径没接上」的地方补齐：
 
@@ -615,6 +615,27 @@ applied/skipped/failed（`PluginReport`），运行时行没有 schema。桌面 
 偏离与取舍：`model.selected` 只记 provider kind 与模型名，base_url 属部署细节不落盘（事件注释里写明）；
 事件总线按配置注入而不是做成 kernel 插件（生命周期与 RunHook 一样是每次装配一份，做成服务反而要处理失效）。
 
+### 2.37 桌面多会话：每会话一个运行槽
+
+引擎本来就是「一轮 = 独立 runtime + 独立 writer + 独立取消令牌」，但桌面外壳曾把这些压成
+进程级单例（`running: AtomicBool` + 一个 `cancel`），于是第二个 `turn_submit` 只能报错。
+现在 `apps/desktop/src/slots.rs` 把它们按会话拆开：
+
+- `SessionSlot`：会话 id、提交时冻结的 `HeadlessConfig`、`CancelToken`、`running`（CAS 抢占）、
+  标题/起点/来源。同一会话第二次提交报 `Busy`；不同会话互不影响。
+- `SessionRegistry`：`slot_for` 取或建槽、`begin/end` 抢放、`rekey`（草稿键 → 真实 id）、
+  `remove`（删会话前先取消）、`abort_any`、`running()`、`sweep_idle`。上限 `MAX_CONCURRENT_TURNS = 4`，
+  到上限直接拒绝（`TooManyRuns`）而不是排队——排队会让「窗口里在跑什么」无法解释。
+  空闲槽 30 分钟或超过 20 个会被清掉。
+- 事件两条通道：提交它的 IPC 调用仍从 `Channel` 收；同时 `app.emit("turn-event", {sessionId,event})`，
+  后台会话不依赖那次调用也能被看见。两条路径共用 `TurnEventEnvelope`，JSON 完全一致。
+- 审批与提问按 `(session, approval_id)` / `(session, question_id)` 路由，payload 带会话 id 与标题；
+  `SessionApprover` / `SessionAsker` 在提交时把会话信息包进该轮配置。
+- 计划任务也走登记表：ticker 到点先占槽（`SlotKind::Schedule`），到上限记失败留痕（`skipped`），
+  成功后 rekey 到真实会话。退出时 `abort_all()` 再停 ticker。
+
+界面侧（P2）把 `turn-event` 当主路径：按会话归位状态、侧栏显示运行脉冲、检查器「运行中」列出每个
+在跑的会话、审批/提问对话框标注来自哪个会话。
 ## 3. 事件与关联
 
 - envelope：`seq / ts / run_id? / turn_id? / step_id? / trace_id?` + `type` + `data`。

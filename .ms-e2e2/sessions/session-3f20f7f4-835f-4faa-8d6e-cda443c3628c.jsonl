@@ -1,0 +1,2 @@
+{"type":"session","schema":1,"id":"session-3f20f7f4-835f-4faa-8d6e-cda443c3628c","created_at":1797167865159,"cwd":"D:\\Code\\deeprusting","preset":"standard","parent_id":null,"origin":"headless","delegation_depth":0}
+{"seq":1,"ts":1797167865167,"type":"model.selected","data":{"provider":"deepseek","model":"fake-chat-e2e"}}

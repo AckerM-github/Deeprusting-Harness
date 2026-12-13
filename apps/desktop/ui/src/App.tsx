@@ -6,7 +6,15 @@
  */
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { createBridge } from "./bridge";
-import { estimateTokens, initialState, reduce } from "./store";
+import { estimateTokens, initialState, reduce, toMillis } from "./store";
+import {
+  backgroundFinishedToast,
+  isSessionRunning,
+  mergeLiveView,
+  runTitle,
+  runningSessionIds,
+  viewFromLoad,
+} from "./lib/sessions";
 import type {
   ApprovalRequestPayload,
   ErrorBar,
@@ -14,13 +22,16 @@ import type {
   PluginPatch,
   QuestionAnswerPayload,
   QuestionAsked,
+  RunInfo,
   SessionLoad,
+  SessionRef,
   ScheduleEntry,
   ScheduleInput,
   SessionSummary,
+  SessionView,
   SettingsPatch,
   ToolState,
-  TurnEvent,
+  TurnEventEnvelope,
   TurnStatus,
   UsageSummary,
 } from "./types";
@@ -124,6 +135,8 @@ export default function App() {
   const [inspectorVisible, setInspectorVisible] = useState(false);
   const [approval, setApproval] = useState<ApprovalRequestPayload | null>(null);
   const [question, setQuestion] = useState<QuestionAsked | null>(null);
+  /* 正在跑的轮次（含后台会话）：侧栏运行指示与检查器「运行中」一节共用。 */
+  const [runs, setRuns] = useState<RunInfo[]>([]);
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -221,6 +234,22 @@ export default function App() {
   const openSession = useCallback(
     (sessionId: string | null, opts?: { silent?: boolean }) => {
       if (!sessionId) return Promise.resolve<SessionLoad | null>(null);
+      const known = stateRef.current.views[sessionId];
+      /* 内存里已有该会话视图（可能正在后台跑）：直接切过去，避免 sessionLoad 丢掉流式内容。 */
+      if (known && known.loaded) {
+        const summary = stateRef.current.sessions.find((item) => item.id === sessionId);
+        const session: SessionRef = {
+          id: sessionId,
+          title: summary ? summary.title : null,
+          cwd: (summary && summary.cwd) || "",
+          createdAt: toMillis(summary ? summary.createdAt : 0),
+          lastSeq: summary ? summary.lastSeq : 0,
+          draft: false,
+        };
+        dispatch({ type: "session/select", session, view: known });
+        window.setTimeout(scrollToBottom, 0);
+        return Promise.resolve<SessionLoad | null>(null);
+      }
       return bridge
         .sessionLoad(sessionId)
         .then((load) => {
@@ -228,7 +257,19 @@ export default function App() {
             if (!opts?.silent) showToast("会话不存在或已损坏", "error");
             return null;
           }
-          dispatch({ type: "session/select", sessionId: load.id, load });
+          const previous = stateRef.current.views[sessionId];
+          /* 磁盘视图只当底稿；内存里还在跑的那一轮要用 live 视图覆盖，否则切回来会少一段流式内容。 */
+          const view: SessionView =
+            previous && isSessionRunning(previous) ? mergeLiveView(viewFromLoad(load), previous) : viewFromLoad(load);
+          const session: SessionRef = {
+            id: load.id,
+            title: load.title,
+            cwd: load.cwd || "",
+            createdAt: toMillis(load.createdAt),
+            lastSeq: load.lastSeq || 0,
+            draft: false,
+          };
+          dispatch({ type: "session/select", session, view });
           window.setTimeout(scrollToBottom, 0);
           return load;
         })
@@ -240,12 +281,8 @@ export default function App() {
     [bridge, scrollToBottom, showToast],
   );
 
-  /** 新建草稿会话；本轮运行中不允许新建，避免 turn 归属错乱。 */
+  /** 新建草稿会话；会话之间互不影响，所以运行时也能开新会话继续发。 */
   const newSession = useCallback(() => {
-    if (stateRef.current.run) {
-      showToast("本轮还在运行，先停止再新建会话", "warn");
-      return Promise.resolve<SessionSummary | null>(null);
-    }
     return bridge
       .newSession()
       .then((session) => {
@@ -277,6 +314,19 @@ export default function App() {
       .catch(() => {
         /* 刷新失败绝不能打断正在进行的对话。 */
       });
+  }, [bridge]);
+
+  /** 拉取正在跑的轮次列表；失败只忽略（指示器缺失不该打断对话）。 */
+  const refreshRuns = useCallback(() => {
+    return bridge
+      .turnRunning()
+      .then((list) => {
+        const entries = Array.isArray(list) ? list : [];
+        setRuns(entries);
+        /* 对账为空但视图还写着 running（并行轮次收尾的事件顺序问题）时收回 idle。 */
+        if (entries.length === 0) dispatch({ type: "run/settle" });
+      })
+      .catch(() => {});
   }, [bridge]);
 
   /* ------------------------------------------------------------- 搜索 -- */
@@ -354,7 +404,14 @@ export default function App() {
   const handleApprovalRequest = useCallback(
     (payload: ApprovalRequestPayload) => {
       if (!payload || !payload.approvalId) return;
-      approvalQueueRef.current.push(payload);
+      const activeSession = stateRef.current.session;
+      /* 老后端不带 sessionId：退回当前打开的会话；标题同样兜底，弹窗才好显示来源。 */
+      const normalized: ApprovalRequestPayload = {
+        ...payload,
+        sessionId: payload.sessionId || (activeSession ? activeSession.id : ""),
+        sessionTitle: payload.sessionTitle || (activeSession ? activeSession.title : null),
+      };
+      approvalQueueRef.current.push(normalized);
       if (!approvalRef.current) showNextApproval();
     },
     [showNextApproval],
@@ -367,8 +424,9 @@ export default function App() {
       approvalRef.current = null;
       setApproval(null);
       if (request) {
+        const sessionId = request.sessionId || (stateRef.current.session ? stateRef.current.session.id : "");
         bridge
-          .decideApproval(request.approvalId, allowed)
+          .decideApproval(sessionId, request.approvalId, allowed)
           .then((found) => {
             if (!found) showToast("确认已超时，调用按拒绝处理", "warn");
           })
@@ -383,9 +441,15 @@ export default function App() {
 
   const handleQuestionAsked = useCallback((payload: QuestionAsked) => {
     if (!payload || !payload.questionId) return;
+    const activeSession = stateRef.current.session;
+    const normalized: QuestionAsked = {
+      ...payload,
+      sessionId: payload.sessionId || (activeSession ? activeSession.id : ""),
+      sessionTitle: payload.sessionTitle || (activeSession ? activeSession.title : null),
+    };
     /* agent 一次只提问一个，新问题直接替换掉还没回答的旧问题。 */
-    questionRef.current = payload;
-    setQuestion(payload);
+    questionRef.current = normalized;
+    setQuestion(normalized);
   }, []);
 
   const resolveQuestion = useCallback(
@@ -394,10 +458,11 @@ export default function App() {
       questionRef.current = null;
       setQuestion(null);
       if (!request) return;
+      const sessionId = request.sessionId || (stateRef.current.session ? stateRef.current.session.id : "");
       const payload: QuestionAnswerPayload =
         answer === null
-          ? { questionId: request.questionId, dismissed: true }
-          : { questionId: request.questionId, answer };
+          ? { sessionId, questionId: request.questionId, dismissed: true }
+          : { sessionId, questionId: request.questionId, answer };
       bridge
         .questionAnswer(payload)
         .then((found) => {
@@ -481,15 +546,49 @@ export default function App() {
     }, 200);
   }, [bridge]);
 
-  /** 流式事件入口：先交给 reducer，再做会话列表刷新、自动滚动等界面副作用。 */
+  /**
+   * 全局 turn 事件入口：每条事件都带 sessionId，按会话写进各自视图。
+   * 后台会话收尾只弹一条轻量提示，不强制切过去；只有当前会话才自动滚动。
+   */
   const handleTurnEvent = useCallback(
-    (event: TurnEvent) => {
-      if (!event || typeof event.type !== "string") return;
-      dispatch({ type: "run/event", event });
-      if (event.type === "turn_finished") refreshSessions();
-      if (event.type === "text_delta" || event.type === "turn_started") scrollToBottom();
+    (envelope: TurnEventEnvelope) => {
+      if (!envelope || !envelope.event || typeof envelope.event.type !== "string") return;
+      const event = envelope.event;
+      const current = stateRef.current;
+      const activeId = current.session ? current.session.id : null;
+      /* 草稿首轮：事件里的 sessionId 是 Rust 新建的真实 id，不该被当成后台会话。 */
+      const effectiveActiveId =
+        current.session && current.session.draft && current.draftRun ? envelope.sessionId : activeId;
+      const isActive = effectiveActiveId !== null && effectiveActiveId === envelope.sessionId;
+      const summary = current.sessions.find((item) => item.id === envelope.sessionId);
+      const notice = backgroundFinishedToast(
+        envelope,
+        effectiveActiveId,
+        summary && summary.title ? summary.title : undefined,
+      );
+      if (notice) {
+        const failed = event.type === "turn_finished" && event.status === "error";
+        showToast(notice, failed ? "warn" : "info");
+      }
+      dispatch({ type: "run/event", envelope });
+      if (event.type === "turn_started") {
+        /* 定时任务可能新建会话：列表里没有就刷新一次，侧栏才能立刻出现。 */
+        const known = current.sessions.some((item) => item.id === envelope.sessionId) || !!current.views[envelope.sessionId];
+        if (!known) {
+          void refreshSessions();
+          void refreshRuns();
+        }
+      }
+      if (event.type === "turn_finished") {
+        void refreshSessions();
+        void refreshRuns();
+        if (isActive) refreshProjections(envelope.sessionId);
+      }
+      if (isActive && (event.type === "text_delta" || event.type === "turn_started" || event.type === "turn_finished")) {
+        scrollToBottom();
+      }
     },
-    [refreshSessions, scrollToBottom],
+    [refreshProjections, refreshRuns, refreshSessions, scrollToBottom, showToast],
   );
 
   /**
@@ -520,29 +619,35 @@ export default function App() {
     setInput("");
     dispatch({ type: "run/start", prompt });
     scrollToBottom();
+    void refreshRuns();
 
     /* settled 防止“命令失败但流式事件已经收尾”时再写一次 run/fail。 */
     let settled = false;
     bridge
-      .turnSubmit({ sessionId, prompt, onEvent: handleTurnEvent })
+      /* Channel 与 turn-event 会各收到同一条事件；只消费 turn-event，避免重复写入。 */
+      .turnSubmit({ sessionId, prompt, onEvent: () => {} })
       .then((result) => {
         settled = true;
         adoptRunResult(result);
         const adopted = result && result.sessionId ? result.sessionId : null;
         refreshSessions(adopted || undefined);
+        void refreshRuns();
         if (adopted) refreshProjections(adopted);
       })
       .catch((err: unknown) => {
         if (settled) return;
         dispatch({ type: "run/fail", message: messageOf(err) });
       });
-  }, [adoptRunResult, bridge, handleTurnEvent, input, newSession, refreshProjections, refreshSessions, scrollToBottom, showToast]);
+  }, [adoptRunResult, bridge, input, newSession, refreshProjections, refreshRuns, refreshSessions, scrollToBottom, showToast]);
 
   /** 请求中止当前轮；run/finished 事件仍会正常收尾。 */
   const abortTurn = useCallback(() => {
     if (!stateRef.current.run) return;
     dispatch({ type: "run/aborting" });
-    bridge.turnAbort().catch((err: unknown) => showToast("停止失败：" + messageOf(err), "error"));
+    const session = stateRef.current.session;
+    bridge
+      .turnAbort(session ? session.id : undefined)
+      .catch((err: unknown) => showToast("停止失败：" + messageOf(err), "error"));
   }, [bridge, showToast]);
 
   /* 检查和侧栏开关写 localStorage，窄屏下由 CSS 决定不显示。 */
@@ -785,6 +890,8 @@ export default function App() {
     /* 定时任务与后台会话的事件订阅：fire 后让侧栏/设置面板自己刷新，不必等用户手动重开。 */
     let unlistenSchedules: (() => void) | null = null;
     let unlistenSessions: (() => void) | null = null;
+    /* 全局 turn 事件订阅：后台会话的流式内容也靠它落进各自视图。 */
+    let unlistenTurn: (() => void) | null = null;
     let disposed = false;
 
     const boot = async () => {
@@ -810,6 +917,11 @@ export default function App() {
       } catch {
         unlistenSessions = null;
       }
+      try {
+        unlistenTurn = await bridge.listenTurnEvents(handleTurnEvent);
+      } catch {
+        unlistenTurn = null;
+      }
       if (disposed) return;
       try {
         const [settings, sessions] = await Promise.all([
@@ -820,6 +932,7 @@ export default function App() {
         dispatch({ type: "boot/settings", settings });
         dispatch({ type: "sessions/set", sessions });
         dispatch({ type: "boot/ready" });
+        void refreshRuns();
         const initial = bridge.pickInitialSession(sessions);
         if (initial) {
           await openSession(initial, { silent: true });
@@ -843,9 +956,19 @@ export default function App() {
       if (unlistenQuestion) unlistenQuestion();
       if (unlistenSchedules) unlistenSchedules();
       if (unlistenSessions) unlistenSessions();
+      if (unlistenTurn) unlistenTurn();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  /* 运行中列表每 1 秒对账一次：切换会话时立刻重读，避免依赖额外事件。 */
+  useEffect(() => {
+    void refreshRuns();
+    const timer = window.setInterval(() => {
+      void refreshRuns();
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [refreshRuns, state.session?.id]);
 
   /* --------------------------------------------------------------- 视图派生 -- */
 
@@ -853,6 +976,19 @@ export default function App() {
   const running = !!state.run;
   const blocks = state.blocks;
   const idle = !running && blocks.length === 0;
+
+  /* 侧栏运行指示：内存里正在跑的视图 ∪ 后端 turn_running() 返回的轮次。 */
+  const runningIds = runningSessionIds(state.views);
+  const sidebarRunningIds = Array.from(new Set([...runningIds, ...runs.map((run) => run.sessionId)])).filter((id) => {
+    const view = state.views[id];
+    return view ? isSessionRunning(view) : true;
+  });
+  /* schedule 触发的轮次在侧栏显示 schedule: <id>；普通轮次不覆盖会话标题。 */
+  const runTitles: Record<string, string> = {};
+  for (const run of runs) {
+    const label = runTitle(run);
+    if (label) runTitles[run.sessionId] = label;
+  }
 
   let tools = 0;
   let tokens = 0;
@@ -917,6 +1053,8 @@ export default function App() {
         <Sidebar
           sessions={state.sessions}
           currentId={state.session?.id ?? null}
+          runningIds={sidebarRunningIds}
+          runTitles={runTitles}
           collapsed={state.collapsed}
           renamingId={state.renaming}
           searchQuery={state.searchQuery}
@@ -1055,6 +1193,7 @@ export default function App() {
             todosTotal={todosTotal}
             projections={state.projections}
             runningTools={runningTools}
+          runs={runs}
           recentTools={recentTools}
           onClose={() => toggleInspector(false)}
           onVisibleChange={setInspectorVisible}

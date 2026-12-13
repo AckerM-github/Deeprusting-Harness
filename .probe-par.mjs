@@ -1,0 +1,20 @@
+import fs from 'node:fs';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const list = await (await fetch('http://127.0.0.1:9223/json/list')).json();
+const page = list.find((t) => t.type === 'page');
+const ws = new WebSocket(page.webSocketDebuggerUrl);
+let id = 0; const pending = new Map();
+ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); } };
+await new Promise((r) => (ws.onopen = r));
+const call = (method, params) => new Promise((r) => { const n = ++id; pending.set(n, r); ws.send(JSON.stringify({ id: n, method, params: params || {} })); });
+await call('Runtime.enable'); await sleep(1500);
+const ev = async (expr) => { const r = await call('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true }); return r.result.result.value; };
+const snap = () => ev(`JSON.stringify({runs:document.querySelectorAll('#inspectRunsList > *').length,pill:document.getElementById('statusPill').dataset.state,pillText:document.getElementById('statusPill').textContent,sessions:document.querySelectorAll('#sessionList .session-item').length,title:document.getElementById('sessionTitle').textContent,error:document.getElementById('errorBar').hidden?'':document.getElementById('errorBarText').textContent})`);
+const type = async (text) => { await ev(`(function(){var t=document.getElementById('promptInput');var set=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set;set.call(t,${JSON.stringify(text)});t.dispatchEvent(new Event('input',{bubbles:true}));return t.value;})()`); await sleep(120); await ev("document.getElementById('sendBtn').click()"); };
+console.log('start', await snap());
+await ev("document.getElementById('newSessionBtn').click()"); await sleep(300);
+await type('并行任务甲 zeta'); await sleep(800); console.log('a', await snap());
+await ev("document.getElementById('newSessionBtn').click()"); await sleep(300);
+await type('并行任务乙 zeta');
+for (let i = 0; i < 20; i++) { await sleep(1000); console.log('t' + i, await snap()); }
+ws.close();

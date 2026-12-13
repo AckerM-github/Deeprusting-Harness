@@ -12,11 +12,12 @@ use drust_presets::{inventory, save_plugin_patch, PluginInventory, PluginPatch};
 use drust_telemetry::UsageSummary;
 use serde::Serialize;
 use tauri::ipc::Channel;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 use crate::question::Reply;
 use crate::schedule::Schedule;
 use crate::settings::{SandboxLevel, SettingsView};
+use crate::slots::{now_millis, RunInfo, SlotKind, TurnEventEnvelope};
 use crate::state::AppState;
 
 /* 工作区改动的读取放在独立的 workspace.rs；这里用 #[path] 直接声明子模块，
@@ -150,11 +151,14 @@ pub fn settings_set(
 #[tauri::command]
 pub fn approval_decide(
     state: State<'_, AppState>,
+    session_id: String,
     approval_id: String,
     allowed: bool,
 ) -> Result<bool, String> {
-    let found = state.decide_approval(&approval_id, allowed);
-    eprintln!("[drust-desktop] approval_decide {approval_id} allowed={allowed} found={found}");
+    let found = state.decide_approval(&session_id, &approval_id, allowed);
+    eprintln!(
+        "[drust-desktop] approval_decide session={session_id} {approval_id} allowed={allowed} found={found}"
+    );
     Ok(found)
 }
 
@@ -165,6 +169,7 @@ pub fn approval_decide(
 #[tauri::command]
 pub fn question_answer(
     state: State<'_, AppState>,
+    session_id: String,
     question_id: String,
     answer: Option<String>,
     dismissed: bool,
@@ -174,8 +179,10 @@ pub fn question_answer(
     } else {
         Reply::Answered(answer.unwrap_or_default())
     };
-    let found = state.resolve_question(&question_id, reply);
-    eprintln!("[drust-desktop] question_answer {question_id} dismissed={dismissed} found={found}");
+    let found = state.resolve_question(&session_id, &question_id, reply);
+    eprintln!(
+        "[drust-desktop] question_answer session={session_id} {question_id} dismissed={dismissed} found={found}"
+    );
     Ok(found)
 }
 
@@ -205,6 +212,8 @@ pub fn session_load(
 /// 转换，免得两处对「会话不存在 / 正在写入」的判断渐渐走偏。
 #[tauri::command]
 pub fn session_delete(state: State<'_, AppState>, session_id: String) -> Result<bool, String> {
+    // 先撤掉内存槽（还在跑就先取消），否则删完文件后那一轮还会继续写回。
+    state.sessions().remove(&session_id);
     drust_headless::delete_session(state.data_dir(), &session_id).map_err(|err| err.to_string())?;
     eprintln!("[drust-desktop] session_delete {session_id}");
     Ok(true)
@@ -337,8 +346,13 @@ pub fn plugins_set(
 }
 
 /// 跑一轮对话，把进度事件流式推给窗口。
+///
+/// 每个会话各占一个槽：同一会话不允许并发，不同会话可以同时跑（上限由
+/// `MAX_CONCURRENT_TURNS` 决定）。事件走两条路——提交它的这次 IPC 调用仍从
+/// Channel 收到，同时再发一条全局 `turn-event`，让后台会话也能被看见。
 #[tauri::command]
 pub async fn turn_submit(
+    app: AppHandle,
     state: State<'_, AppState>,
     session_id: Option<String>,
     prompt: String,
@@ -347,47 +361,101 @@ pub async fn turn_submit(
     if prompt.trim().is_empty() {
         return Err("a turn needs a prompt".to_string());
     }
-    if !state.begin_turn() {
-        return Err("a turn is already running".to_string());
+    // 新会话先占一个草稿键；turn_started 之后事件改按真实 id 路由，结束后再把槽迁过去。
+    let key = match &session_id {
+        Some(id) => id.clone(),
+        None => format!("draft:{}", now_millis()),
+    };
+    let title = session_id
+        .as_deref()
+        .and_then(|id| session_title(&state, id));
+    let config = state.turn_config(&key, title.as_deref())?;
+    let slot = state.sessions().slot_for(&key, config.clone(), title);
+    state
+        .sessions()
+        .begin(&slot, SlotKind::User, now_millis())
+        .map_err(|err| err.to_string())?;
+    let cancel = CancelToken::new();
+    slot.set_cancel(cancel.clone());
+    let result = run(
+        app,
+        &config,
+        &key,
+        session_id.as_deref(),
+        prompt,
+        on_event,
+        cancel,
+    )
+    .await;
+    state.sessions().end(&slot);
+    if session_id.is_none() {
+        if let Ok(outcome) = &result {
+            state.sessions().rekey(&key, &outcome.session_id);
+        }
     }
-    let result = run(&state, session_id, prompt, on_event).await;
-    state.end_turn();
+    // 每次收尾顺手清一遍太久没用过的空槽，避免长期开着的窗口越积越多。
+    state.sessions().sweep_idle(std::time::Instant::now());
     result
 }
 
-/// 中止正在运行的一轮；返回是否确有运行中的轮次。
+/// 中止一轮：给了会话 id 只停那个会话，省略则停全部（兼容只有一个停止按钮的旧窗口）。
 #[tauri::command]
-pub fn turn_abort(state: State<'_, AppState>) -> bool {
-    state.abort()
+pub fn turn_abort(state: State<'_, AppState>, session_id: Option<String>) -> bool {
+    state.sessions().abort_any(session_id.as_deref())
 }
 
-/// 当前是否有轮次在跑。
+/// 指定会话（省略则全局）是否有轮次在跑。
 #[tauri::command]
-pub fn turn_status(state: State<'_, AppState>) -> bool {
-    state.is_running()
+pub fn turn_status(state: State<'_, AppState>, session_id: Option<String>) -> bool {
+    state.sessions().is_running(session_id.as_deref())
+}
+
+/// 正在运行的会话列表。
+#[tauri::command]
+pub fn turn_running(state: State<'_, AppState>) -> Vec<RunInfo> {
+    state.sessions().running()
+}
+
+// 会话标题只用于对话框展示；读不到（新会话、坏文件）就当没有。
+fn session_title(state: &AppState, session_id: &str) -> Option<String> {
+    list_rows(state.data_dir())
+        .ok()?
+        .into_iter()
+        .find(|row| row.id == session_id)
+        .and_then(|row| row.title)
 }
 
 async fn run(
-    state: &AppState,
-    session_id: Option<String>,
+    app: AppHandle,
+    config: &drust_headless::HeadlessConfig,
+    draft_key: &str,
+    session_id: Option<&str>,
     prompt: String,
     on_event: Channel<TurnEvent>,
+    cancel: CancelToken,
 ) -> Result<TurnResult, String> {
-    let config = state
-        .config()
-        .ok_or_else(|| "the configuration is unavailable".to_string())?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
+    let mut key = draft_key.to_string();
     // 窗口 Channel 不是 Sync，交给转发任务独占；事件循环因此只碰 tokio
-    // sender，不要求 Channel 跨任务共享。
+    // sender，不要求 Channel 跨任务共享。全局事件在同一条路径上发出，
+    // 保证两条通道的 JSON 完全一致。
     let forwarder = tauri::async_runtime::spawn(async move {
         while let Some(event) = rx.recv().await {
-            let _ = on_event.send(event);
+            if let TurnEvent::TurnStarted { session_id, .. } = &event {
+                // 草稿键在 turn_started 之后就不再需要：改用真实会话 id。
+                key = session_id.clone();
+            }
+            let _ = on_event.send(event.clone());
+            let _ = app.emit(
+                "turn-event",
+                TurnEventEnvelope {
+                    session_id: &key,
+                    event: &event,
+                },
+            );
         }
     });
-    let cancel = CancelToken::new();
-    state.set_cancel(cancel.clone());
-    // 先登记取消令牌再开跑，turn_abort 才能取消这一轮。
-    let outcome = run_turn_streaming(&config, &prompt, session_id.as_deref(), tx, cancel).await;
+    let outcome = run_turn_streaming(config, &prompt, session_id, tx, cancel).await;
     let _ = forwarder.await;
     let outcome = outcome.map_err(|err| err.to_string())?;
     Ok(TurnResult {

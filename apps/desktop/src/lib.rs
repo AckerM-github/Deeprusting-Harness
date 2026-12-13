@@ -8,6 +8,7 @@ mod commands;
 mod question;
 mod schedule;
 mod settings;
+mod slots;
 mod state;
 
 use state::AppState;
@@ -64,6 +65,7 @@ pub fn run() {
             commands::turn_submit,
             commands::turn_abort,
             commands::turn_status,
+            commands::turn_running,
             commands::window_control,
             commands::window_is_maximized,
             commands::window_start_drag,
@@ -73,6 +75,9 @@ pub fn run() {
     match app {
         Ok(app) => app.run(|handle, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                // 先让每一轮都收到取消，再停 ticker；退出不等待它们收尾，
+                // 已写到一半的事件由各自的 writer 负责收口。
+                handle.state::<AppState>().sessions().abort_all();
                 handle.state::<AppState>().stop_scheduler();
             }
         }),

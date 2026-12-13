@@ -16,6 +16,16 @@ export interface QuestionDialogProps {
   onDismiss(): void;
 }
 
+/** 来源会话的展示名：优先会话标题，其次短 id（多会话并行时要能分清算谁的提问）。 */
+function sessionLabel(title: string | null | undefined, sessionId: string): string {
+  const name = (title || "").trim();
+  if (name) return name;
+  const raw = (sessionId || "").trim();
+  if (!raw) return "";
+  if (raw.length <= 10) return raw;
+  return "…" + raw.slice(-8);
+}
+
 /** 提问弹窗；本地只保存自由输入草稿，选项直接回抛。 */
 export function QuestionDialog({ request, onSubmit, onDismiss }: QuestionDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -40,6 +50,7 @@ export function QuestionDialog({ request, onSubmit, onDismiss }: QuestionDialogP
   const allowCustom = !!request && request.allowCustom;
   const trimmed = text.trim();
   const canSubmit = trimmed.length > 0;
+  const sessionName = request ? sessionLabel(request.sessionTitle, request.sessionId) : "";
 
   /* 选项和自由输入走同一条提交路径，顺序与行为一致。 */
   const submit = () => {
@@ -71,6 +82,11 @@ export function QuestionDialog({ request, onSubmit, onDismiss }: QuestionDialogP
       >
         <header className="settings-head">
           <h2 className="settings-title">需要你回答</h2>
+          {sessionName ? (
+            <span className="dialog-session" id="questionSession" title={sessionName}>
+              {sessionName}
+            </span>
+          ) : null}
           <button className="icon-btn" id="questionClose" type="button" aria-label="跳过并关闭" onClick={onDismiss}>
             <svg className="icon" aria-hidden="true"><use href="#i-x" /></svg>
           </button>

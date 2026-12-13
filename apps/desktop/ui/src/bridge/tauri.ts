@@ -18,6 +18,8 @@ import type {
   SessionSummary,
   SettingsPatch,
   SettingsView,
+  RunInfo,
+  TurnEventEnvelope,
   TurnEvent,
   TurnResult,
   TurnSubmitOptions,
@@ -62,6 +64,15 @@ function isTurnEvent(value: unknown): value is TurnEvent {
   return typeof (value as { type?: unknown }).type === "string";
 }
 
+/** turn-event 信封只校验 sessionId 与 event.type：字段细节留给 sessions.ts 处理。 */
+function asTurnEventEnvelope(payload: unknown): TurnEventEnvelope | null {
+  if (typeof payload !== "object" || payload === null) return null;
+  const candidate = payload as { sessionId?: unknown; event?: unknown };
+  if (typeof candidate.sessionId !== "string") return null;
+  if (!isTurnEvent(candidate.event)) return null;
+  return { sessionId: candidate.sessionId, event: candidate.event };
+}
+
 /** __TAURI__.event 只在处理审批请求时按需读取，保持旧实现的“运行期探测”。 */
 function readEventApi(): TauriEventApi | null {
   if (typeof window === "undefined") return null;
@@ -78,7 +89,15 @@ function asApprovalPayload(payload: unknown): ApprovalRequestPayload | null {
   if (typeof payload !== "object" || payload === null) return null;
   const candidate = payload as Partial<ApprovalRequestPayload>;
   if (typeof candidate.approvalId !== "string") return null;
-  return candidate as ApprovalRequestPayload;
+  return {
+    approvalId: candidate.approvalId,
+    toolName: typeof candidate.toolName === "string" ? candidate.toolName : "",
+    arguments: typeof candidate.arguments === "string" ? candidate.arguments : "",
+    reason: typeof candidate.reason === "string" ? candidate.reason : null,
+    /* 老版本后端没有 sessionId：给空串，App 侧会退回当前打开的会话。 */
+    sessionId: typeof candidate.sessionId === "string" ? candidate.sessionId : "",
+    sessionTitle: typeof candidate.sessionTitle === "string" ? candidate.sessionTitle : null,
+  };
 }
 
 /* 定时任务事件只强校验 phase 与 scheduleId：其它字段缺失按缺省处理，坏数据直接丢弃。 */
@@ -108,6 +127,8 @@ function asQuestionPayload(payload: unknown): QuestionAsked | null {
       ? candidate.options.filter((option): option is string => typeof option === "string")
       : [],
     allowCustom: !!candidate.allowCustom,
+    sessionId: typeof candidate.sessionId === "string" ? candidate.sessionId : "",
+    sessionTitle: typeof candidate.sessionTitle === "string" ? candidate.sessionTitle : null,
   };
 }
 
@@ -162,10 +183,53 @@ export function createTauriBridge(invoke: TauriInvoke, Channel: ChannelCtor<unkn
       return (result as TurnResult | null) || {};
     },
 
-    async turnAbort(): Promise<{ aborted: boolean }> {
-      const result = await invoke("turn_abort");
+    /* 传 sessionId 只中止那一个会话；缺省沿用旧行为（不带参数）。 */
+    async turnAbort(sessionId?: string): Promise<{ aborted: boolean }> {
+      const args: Record<string, unknown> = {};
+      if (sessionId !== undefined) args.sessionId = sessionId;
+      const result = await invoke("turn_abort", args);
+      /* 后端可能返回裸布尔或 { aborted }，两种都兼容。 */
+      if (typeof result === "boolean") return { aborted: result };
       const value = result as { aborted?: unknown } | null;
       return { aborted: !!(value && value.aborted !== false) };
+    },
+
+    /* 正在跑的轮次列表；多会话并行时侧栏/检查器用它画运行指示。 */
+    async turnRunning(): Promise<RunInfo[]> {
+      const list = await invoke("turn_running");
+      if (!Array.isArray(list)) return [];
+      const runs: RunInfo[] = [];
+      for (const entry of list) {
+        if (typeof entry !== "object" || entry === null) continue;
+        const candidate = entry as Partial<RunInfo>;
+        if (typeof candidate.sessionId !== "string") continue;
+        runs.push({
+          sessionId: candidate.sessionId,
+          runId: typeof candidate.runId === "string" ? candidate.runId : undefined,
+          title: typeof candidate.title === "string" ? candidate.title : undefined,
+          startedAt: typeof candidate.startedAt === "number" ? candidate.startedAt : Date.now(),
+          kind: candidate.kind === "schedule" ? "schedule" : "user",
+          scheduleId: typeof candidate.scheduleId === "string" ? candidate.scheduleId : undefined,
+        });
+      }
+      return runs;
+    },
+
+    /**
+     * 订阅全局 turn 事件：Channel 之外，Rust 会把同一条事件再发一次 turn-event，
+     * 后台会话（定时任务、并行提交）因此也能驱动 UI。
+     * @returns 取消订阅函数；环境不支持事件监听时返回 noop，不抛错。
+     */
+    listenTurnEvents(handler: (envelope: TurnEventEnvelope) => void): Promise<() => void> {
+      const api = readEventApi();
+      if (!api) return Promise.resolve(() => {});
+      return api
+        .listen("turn-event", (event: unknown) => {
+          if (typeof event !== "object" || event === null) return;
+          const envelope = asTurnEventEnvelope((event as { payload?: unknown }).payload);
+          if (envelope) handler(envelope);
+        })
+        .catch(() => () => {});
     },
 
     /* 只传 patch 里真正出现的字段：值为 undefined 的键会被 Tauri 当作显式空值传坏。 */
@@ -182,8 +246,8 @@ export function createTauriBridge(invoke: TauriInvoke, Channel: ChannelCtor<unkn
     },
 
     /* found=false 表示审批已不在待决表里（重复点击或已超时），UI 需按“已处理”收敛。 */
-    async decideApproval(approvalId: string, allowed: boolean): Promise<boolean> {
-      const found = await invoke("approval_decide", { approvalId, allowed: !!allowed });
+    async decideApproval(sessionId: string, approvalId: string, allowed: boolean): Promise<boolean> {
+      const found = await invoke("approval_decide", { sessionId, approvalId, allowed: !!allowed });
       return !!found;
     },
 
@@ -206,6 +270,7 @@ export function createTauriBridge(invoke: TauriInvoke, Channel: ChannelCtor<unkn
     /* 跳过（dismissed）时显式传 answer:null，Rust 侧据此区分“没回答”和“空字符串”。 */
     async questionAnswer(payload: QuestionAnswerPayload): Promise<boolean> {
       const found = await invoke("question_answer", {
+        sessionId: payload.sessionId,
         questionId: payload.questionId,
         answer: payload.dismissed ? null : payload.answer ?? "",
         dismissed: !!payload.dismissed,

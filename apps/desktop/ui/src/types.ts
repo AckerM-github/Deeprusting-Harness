@@ -307,6 +307,10 @@ export interface SearchResults {
 
 /** 审批请求：来自 Rust 侧广播，UI 只负责展示并回传 allowed。 */
 export interface ApprovalRequestPayload {
+  /** 发起这次审批的会话；后台会话的审批也走同一个对话框。 */
+  sessionId: string;
+  /** 会话标题；可能为空，UI 用短 id 兜底。 */
+  sessionTitle?: string | null;
   approvalId: string;
   toolName: string;
   /** 工具参数的 JSON 文本，原样展示。 */
@@ -317,6 +321,10 @@ export interface ApprovalRequestPayload {
 
 /** agent 通过 ask_user_question 提的一个问题。 */
 export interface QuestionAsked {
+  /** 提这个问题的会话；后台会话的问题也会排队到同一个对话框。 */
+  sessionId: string;
+  /** 会话标题；可能为空，UI 用短 id 兜底。 */
+  sessionTitle?: string | null;
   questionId: string;
   question: string;
   options: string[];
@@ -326,6 +334,8 @@ export interface QuestionAsked {
 /** 窗口对问题的回答；dismissed 表示用户跳过。 */
 /** 窗口对本轮提问的回答；dismissed 表示用户跳过。 */
 export interface QuestionAnswerPayload {
+  /** 这个回答属于哪个会话（后端按会话路由）。 */
+  sessionId: string;
   questionId: string;
   answer?: string;
   dismissed?: boolean;
@@ -378,6 +388,23 @@ export interface TurnSubmitOptions {
   onEvent: (event: TurnEvent) => void;
 }
 
+/** 正在跑的一轮（turn_running 的数组元素）；title 可能为空。 */
+export interface RunInfo {
+  sessionId: string;
+  runId?: string;
+  title?: string;
+  /** 开始时间（毫秒时间戳）。 */
+  startedAt: number;
+  kind: "user" | "schedule";
+  scheduleId?: string;
+}
+
+/** turn-event 的载荷：把「哪条会话」和原样的 turn 事件一起送过来。 */
+export interface TurnEventEnvelope {
+  sessionId: string;
+  event: TurnEvent;
+}
+
 /** 桥接接口：一套接口两套实现（Tauri IPC / 内存 Mock），组件只依赖它。 */
 export interface Bridge {
   kind: "tauri" | "mock";
@@ -388,13 +415,18 @@ export interface Bridge {
   newSession(): Promise<SessionSummary & { draft: true }>;
   pickInitialSession(sessions: SessionSummary[]): string | null;
   turnSubmit(options: TurnSubmitOptions): Promise<TurnResult>;
-  turnAbort(): Promise<{ aborted: boolean }>;
+  /** 中止某一轮；省略 sessionId 表示中止当前前台会话。 */
+  turnAbort(sessionId?: string): Promise<{ aborted: boolean }>;
+  /** 列出正在跑的会话轮（含后台轮）。 */
+  turnRunning(): Promise<RunInfo[]>;
+  /** 订阅统一的 turn 事件流（含后台会话）；返回取消订阅函数。 */
+  listenTurnEvents(handler: (envelope: TurnEventEnvelope) => void): Promise<() => void>;
   settingsSet(patch: SettingsPatch): Promise<SettingsView>;
   sessionDelete(id: string): Promise<boolean>;
   sessionRename(id: string, title: string): Promise<boolean>;
   usageSummary(): Promise<UsageSummary>;
   sessionSearch(query: string, limit?: number): Promise<SearchResults>;
-  decideApproval(approvalId: string, allowed: boolean): Promise<boolean>;
+  decideApproval(sessionId: string, approvalId: string, allowed: boolean): Promise<boolean>;
   onApprovalRequested(handler: (payload: ApprovalRequestPayload) => void): Promise<() => void>;
   questionAnswer(payload: QuestionAnswerPayload): Promise<boolean>;
   onQuestionAsked(handler: (question: QuestionAsked) => void): Promise<() => void>;
@@ -516,6 +548,18 @@ export interface ErrorBar {
   text: string;
 }
 
+/** 一个会话的完整运行态；多会话并行时每个会话各存一份。 */
+export interface SessionView {
+  blocks: Block[];
+  run: RunState | null;
+  status: TurnStatus;
+  lastUsage: WireUsage | null;
+  errorBar: ErrorBar | null;
+  projections: Record<string, unknown>;
+  /** 是否已经载入过（内存缓存命中后不再 session_load）。 */
+  loaded: boolean;
+}
+
 /** 搜索面板状态。 */
 export interface SearchState {
   query: string;
@@ -538,6 +582,10 @@ export interface AppState {
   collapsed: boolean;
   lastUsage: WireUsage | null;
   projections: Record<string, unknown>;
+  /** 每个会话各自的视图（含后台会话）；key 是会话 id。 */
+  views: Record<string, SessionView>;
+  /** 当前会话是不是「首轮还没拿到真实 id」的草稿轮。 */
+  draftRun: boolean;
   renaming: string | null;
   searchQuery: string;
   searchLoading: boolean;

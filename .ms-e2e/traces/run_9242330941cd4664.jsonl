@@ -1,0 +1,3 @@
+{"kind":"run_started","provider":"deepseek","model":"fake-chat-e2e"}
+{"kind":"model_call","step":1,"duration_ms":770,"input_tokens":5433,"output_tokens":0,"finish_reason":"aborted","request_hash":"e85f25c86eeb725a3b6ba6482789a47d9e87e4b656fdd452431aa9ce63b4e15f"}
+{"kind":"run_finished","status":"cancelled","wall_ms":803}

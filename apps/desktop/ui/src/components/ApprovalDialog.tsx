@@ -23,6 +23,16 @@ function prettyArguments(raw: string): string {
   }
 }
 
+/** 来源会话的展示名：优先会话标题，其次短 id（多会话并行时要能分清算谁的确认）。 */
+function sessionLabel(title: string | null | undefined, sessionId: string): string {
+  const name = (title || "").trim();
+  if (name) return name;
+  const raw = (sessionId || "").trim();
+  if (!raw) return "";
+  if (raw.length <= 10) return raw;
+  return "…" + raw.slice(-8);
+}
+
 /** 工具调用确认弹窗。请求切换时用 showModal/close 同步原生 dialog 状态。 */
 export function ApprovalDialog({ request, onDecide }: ApprovalDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -44,6 +54,7 @@ export function ApprovalDialog({ request, onDecide }: ApprovalDialogProps) {
   const text = request ? "允许 " + toolName + " 执行这次调用吗？" : "允许这次工具调用吗？";
   const argumentsText = request ? prettyArguments(request.arguments || "") : "";
   const reason = request && request.reason ? String(request.reason).trim() : "";
+  const sessionName = request ? sessionLabel(request.sessionTitle, request.sessionId) : "";
 
   return (
     <dialog
@@ -62,6 +73,11 @@ export function ApprovalDialog({ request, onDecide }: ApprovalDialogProps) {
       <form className="settings-card" method="dialog">
         <header className="settings-head">
           <h2 className="settings-title">需要确认</h2>
+          {sessionName ? (
+            <span className="dialog-session" id="approvalSession" title={sessionName}>
+              {sessionName}
+            </span>
+          ) : null}
           <button className="icon-btn" id="approvalClose" type="button" aria-label="拒绝并关闭" onClick={() => onDecide(false)}>
             <svg className="icon" aria-hidden="true"><use href="#i-x" /></svg>
           </button>

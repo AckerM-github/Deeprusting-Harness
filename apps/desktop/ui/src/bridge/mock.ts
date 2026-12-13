@@ -5,11 +5,15 @@
  */
 
 import type {
+  ApprovalRequestPayload,
   Bridge,
   CompactionMarker,
   PluginInventory,
   PluginPatch,
   PluginRow,
+  QuestionAnswerPayload,
+  QuestionAsked,
+  RunInfo,
   ScheduleChange,
   ScheduleEntry,
   ScheduleInput,
@@ -20,6 +24,7 @@ import type {
   SettingsPatch,
   SettingsView,
   TurnEvent,
+  TurnEventEnvelope,
   TurnReason,
   TurnResult,
   TurnSubmitOptions,
@@ -63,7 +68,12 @@ interface MockStep {
 }
 
 /** 正在跑的一轮；cancel 会立刻收尾并发 turn_finished。 */
-interface MockActive {
+interface MockRun {
+  runId: string;
+  startedAt: number;
+  title?: string;
+  kind: "user" | "schedule";
+  scheduleId?: string;
   cancel: () => void;
 }
 
@@ -561,7 +571,16 @@ function buildReply(prompt: string): MockReply {
  */
 export function createMockBridge(): Bridge {
   const store = buildMockStore();
-  let active: MockActive | null = null;
+  /* 并行轮次：key 是 sessionId；不同会话可以同时跑，同一会话只允许一轮。 */
+  const active = new Map<string, MockRun>();
+  /* 全局事件总线：turnSubmit 产生的每条事件同时以 { sessionId, event } 广播，
+   * 与 Tauri 后端的 turn-event 对齐；App 靠它更新非当前会话的视图。 */
+  const turnEventListeners = new Set<(envelope: TurnEventEnvelope) => void>();
+  const approvalListeners = new Set<(payload: ApprovalRequestPayload) => void>();
+  const questionListeners = new Set<(payload: QuestionAsked) => void>();
+  /* 演示审批/提问的等待表：id -> 回传决定后继续脚本。 */
+  const pendingApprovals = new Map<string, (allowed: boolean) => void>();
+  const pendingQuestions = new Map<string, (answer: QuestionAnswerPayload) => void>();
   let runCounter = 0;
   let seqCounter = 1000;
 
@@ -663,6 +682,44 @@ export function createMockBridge(): Bridge {
     return session;
   }
 
+  /** 广播一条 turn 事件；回调抛错不能打断 mock 自己。 */
+  function publishTurn(sessionId: string, event: TurnEvent): void {
+    const envelope: TurnEventEnvelope = { sessionId, event };
+    for (const listener of Array.from(turnEventListeners)) {
+      try {
+        listener(envelope);
+      } catch (err) {
+        console.error("[mock] turn-event listener threw", err);
+      }
+    }
+  }
+
+  /** 广播演示审批请求；返回是否有 UI 在听（没听就按“拒绝”继续，避免死等）。 */
+  function publishApproval(payload: ApprovalRequestPayload): boolean {
+    if (approvalListeners.size === 0) return false;
+    for (const listener of Array.from(approvalListeners)) {
+      try {
+        listener(payload);
+      } catch (err) {
+        console.error("[mock] approval listener threw", err);
+      }
+    }
+    return true;
+  }
+
+  /** 广播演示提问；没 UI 在听时按“跳过”继续。 */
+  function publishQuestion(payload: QuestionAsked): boolean {
+    if (questionListeners.size === 0) return false;
+    for (const listener of Array.from(questionListeners)) {
+      try {
+        listener(payload);
+      } catch (err) {
+        console.error("[mock] question listener threw", err);
+      }
+    }
+    return true;
+  }
+
   /**
    * 跑一轮假 turn：按脚本逐步 emit 事件，最后 resolve Promise。
    * 关键点：只能有一个 active run；取消时也必须补发 turn_finished，否则 UI 会一直转圈。
@@ -680,11 +737,17 @@ export function createMockBridge(): Bridge {
     const reply = buildReply(prompt);
     /* 输入里带“失败/报错/error”时走错误分支，方便预览错误条与 429 提示。 */
     const shouldFail = /失败|报错|error/i.test(String(prompt || ""));
+    /* 演示多会话下的审批/提问：提示词里带关键字时先停住，等 UI 回传决定再继续。 */
+    const wantsApproval = /审批|approval/i.test(String(prompt || ""));
+    const wantsQuestion = /提问|question/i.test(String(prompt || ""));
     let timers: number[] = [];
     let cancelled = false;
     let done = false;
+    let waiting = false;
     let text = "";
     let reasoning = "";
+    /* 当前这一轮的登记项；finalize 时按引用删除，避免误删同会话的新一轮。 */
+    let run: MockRun | null = null;
     let resolveFinish: ((result: TurnResult) => void) | null = null;
     const promise = new Promise<TurnResult>((resolve) => {
       resolveFinish = resolve;
@@ -698,6 +761,7 @@ export function createMockBridge(): Bridge {
       } catch (err) {
         console.error("[mock] onEvent threw", err);
       }
+      publishTurn(session.id, event);
     }
 
     /** 记下 timer，取消时统一清理，避免取消后仍有步骤在跑。 */
@@ -714,13 +778,9 @@ export function createMockBridge(): Bridge {
     function finalize(status: string, reason: TurnReason, finalText?: string): void {
       if (done) return;
       clearTimers();
-      active = null;
+      if (run && active.get(session.id) === run) active.delete(session.id);
       const body = finalText || text;
-      try {
-        onEvent({ type: "turn_finished", status, finalText: body, reason });
-      } catch (err) {
-        console.error("[mock] onEvent threw", err);
-      }
+      emit({ type: "turn_finished", status, finalText: body, reason });
       done = true;
       if (resolveFinish) resolveFinish({ sessionId: session.id, runId, status, finalText: body });
     }
@@ -766,6 +826,80 @@ export function createMockBridge(): Bridge {
         fn: () => {
           text += part;
           emit({ type: "text_delta", text: part });
+        },
+      });
+    }
+
+    if (wantsApproval) {
+      steps.push({
+        fn: () => {
+          const approvalId = "mock-approval-" + runCounter;
+          const sessionTitle = session.title || String(prompt || "").slice(0, 24) || "新会话";
+          const accepted = publishApproval({
+            approvalId,
+            toolName: "shell",
+            arguments: JSON.stringify({ command: "echo mock-approval" }),
+            reason: "mock：这是一次演示审批，允许或拒绝都只影响预览。",
+            sessionId: session.id,
+            sessionTitle,
+          });
+          if (!accepted) {
+            const note = "（预览没有审批 UI，已按拒绝处理。）";
+            text += note;
+            emit({ type: "text_delta", text: note });
+            finalize("aborted", { kind: "blocked", message: "没有人能确认这次工具调用" });
+            return;
+          }
+          waiting = true;
+          pendingApprovals.set(approvalId, (allowed) => {
+            pendingApprovals.delete(approvalId);
+            if (done || cancelled) return;
+            waiting = false;
+            if (!allowed) {
+              const note = "（已拒绝该命令，本轮到此结束。）";
+              text += note;
+              emit({ type: "text_delta", text: note });
+              finalize("aborted", { kind: "blocked", message: "用户拒绝了工具调用" });
+              return;
+            }
+            emit({ type: "text_delta", text: "（已允许命令，继续执行。）" });
+            later(runNext, 60);
+          });
+        },
+      });
+    }
+
+    if (wantsQuestion) {
+      steps.push({
+        fn: () => {
+          const questionId = "mock-question-" + runCounter;
+          const sessionTitle = session.title || String(prompt || "").slice(0, 24) || "新会话";
+          const accepted = publishQuestion({
+            questionId,
+            question: "mock：请选择下一步要做什么（演示提问）。",
+            options: ["继续实现", "先补测试", "暂停一下"],
+            allowCustom: true,
+            sessionId: session.id,
+            sessionTitle,
+          });
+          if (!accepted) {
+            const note = "（预览没有提问 UI，已按跳过处理。）";
+            text += note;
+            emit({ type: "text_delta", text: note });
+            return;
+          }
+          waiting = true;
+          pendingQuestions.set(questionId, (answer) => {
+            pendingQuestions.delete(questionId);
+            if (done || cancelled) return;
+            waiting = false;
+            const note = answer.dismissed
+              ? "（已跳过该问题。）"
+              : "（已收到回答：" + (answer.answer || "（空）") + "）";
+            text += note;
+            emit({ type: "text_delta", text: note });
+            later(runNext, 60);
+          });
         },
       });
     }
@@ -849,7 +983,7 @@ export function createMockBridge(): Bridge {
 
     /** 递归执行下一步；done/cancelled 后立即停，避免取消后继续 emit。 */
     function runNext(): void {
-      if (cancelled || done) return;
+      if (cancelled || done || waiting) return;
       const step = steps.shift();
       if (!step) return;
       step.fn();
@@ -858,8 +992,12 @@ export function createMockBridge(): Bridge {
       }
     }
 
-    /* active 只允许一轮：新提交前旧 run 必须已经结束。 */
-    active = {
+    /* 同会话同时只允许一轮；不同会话可以并行。 */
+    run = {
+      runId,
+      startedAt: Date.now(),
+      kind: "user",
+      title: session.title || String(prompt || "").slice(0, 24) || undefined,
       cancel: () => {
         if (done) return;
         cancelled = true;
@@ -867,6 +1005,7 @@ export function createMockBridge(): Bridge {
         finalize("aborted", { kind: "aborted", by: "user" });
       },
     };
+    active.set(session.id, run);
 
     later(runNext, 120);
 
@@ -1023,12 +1162,41 @@ export function createMockBridge(): Bridge {
       return submit(options.sessionId, options.prompt, options.onEvent);
     },
 
-    turnAbort(): Promise<{ aborted: boolean }> {
-      if (!active) return Promise.resolve({ aborted: false });
-      const controller = active;
-      active = null;
-      controller.cancel();
+    /* 传 sessionId 只中止那一个会话；不传则中止内存里所有在跑的轮次。 */
+    turnAbort(sessionId?: string): Promise<{ aborted: boolean }> {
+      const ids = sessionId === undefined ? Array.from(active.keys()) : active.has(sessionId) ? [sessionId] : [];
+      if (!ids.length) return Promise.resolve({ aborted: false });
+      for (const id of ids) {
+        const run = active.get(id);
+        if (!run) continue;
+        active.delete(id);
+        run.cancel();
+      }
       return Promise.resolve({ aborted: true });
+    },
+
+    /* 正在跑的轮次：多会话并行时侧栏与检查器据此画运行指示。 */
+    turnRunning(): Promise<RunInfo[]> {
+      const runs: RunInfo[] = [];
+      for (const [sessionId, run] of active) {
+        runs.push({
+          sessionId,
+          runId: run.runId,
+          title: run.title,
+          startedAt: run.startedAt,
+          kind: run.kind,
+          scheduleId: run.scheduleId,
+        });
+      }
+      return Promise.resolve(runs);
+    },
+
+    /** 订阅内存总线上的 turn 事件（含后台会话），返回取消订阅函数。 */
+    listenTurnEvents(handler: (envelope: TurnEventEnvelope) => void): Promise<() => void> {
+      turnEventListeners.add(handler);
+      return Promise.resolve(() => {
+        turnEventListeners.delete(handler);
+      });
     },
 
     settingsSet(patch: SettingsPatch): Promise<SettingsView> {
@@ -1062,22 +1230,34 @@ export function createMockBridge(): Bridge {
       return Promise.resolve(settingsCopy());
     },
 
-    /* Fail-closed mock：没有真实审批往返，决定永远报「没有待处理请求」，不会静默放行。 */
-    decideApproval(): Promise<boolean> {
-      return Promise.resolve(false);
-    },
-
-    onApprovalRequested(): Promise<() => void> {
-      return Promise.resolve(() => {});
-    },
-
-    /* 浏览器预览没有 agent 提问：回答永远报「没有待处理问题」。 */
-    questionAnswer(): Promise<boolean> {
+    /* 演示审批：找到待决项就回传决定；找不到报「没有待处理请求」（不会静默放行）。 */
+    decideApproval(_sessionId: string, approvalId: string, allowed: boolean): Promise<boolean> {
+      const resolver = pendingApprovals.get(approvalId);
+      if (!resolver) return Promise.resolve(false);
+      resolver(!!allowed);
       return Promise.resolve(true);
     },
 
-    onQuestionAsked(): Promise<() => void> {
-      return Promise.resolve(() => {});
+    onApprovalRequested(handler: (payload: ApprovalRequestPayload) => void): Promise<() => void> {
+      approvalListeners.add(handler);
+      return Promise.resolve(() => {
+        approvalListeners.delete(handler);
+      });
+    },
+
+    /* 演示提问：找到待决问题就回传回答；找不到报「没有待处理问题」。 */
+    questionAnswer(payload: QuestionAnswerPayload): Promise<boolean> {
+      const resolver = pendingQuestions.get(payload.questionId);
+      if (!resolver) return Promise.resolve(false);
+      resolver(payload);
+      return Promise.resolve(true);
+    },
+
+    onQuestionAsked(handler: (question: QuestionAsked) => void): Promise<() => void> {
+      questionListeners.add(handler);
+      return Promise.resolve(() => {
+        questionListeners.delete(handler);
+      });
     },
 
     /* 删除会话同时清掉消息与压缩标记，避免残留数据把已删会话“复活”。 */

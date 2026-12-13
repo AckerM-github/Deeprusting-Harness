@@ -13,6 +13,10 @@ export interface SidebarProps {
   sessions: SessionSummary[];
   /** 当前选中的会话 id；null 表示草稿态。 */
   currentId: string | null;
+  /** 正在跑一轮的会话 id（含后台会话），用于显示脉冲点。 */
+  runningIds: string[];
+  /** 运行时覆盖显示的行标题（定时触发显示 schedule: <id>）；缺省用会话标题。 */
+  runTitles: Record<string, string>;
   /** 侧栏是否折叠。 */
   collapsed: boolean;
   /** 正在行内重命名的会话 id；null 表示没有。 */
@@ -146,6 +150,8 @@ function RenameInput({
 export function Sidebar({
   sessions,
   currentId,
+  runningIds,
+  runTitles,
   collapsed,
   renamingId,
   searchQuery,
@@ -225,14 +231,18 @@ export function Sidebar({
           {sessions.map((session) => {
             const renaming = renamingId === session.id;
             const current = currentId === session.id;
+            const running = runningIds.includes(session.id);
+            const runLabel = runTitles[session.id] || "";
+            const label = runLabel || session.title || "新会话";
             return (
               <div
                 key={session.id}
                 className={renaming ? "session-item is-renaming" : "session-item"}
                 role="listitem"
                 data-id={session.id}
+                data-running={running ? "true" : undefined}
                 tabIndex={0}
-                title={session.title || "新会话"}
+                title={label}
                 aria-current={current ? "true" : undefined}
                 onClick={(event) => {
                   const target = event.target as HTMLElement;
@@ -260,7 +270,8 @@ export function Sidebar({
                   />
                 ) : (
                   <>
-                    <span className="session-item-title">{session.title || "未命名会话"}</span>
+                    <span className="session-item-title">{runLabel || session.title || "未命名会话"}</span>
+                    {running ? <span className="session-run-dot" aria-hidden="true" /> : null}
                     <span className="session-item-time">
                       {relativeTime(toMillis(session.createdAt))}
                     </span>

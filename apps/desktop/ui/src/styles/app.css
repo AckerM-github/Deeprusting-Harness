@@ -226,6 +226,31 @@ html.window-maximized .app {
   color: var(--dr-fg);
 }
 
+/* 运行时脉冲点：会话行 data-running="true" 时出现，turn 结束后随状态消失。 */
+.session-run-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--dr-info);
+  animation: dr-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes dr-pulse {
+  0% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+}
+
 .session-item-time {
   flex: none;
   font-size: var(--dr-fs-xs);
@@ -1983,6 +2008,19 @@ html.window-maximized .app {
   font-size: var(--dr-fs-lg);
   font-weight: 600;
   letter-spacing: var(--dr-ws-tight);
+}
+
+/* 弹窗标题旁的来源会话名：多会话并行时避免分不清这个确认属于谁。 */
+.dialog-session {
+  min-width: 0;
+  max-width: 38ch;
+  margin-left: 8px;
+  margin-right: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--dr-fs-xs);
+  color: var(--dr-muted-fg);
 }
 
 .settings-list {

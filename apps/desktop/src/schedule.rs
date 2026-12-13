@@ -23,6 +23,7 @@ use drust_headless::{ApprovalMode, CancelToken, HeadlessConfig, RunStatus};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
+use crate::slots::{now_millis, SessionSlot, SlotKind};
 use crate::state::AppState;
 
 /// 任务表或任务「在跑」状态变化时发给 UI 的事件名。
@@ -467,6 +468,17 @@ pub trait ScheduleRuntime: Send + Sync + 'static {
     fn schedules_changed(&self, change: &SchedulesChanged);
     /// 后台轮新建了会话，侧栏需要刷新。
     fn sessions_changed(&self);
+
+    /// 在会话槽登记表里为这一轮占一个槽。
+    ///
+    /// 返回 `Err` 表示没有位置（并发上限），这一轮记成失败并留痕；返回 `Ok(None)`
+    /// 表示宿主不参与登记（测试里的记录器就是这样）。
+    fn begin_background(&self, _schedule: &str) -> Result<Option<Arc<SessionSlot>>, String> {
+        Ok(None)
+    }
+
+    /// 收尾时释放槽；成功跑完时把草稿键迁到真实会话 id。
+    fn end_background(&self, _slot: &Option<Arc<SessionSlot>>, _session: Option<&str>) {}
 }
 
 /// 生产端的后台轮宿主：从 [`AppState`] 取配置与数据目录，向窗口发事件。
@@ -489,6 +501,34 @@ impl ScheduleRuntime for TauriRuntime {
 
     fn sessions_changed(&self) {
         let _ = self.app.emit(SESSIONS_CHANGED_EVENT, ());
+    }
+
+    fn begin_background(&self, schedule: &str) -> Result<Option<Arc<SessionSlot>>, String> {
+        let state = self.app.state::<AppState>();
+        let key = format!("draft:schedule:{schedule}:{}", now_millis());
+        let title = format!("schedule: {schedule}");
+        let config = background_config(state.turn_config(&key, Some(&title))?);
+        let slot = state.sessions().slot_for(&key, config, Some(title));
+        state
+            .sessions()
+            .begin(
+                &slot,
+                SlotKind::Schedule {
+                    schedule: schedule.to_string(),
+                },
+                now_millis(),
+            )
+            .map_err(|err| err.to_string())?;
+        Ok(Some(slot))
+    }
+
+    fn end_background(&self, slot: &Option<Arc<SessionSlot>>, session: Option<&str>) {
+        let Some(slot) = slot else { return };
+        let key = slot.session_id();
+        self.app.state::<AppState>().sessions().end(slot);
+        if let Some(session) = session {
+            self.app.state::<AppState>().sessions().rekey(&key, session);
+        }
     }
 }
 
@@ -768,16 +808,30 @@ async fn fire_turn(
     cancel: CancelToken,
 ) -> FireRecord {
     let schedule = &fire.schedule;
-    let Some(config) = runtime.config() else {
+    // 先占会话槽：到并发上限时不排队，直接记失败留痕（触发记录里能看到原因）。
+    let slot = match runtime.begin_background(&schedule.id) {
+        Ok(slot) => slot,
+        Err(err) => {
+            eprintln!("[drust-desktop] schedule {} skipped: {err}", schedule.id);
+            return FireRecord::failed(schedule, fire, err);
+        }
+    };
+    // 槽里存的是提交时冻结的配置；没有槽（测试宿主）才回退到宿主配置。
+    let config = slot
+        .as_ref()
+        .and_then(|slot| slot.config())
+        .or_else(|| runtime.config());
+    let Some(config) = config else {
         eprintln!(
             "[drust-desktop] schedule {} fired without a configuration",
             schedule.id
         );
+        runtime.end_background(&slot, None);
         return FireRecord::failed(schedule, fire, "no configuration".to_string());
     };
     let config = background_config(config);
     let prompt = schedule.prompt.clone();
-    match drust_headless::run_scheduled_turn_with_cancel(
+    let record = match drust_headless::run_scheduled_turn_with_cancel(
         &config,
         &prompt,
         &schedule.id,
@@ -789,7 +843,15 @@ async fn fire_turn(
     {
         Ok(outcome) => FireRecord::finished(&outcome, schedule, fire),
         Err(err) => FireRecord::failed(schedule, fire, err.to_string()),
-    }
+    };
+    // 成功才有真实会话 id：把草稿键迁过去，否则按原键释放。
+    let session = if record.session.is_empty() {
+        None
+    } else {
+        Some(record.session.as_str())
+    };
+    runtime.end_background(&slot, session);
+    record
 }
 
 /// 触发关联日志的一行。

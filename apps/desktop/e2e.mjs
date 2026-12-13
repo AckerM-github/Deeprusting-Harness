@@ -207,7 +207,8 @@ const PROBE =
   "  blocks: (document.getElementById('flow') || {children:[]}).children.length," +
   "  sessions: document.querySelectorAll('#sessionList .session-item').length," +
   "  dialog: !!(document.getElementById('settingsDialog') || {}).open," +
-  "  hits: document.querySelectorAll('#searchResults .search-hit').length" +
+  "  hits: document.querySelectorAll('#searchResults .search-hit').length," +
+  "  runs: document.querySelectorAll('#inspectRunsList > *').length" +
   '})';
 
 function inputExpr(selector, value) {
@@ -478,7 +479,7 @@ async function scenarioDelete() {
     "window.__TAURI__.core.invoke('session_delete',{sessionId:'session-00000000-0000-4000-8000-000000000000'})" +
       ".then(function(){return 'resolved';},function(err){return String(err);})"
   );
-  check(/unknown session/.test(unknown), 'deleting an unknown session must fail: ' + unknown);
+  check(/unknown session|no session/.test(unknown), 'deleting an unknown session must fail: ' + unknown);
 
   /* A live writer lock must block deletion instead of corrupting the log. */
   const lockPath = join(DATA_DIR, 'sessions', id + '.jsonl.lock');
@@ -488,7 +489,7 @@ async function scenarioDelete() {
       ".then(function(){return 'resolved';},function(err){return String(err);})"
   );
   rmSync(lockPath, { force: true });
-  check(/session is being written/.test(locked), 'a locked session must not be deleted: ' + locked);
+  check(/is being written/.test(locked), 'a locked session must not be deleted: ' + locked);
 
   const clicked = await ev(
     '(function(){var button=document.querySelector(\'#sessionList .session-item [data-act="delete"]\');' +
@@ -730,6 +731,18 @@ async function scenarioTeam() {
 /* 一轮里改了文件：最后一轮下面必须出现「工作区改动」卡片，点开能看到 git 补丁。
    假 provider 的提示词分支会把 e2e-workspace-probe.txt 写出来（未跟踪文件走 --no-index 兜底）。 */
 async function scenarioWorkspace() {
+  /* 工作区快照的根是会话创建时的 cwd，所以先开一个新会话：这样 cwd 等于进程 cwd
+     （跑 e2e 时用 -WorkingDirectory 指向仓库），不依赖数据目录里残留的旧会话。 */
+  const fresh = await ev(
+    "(function(){var b=document.getElementById('newSessionBtn');if(!b)return 'missing';b.click();return 'clicked';})()"
+  );
+  check(fresh === 'clicked', 'the workspace scenario needs a fresh session');
+  await waitFor(
+    'a new draft session',
+    "document.getElementById('sessionTitle').textContent === '新会话'",
+    15000,
+    100
+  );
   const before = JSON.parse(await ev(PROBE));
   await sendPrompt('请改文件验证工作区 diff zeta');
   await waitFor('turn to start', RUNNING_EXPR, 30000, 100);
@@ -760,7 +773,58 @@ async function scenarioWorkspace() {
   check(Number(diffChars) > 0, 'the diff must render, got ' + diffChars + ' chars');
   return { rows, diffChars, card, shotPath };
 }
-/* -------------------------------------------------------------- scenario -- */
+
+/* -------------------------------------------------------------- parallel -- */
+
+// 多会话：第一个还在跑时切到新会话提交第二个。两轮必须同时在跑，且各自开到
+// 自己的会话文件；侧栏给出运行脉冲，检查器「运行中」列出两行。
+async function scenarioParallel() {
+  const before = JSON.parse(await ev(PROBE));
+  await ev(clickExpr('#newSessionBtn'));
+  await sleep(250);
+  await sendPrompt('并行任务甲 zeta');
+  await waitFor('first turn to start', RUNNING_EXPR, 20000, 100);
+  await ev(clickExpr('#newSessionBtn'));
+  await sleep(250);
+  await sendPrompt('并行任务乙 zeta');
+  /* 第一个 turn 还在跑时全局状态本来就是 running，不能拿 pill 当"第二个已开跑"的判据
+     （那样会立刻返回，runs 还没变成 2）。直接等检查器的运行中列表出现两行。 */
+  await waitFor(
+    'the second turn to start',
+    "document.querySelectorAll('#inspectRunsList > *').length >= 2",
+    20000,
+    100
+  );
+  const peak = JSON.parse(
+    await ev(
+      'JSON.stringify({runs: document.querySelectorAll(\'#inspectRunsList > *\').length,' +
+        ' pulse: document.querySelectorAll(\'#sessionList .session-item[data-running="true"]\').length,' +
+        ' sessions: document.querySelectorAll(\'#sessionList .session-item\').length})'
+    )
+  );
+  check(peak.runs >= 2, 'two turns must be running at once, saw ' + peak.runs);
+  check(peak.pulse >= 1, 'the sidebar must pulse for a running session, saw ' + peak.pulse);
+  await waitFor(
+    'both turns to settle',
+    "(function(){var pill=document.getElementById('statusPill');" +
+      "var runs=document.querySelectorAll('#inspectRunsList > *').length;" +
+      "var sessions=document.querySelectorAll('#sessionList .session-item').length;" +
+      "if(pill&&pill.dataset.state==='running') return null;" +
+      'if(runs!==0) return null;' +
+      'if(sessions < ' + (Number(before.sessions) + 2) + ') return null;' +
+      "var error=document.getElementById('errorBar');" +
+      "if(error&&!error.hidden) return JSON.stringify({error:document.getElementById('errorBarText').textContent});" +
+      'return JSON.stringify({runs:runs,sessions:sessions});})()',
+    120000,
+    250
+  );
+  const after = JSON.parse(await ev(PROBE));
+  await sleep(300);
+  const shotPath = await shot('e2e-parallel');
+  check(!after.error, 'the parallel turns must not end in an error: ' + JSON.stringify(after));
+  check(after.sessions >= Number(before.sessions) + 2, 'both turns must create a session');
+  return { peak, before, after, shotPath };
+}
 
 const runners = {
   normal: scenarioNormal,
@@ -775,6 +839,7 @@ const runners = {
   team: scenarioTeam,
   question: scenarioQuestion,
   workspace: scenarioWorkspace,
+  parallel: scenarioParallel,
 };
 
 const results = {};
