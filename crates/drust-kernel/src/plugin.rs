@@ -25,11 +25,14 @@ pub trait Plugin: Send + Sync {
 
     /// 本插件可以使用、但不强求存在的服务名。
     ///
-    /// 名字满足的条件：其他活跃插件在 [`Plugin::provides`] 里声明了它，或者它
-    /// 本身是一个活跃插件的 id。不满足时内核跳过本插件，并把缺失名字记进
-    /// [`BuildReport`](crate::BuildReport)，而不是让整个构建失败。
+    /// 名字满足的条件：其他插件在 [`Plugin::provides`] 里声明了它，或者它本身
+    /// 是一个已挂载插件的 id。不满足时内核**不会跳过本插件**：插件照常 `apply`，
+    /// 自行用 [`Ctx::get`](crate::Ctx::get) 判断能力是否可用并选择降级行为；
+    /// 缺失的名字记进 [`BuildReport::missing_optional`](crate::BuildReport)，
+    /// 绝不让构建失败。
     ///
-    /// 满足的可选依赖和硬依赖一样，会把对应提供方排在本插件之前。
+    /// 满足的可选依赖和硬依赖一样，会把对应提供方排在本插件之前；不满足时只是
+    /// 不加排序边。
     fn optional_requires(&self) -> &'static [&'static str] {
         &[]
     }

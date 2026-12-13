@@ -4,13 +4,16 @@
 //! 出现 BOM、空行、seq 不连续或 ts 倒退，都说明这份文件不是本版本写出的日志，
 //! 因此报错而不是静默接受。
 //!
-//! 本模块不做修复、不跳行、不截断；容错属于上层策略，日志层只如实拒绝。
+//! 唯一的例外是未知事件类型：新版本可能追加旧版本不认识的事件，日志是唯一事实
+//! 来源，回滚后仍要能打开会话，所以这类行被跳过、记进 [LoadedSession] 的 skipped
+//! 并发出一条告警；其余损坏仍然如实拒绝，不做修复、不截断。
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use drust_core::SessionId;
+use serde::Deserialize;
 
 use crate::envelope::Event;
 use crate::error::{Result, SessionError};
@@ -27,8 +30,22 @@ pub struct LoadedSession {
     pub header: SessionHeader,
     /// 第 2 行起的事件，按顺序。
     pub events: Vec<Event>,
+    /// 被跳过的未知事件类型，按出现顺序；旧版本 reader 读新版本日志时非空。
+    pub skipped: Vec<SkippedEvent>,
     /// 读取来源路径；内存后端为合成路径（`<memory>/<id>`）。
     pub path: PathBuf,
+}
+
+/// 读取时被跳过的一条未知事件。
+///
+/// 新版本写出的日志里可能有旧版本不认识的事件类型；日志是唯一事实来源，所以读侧
+/// 不因此拒绝整份会话，而是跳过该行并把它记下来，供上层提示"这份日志更新的版本写的"。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedEvent {
+    /// 该事件在日志里的 seq，用来向用户指出跳过了哪一行。
+    pub seq: u64,
+    /// 日志里原样写出的 `type` 标签。
+    pub event_type: String,
 }
 
 /// 进程内内存后端的合成路径：只用于错误信息与展示，不对应任何真实文件。
@@ -46,10 +63,11 @@ pub(crate) fn memory_path(id: &SessionId) -> PathBuf {
 pub fn read_session(dir: &Path, id: SessionId) -> Result<LoadedSession> {
     let path = paths::session_file(dir, &id);
     let bytes = std::fs::read(&path)?;
-    let (header, events) = parse_lines(&path, &bytes)?;
+    let (header, events, skipped) = parse_lines(&path, &bytes)?;
     Ok(LoadedSession {
         header,
         events,
+        skipped,
         path,
     })
 }
@@ -66,7 +84,7 @@ pub fn read_session(dir: &Path, id: SessionId) -> Result<LoadedSession> {
 pub fn read_memory(header: &SessionHeader, bytes: &[u8]) -> Result<LoadedSession> {
     header.validate()?;
     let path = memory_path(&header.id);
-    let (parsed, events) = parse_lines(&path, bytes)?;
+    let (parsed, events, skipped) = parse_lines(&path, bytes)?;
     if parsed != *header {
         return Err(SessionError::Header(format!(
             "in-memory session header id {} does not match the provided header id {}",
@@ -76,12 +94,16 @@ pub fn read_memory(header: &SessionHeader, bytes: &[u8]) -> Result<LoadedSession
     Ok(LoadedSession {
         header: parsed,
         events,
+        skipped,
         path,
     })
 }
 
 /// 解析一段日志字节：第 1 行是 header，其后是事件，逐行校验。
-fn parse_lines(path: &Path, bytes: &[u8]) -> Result<(SessionHeader, Vec<Event>)> {
+fn parse_lines(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(SessionHeader, Vec<Event>, Vec<SkippedEvent>)> {
     if bytes.is_empty() {
         return Err(SessionError::Empty(path.to_path_buf()));
     }
@@ -103,32 +125,97 @@ fn parse_lines(path: &Path, bytes: &[u8]) -> Result<(SessionHeader, Vec<Event>)>
     let header = parse_header(header_bytes, path)?;
 
     let mut events = Vec::new();
+    let mut skipped = Vec::new();
     let mut previous_seq = 0u64;
     let mut previous_ts = 0i64;
     for (index, line) in lines.enumerate() {
         let line_no = index as u64 + 2;
         check_line_len(line)?;
-        let event: Event =
-            serde_json::from_slice(line).map_err(|err| SessionError::corrupt(line_no, err))?;
-        event.validate()?;
-        if event.seq != previous_seq + 1 {
-            return Err(SessionError::Event {
-                seq: event.seq,
-                reason: format!("seq {} does not follow {previous_seq}", event.seq),
-            });
+        match serde_json::from_slice::<Event>(line) {
+            Ok(event) => {
+                event.validate()?;
+                check_continuity(event.seq, event.ts, previous_seq, previous_ts)?;
+                previous_seq = event.seq;
+                previous_ts = event.ts;
+                events.push(event);
+            }
+            Err(err) => {
+                // 只有"未知事件类型"才允许跳过；已知类型的数据损坏继续按 Corrupt 报错。
+                let Some(unknown) = unknown_event(line, &err) else {
+                    return Err(SessionError::corrupt(line_no, err));
+                };
+                check_continuity(unknown.seq, unknown.ts, previous_seq, previous_ts)?;
+                previous_seq = unknown.seq;
+                previous_ts = unknown.ts;
+                tracing::warn!(
+                    session = %path.display(),
+                    seq = unknown.seq,
+                    event_type = %unknown.event_type,
+                    "skipping a session event written by a newer version"
+                );
+                skipped.push(SkippedEvent {
+                    seq: unknown.seq,
+                    event_type: unknown.event_type,
+                });
+            }
         }
-        if event.ts < previous_ts {
-            return Err(SessionError::Event {
-                seq: event.seq,
-                reason: format!("ts {} is before previous ts {previous_ts}", event.ts),
-            });
-        }
-        previous_seq = event.seq;
-        previous_ts = event.ts;
-        events.push(event);
     }
 
-    Ok((header, events))
+    Ok((header, events, skipped))
+}
+
+/// 一条无法按当前事件集反序列化的未知事件；只保留定位所需的字段。
+struct UnknownEvent {
+    seq: u64,
+    ts: i64,
+    event_type: String,
+}
+
+/// seq 连续、ts 不倒退是日志的持久化不变量；被跳过的事件同样要满足它们，
+/// 否则跳过的就可能是"被篡改的日志"而不是"更新版本写的事件"。
+fn check_continuity(seq: u64, ts: i64, previous_seq: u64, previous_ts: i64) -> Result<()> {
+    if seq != previous_seq + 1 {
+        return Err(SessionError::Event {
+            seq,
+            reason: format!("seq {seq} does not follow {previous_seq}"),
+        });
+    }
+    if ts < previous_ts {
+        return Err(SessionError::Event {
+            seq,
+            reason: format!("ts {ts} is before previous ts {previous_ts}"),
+        });
+    }
+    Ok(())
+}
+
+/// 从一次失败的反序列化里识别"未知事件类型"。
+///
+/// 判据有两条：serde 报的是未知标签，且这一行确实是事件信封（seq/ts 是数字、`type`
+/// 是字符串、`data` 是对象）。已知类型的数据损坏走不到这里，仍由调用方报 Corrupt，
+/// 兼容策略不会把真正的损坏静默吞掉。
+fn unknown_event(line: &[u8], err: &serde_json::Error) -> Option<UnknownEvent> {
+    if !err.to_string().contains("unknown variant") {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct Probe {
+        seq: u64,
+        ts: i64,
+        #[serde(rename = "type")]
+        event_type: String,
+        data: serde_json::Value,
+    }
+    let probe: Probe = serde_json::from_slice(line).ok()?;
+    // 事件载荷一定序列化成对象；`data` 不是对象说明这不是一份合法事件，别当成未知事件放过。
+    if !probe.data.is_object() {
+        return None;
+    }
+    Some(UnknownEvent {
+        seq: probe.seq,
+        ts: probe.ts,
+        event_type: probe.event_type,
+    })
 }
 
 /// 只读取并校验 header 行。
@@ -407,6 +494,137 @@ mod tests {
         };
         assert!(
             matches!(err, SessionError::LineTooLarge { bytes, limit } if bytes == MAX_LINE_BYTES + 1 && limit == MAX_LINE_BYTES),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    // 旧版本 reader 读新版本日志：未知事件类型被跳过，不阻断整份会话，并记进 skipped 供上层提示。
+    #[test]
+    fn an_unknown_event_type_is_skipped_and_reported() {
+        let temp = TempDir::new("unknown-event");
+        let dir = temp.sessions();
+        let header = header();
+        let id = header.id.clone();
+
+        {
+            let mut writer = SessionWriter::create(&dir, header).expect("create writer");
+            writer
+                .append(step_ids(), EventKind::StepStarted(Empty {}))
+                .expect("append first event");
+            writer
+                .append(step_ids(), EventKind::StepEnded(Empty {}))
+                .expect("append second event");
+        }
+
+        let path = paths::session_file(&dir, &id);
+        // 未知事件的 ts 复用第一条事件的 ts：既满足不倒退，也不影响后面已知事件的校验。
+        let first_ts = read_session(&dir, id.clone())
+            .expect("load the original log")
+            .events[0]
+            .ts;
+        let text = std::fs::read_to_string(&path).expect("read log");
+        let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+        assert_eq!(lines.len(), 4, "header + two events + trailing empty");
+        let unknown = format!(
+            r#"{{"seq":2,"ts":{first_ts},"type":"future.session","data":{{"note":"from a newer version"}}}}"#
+        );
+        // 第二条已知事件跟着挪到 seq 3，让跳过之后仍然连续。
+        lines[2] = lines[2].replacen("\"seq\":2", "\"seq\":3", 1);
+        let rewritten = format!("{}\n{}\n{}\n{}", lines[0], lines[1], unknown, lines[2]);
+        std::fs::write(&path, rewritten).expect("write log with an unknown event");
+
+        let loaded = read_session(&dir, id).expect("an unknown event must not block the log");
+        assert_eq!(loaded.events.len(), 2);
+        assert_eq!(loaded.skipped.len(), 1);
+        assert_eq!(
+            loaded.skipped[0],
+            SkippedEvent {
+                seq: 2,
+                event_type: "future.session".to_string(),
+            }
+        );
+        assert_eq!(loaded.events[0].seq, 1);
+        assert_eq!(loaded.events[1].seq, 3);
+    }
+
+    // 反向测试：未知类型可以跳过，已知类型的数据损坏仍必须报错，兼容策略不能吞掉真正的损坏。
+    #[test]
+    fn a_corrupt_known_event_is_still_rejected() {
+        let temp = TempDir::new("corrupt-known");
+        let dir = temp.sessions();
+        let header = header();
+        let id = header.id.clone();
+
+        {
+            let mut writer = SessionWriter::create(&dir, header).expect("create writer");
+            writer
+                .append(step_ids(), EventKind::StepStarted(Empty {}))
+                .expect("append first event");
+            writer
+                .append(step_ids(), EventKind::StepEnded(Empty {}))
+                .expect("append second event");
+        }
+
+        let path = paths::session_file(&dir, &id);
+        let text = std::fs::read_to_string(&path).expect("read log");
+        // 只破坏第二条事件（step.ended）的载荷，第一条保持合法，错误行号才可预期。
+        let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+        assert_eq!(lines.len(), 4, "header + two events + trailing empty");
+        lines[2] = lines[2].replacen("\"data\":{}", "\"data\":7", 1);
+        assert_ne!(
+            lines[2],
+            text.split('\n').nth(2).unwrap(),
+            "step.ended payload was found"
+        );
+        std::fs::write(&path, lines.join("\n")).expect("write payload-corrupted log");
+
+        let err = match read_session(&dir, id) {
+            Ok(_) => panic!("a known event with a corrupt payload must not load"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, SessionError::Corrupt { line: 3, .. }),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    // 被跳过的未知事件也受 seq 连续性约束：空洞说明日志被改写，不能借"未知事件"之名放过。
+    #[test]
+    fn a_gap_around_a_skipped_event_is_still_rejected() {
+        let temp = TempDir::new("skipped-gap");
+        let dir = temp.sessions();
+        let header = header();
+        let id = header.id.clone();
+
+        {
+            let mut writer = SessionWriter::create(&dir, header).expect("create writer");
+            writer
+                .append(step_ids(), EventKind::StepStarted(Empty {}))
+                .expect("append first event");
+            writer
+                .append(step_ids(), EventKind::StepEnded(Empty {}))
+                .expect("append second event");
+        }
+
+        let path = paths::session_file(&dir, &id);
+        let first_ts = read_session(&dir, id.clone())
+            .expect("load the original log")
+            .events[0]
+            .ts;
+        let text = std::fs::read_to_string(&path).expect("read log");
+        let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+        assert_eq!(lines.len(), 4, "header + two events + trailing empty");
+        // seq 5 紧跟 seq 1：中间有空洞，未知事件也一样要报错。
+        let unknown = format!(r#"{{"seq":5,"ts":{first_ts},"type":"future.session","data":{{}}}}"#);
+        let rewritten = format!("{}\n{}\n{}\n{}", lines[0], lines[1], unknown, lines[2]);
+        std::fs::write(&path, rewritten).expect("write gapped log with an unknown event");
+
+        let err = match read_session(&dir, id) {
+            Ok(_) => panic!("a gap around a skipped event must not load"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, SessionError::Event { seq: 5, .. }),
             "unexpected error: {err:?}"
         );
     }

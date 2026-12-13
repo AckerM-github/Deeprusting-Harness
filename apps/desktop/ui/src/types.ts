@@ -199,20 +199,41 @@ export interface ScheduleEntry {
   prompt: string;
   /** 间隔秒数；按每日 at 触发时为 null。 */
   everySecs: number | null;
-  /** 每日触发的 UTC `HH:MM`；按间隔触发时为 null。 */
+  /** 每日触发的墙上时间 `HH:MM`；按间隔触发时为 null。 */
   at: string | null;
+  /** `at` 所用的时区偏移（秒，东正西负）；缺省表示 UTC。 */
+  utcOffsetSecs?: number | null;
   paused: boolean;
   /** 上次触发时间（epoch 秒）；从未触发为 null。 */
   lastFired: number | null;
   /** 下次触发时间（epoch 秒）；暂停为 null。 */
   nextAt: number | null;
+  /** 后台轮正在跑这个任务；只随 schedule_list 返回，从不落盘。 */
+  running?: boolean;
 }
 
-/** schedule_create 的输入；everySecs 与 at 二选一。 */
+/** schedule_create / schedule_update 的输入；everySecs 与 at 二选一。 */
 export interface ScheduleInput {
   prompt: string;
   everySecs?: number | null;
+  /** 每日触发的墙上时间 `HH:MM`，与 utcOffsetSecs 一起解释。 */
   at?: string | null;
+  /** `at` 所在的时区偏移（秒）；缺省按 UTC 解释。 */
+  utcOffsetSecs?: number | null;
+}
+
+/** 后台定时轮的状态变化，随 `schedules-changed` 事件到达。 */
+export interface ScheduleChange {
+  /** started：后台轮刚开始；finished：已收尾并写好触发日志。 */
+  phase: "started" | "finished";
+  /** 任务 id。 */
+  schedule: string;
+  /** 本轮新建的会话 id；出错或还没建会话时缺省。 */
+  session?: string;
+  /** 这一轮的错误信息；成功时缺省。 */
+  error?: string;
+  /** 触发来源；后台定时轮固定 schedule。 */
+  source: string;
 }
 
 /** 用量汇总的总计；金额单位美元，未定价模型的成本按 0 计。 */
@@ -382,8 +403,16 @@ export interface Bridge {
   windowStartDrag(): Promise<void>;
   scheduleList(): Promise<ScheduleEntry[]>;
   scheduleCreate(input: ScheduleInput): Promise<ScheduleEntry>;
+  /** 改写任务提示词与节奏；id 不存在时报错。 */
+  scheduleUpdate(id: string, input: ScheduleInput): Promise<ScheduleEntry>;
   scheduleToggle(id: string, paused?: boolean | null): Promise<ScheduleEntry>;
   scheduleDelete(id: string): Promise<boolean>;
+  /** 取消正在跑的这一轮；true 表示确实打断了一个在跑的后台轮。 */
+  scheduleCancel(id: string): Promise<boolean>;
+  /** 订阅后台轮状态变化；返回取消订阅函数。 */
+  onSchedulesChanged(handler: (change: ScheduleChange) => void): Promise<() => void>;
+  /** 订阅「后台轮新建了会话」，侧栏需要刷新；返回取消订阅函数。 */
+  onSessionsChanged(handler: () => void): Promise<() => void>;
   pluginsGet(): Promise<PluginInventory>;
   /** 提交改过的插件配置；返回写回之后的新清单。 */
   pluginsSet(patches: PluginPatch[]): Promise<PluginInventory>;

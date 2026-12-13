@@ -6,7 +6,7 @@
 //! 锁，再与 server 通信；所有变更由 `operations` 互斥锁串行化。
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex as StdMutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use drust_tools::{Registry, Tool};
@@ -29,12 +29,15 @@ const TOOL_LIST_TIMEOUT: Duration = Duration::from_secs(5);
 /// 失败后留给 stderr 读取任务排空管道的时间。
 const STDERR_SETTLE: Duration = Duration::from_millis(100);
 
+/// 尚未被 take_transitions 取走的启动期状态上限；溢出时丢最旧的转换。
+const MAX_PENDING_TRANSITIONS: usize = 64;
+
 /// 单个 server 起不来时 [`McpHost::start`] 的行为。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpStartupPolicy {
     /// 记录并打日志后继续启动其余 server。
     Warn,
-    /// 记录并打日志后停止启动其余 server。
+    /// 记录并打日志后停止实际启动其余 server；剩余 server 以 skipped 失败进表。
     Fail,
 }
 
@@ -69,6 +72,37 @@ pub struct McpServerStatus {
     pub last_error_at: Option<i64>,
 }
 
+/// 一次 server 生命周期状态转换，host 用它向会话层产出 mcp.server 事件。
+///
+/// state 与 drust-session 的 McpServerData.state 取同样的字符串：
+/// starting / ready / failed / stopped；detail 携带失败原因等附加信息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateChange {
+    /// 配置里的 server 名。
+    pub server: String,
+    /// 生命周期状态字符串。
+    pub state: &'static str,
+    /// 失败原因等附加信息；正常状态为 None。
+    pub detail: Option<String>,
+}
+
+impl StateChange {
+    /// 构造一次状态转换。
+    fn new(server: impl Into<String>, state: &'static str, detail: Option<String>) -> Self {
+        Self {
+            server: server.into(),
+            state,
+            detail,
+        }
+    }
+}
+
+/// 状态变化回调。
+///
+/// host 每次状态转换后同步调用（不持有 entry 锁），供上层把 mcp.server 事件
+/// 写进会话日志；回调应自行做同步入队，不要阻塞调用线程。
+pub type StateListener = Arc<dyn Fn(StateChange) + Send + Sync>;
+
 /// 一个存活的 server 保持可访问所需的全部状态。
 struct Entry {
     config: McpServerConfig,
@@ -80,6 +114,18 @@ struct Entry {
 }
 
 impl Entry {
+    /// 构造正在启动的 entry；connect 完成前它让并发 status() 看到中间态。
+    fn starting(config: McpServerConfig, started_at: i64) -> Self {
+        Self {
+            config,
+            state: ServerState::Starting,
+            client: None,
+            tools: Vec::new(),
+            started_at,
+            last_error_at: None,
+        }
+    }
+
     /// 构造握手与列工具都成功的 entry。
     fn ready(
         config: McpServerConfig,
@@ -164,12 +210,49 @@ struct Attempt {
 /// 持有 entry 锁：先快照所需数据、释放锁，再与 server 通信。
 pub struct McpHost {
     entries: RwLock<BTreeMap<String, Entry>>,
-    /// 串行化变更操作，避免两次 `restart` 争抢同一个 server。
+    /// 串行化变更操作，避免两次 restart 争抢同一个 server。
     operations: Mutex<()>,
     launcher: Arc<dyn TransportLauncher>,
+    /// 状态变化回调；None 时转换只留在 transitions 队列里。
+    listener: RwLock<Option<StateListener>>,
+    /// 尚未被 take_transitions 取走的状态转换（启动期补发用）。
+    transitions: StdMutex<Vec<StateChange>>,
 }
 
 impl McpHost {
+    /// 用给定启动器构造空 host。
+    fn with_launcher(launcher: Arc<dyn TransportLauncher>) -> Self {
+        Self {
+            entries: RwLock::new(BTreeMap::new()),
+            operations: Mutex::new(()),
+            launcher,
+            listener: RwLock::new(None),
+            transitions: StdMutex::new(Vec::new()),
+        }
+    }
+
+    /// 注册状态变化回调：之后每次状态转换都会同步调用它。
+    ///
+    /// 启动期（start 返回之前）产生的转换用 take_transitions 取走，之后的变化
+    /// 才走回调；上层应在 start 之后先取一次 take_transitions 再安装回调。
+    pub fn set_listener(&self, listener: StateListener) {
+        *self
+            .listener
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(listener);
+    }
+
+    /// 取走并清空尚未消费的状态转换。
+    ///
+    /// 上层启动时还没装回调，启动期间的 starting/ready/failed 只能靠这里补发。
+    pub fn take_transitions(&self) -> Vec<StateChange> {
+        let mut guard = self
+            .transitions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *guard)
+    }
+
     /// 启动 `settings` 里的所有 server，返回拥有它们的 host。
     ///
     /// 启动、握手或列工具失败的 server 不会让 host panic：它的
@@ -187,26 +270,34 @@ impl McpHost {
         startup: McpStartupPolicy,
         launcher: Arc<dyn TransportLauncher>,
     ) -> McpHost {
-        let host = Self {
-            entries: RwLock::new(BTreeMap::new()),
-            operations: Mutex::new(()),
-            launcher,
-        };
+        let host = Self::with_launcher(launcher);
+        // 首个失败的名字；一旦设置，后续 server 只记录跳过，不再实际启动。
+        let mut skipped_after: Option<String> = None;
         for config in &settings.servers {
+            if let Some(first_failure) = &skipped_after {
+                let now = now_epoch_secs();
+                let reason =
+                    format!("skipped: startup policy fail (first failure: {first_failure})");
+                tracing::error!(
+                    server = %config.name,
+                    "mcp server not started because an earlier server failed under the fail policy"
+                );
+                host.store(Entry::failed(
+                    config.clone(),
+                    reason,
+                    String::new(),
+                    now,
+                    now,
+                ));
+                continue;
+            }
+            host.begin_starting(config);
             let Attempt { entry, .. } = host.connect(config.clone()).await;
             let failure = match &entry.state {
                 ServerState::Failed { reason, .. } => Some(reason.clone()),
                 ServerState::Starting | ServerState::Ready => None,
             };
-            {
-                let mut entries = host.write_entries();
-                if entries.insert(config.name.clone(), entry).is_some() {
-                    tracing::warn!(
-                        server = %config.name,
-                        "duplicate mcp server name; the last definition wins"
-                    );
-                }
-            }
+            host.store(entry);
             if let Some(reason) = failure {
                 if startup == McpStartupPolicy::Fail {
                     tracing::error!(
@@ -214,9 +305,10 @@ impl McpHost {
                         reason = %reason,
                         "mcp server failed to start; skipping the remaining servers"
                     );
-                    return host;
+                    skipped_after = Some(config.name.clone());
+                } else {
+                    tracing::warn!(server = %config.name, reason = %reason, "mcp server failed to start");
                 }
-                tracing::warn!(server = %config.name, reason = %reason, "mcp server failed to start");
             }
         }
         host
@@ -242,9 +334,9 @@ impl McpHost {
                 )));
             }
         }
-        let name = config.name.clone();
+        self.begin_starting(&config);
         let Attempt { entry, error } = self.connect(config).await;
-        self.write_entries().insert(name, entry);
+        self.store(entry);
         match error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -261,7 +353,12 @@ impl McpHost {
         let _guard = self.operations.lock().await;
         let removed = self.write_entries().remove(name);
         match removed {
-            Some(_) => Ok(()),
+            Some(entry) => {
+                // 先放掉 entry 锁再丢弃进程（Drop 里会同步清理进程树），然后广播 stopped。
+                drop(entry);
+                self.emit(StateChange::new(name.to_string(), "stopped", None));
+                Ok(())
+            }
             None => Err(unknown_server(name)),
         }
     }
@@ -284,12 +381,14 @@ impl McpHost {
         };
         // 先丢弃旧进程（及其客户端）再拉起替代者，
         // 这样重启失败也不会留下两个子进程。
-        {
-            let mut entries = self.write_entries();
-            entries.remove(name);
+        let removed = self.write_entries().remove(name);
+        if let Some(entry) = removed {
+            drop(entry);
+            self.emit(StateChange::new(name.to_string(), "stopped", None));
         }
+        self.begin_starting(&config);
         let Attempt { entry, error } = self.connect(config).await;
-        self.write_entries().insert(name.to_string(), entry);
+        self.store(entry);
         match error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -297,7 +396,11 @@ impl McpHost {
     }
 
     /// 按名字排序快照所有 server。
+    ///
+    /// 快照前先探测每个 Ready server 的子进程是否还活着：进程已退出则把它纠正
+    /// 为 Failed（带最近 stderr 尾部）并广播 failed 转换。
     pub fn status(&self) -> Vec<McpServerStatus> {
+        self.refresh_liveness();
         self.read_entries().values().map(Entry::status).collect()
     }
 
@@ -312,6 +415,8 @@ impl McpHost {
     /// 当前实现不会返回 `Err`：被注册表拒绝的工具记日志后略过。保留 `Result`
     /// 是为了与注册表 API 保持一致。
     pub async fn register_tools(&self, registry: &mut Registry) -> Result<Vec<String>, McpError> {
+        // 注册前刷新存活：已退出的 server 不能把过期工具注进注册表。
+        self.refresh_liveness();
         let ready: Vec<(Arc<McpClient>, Vec<McpTool>)> = {
             let entries = self.read_entries();
             entries
@@ -341,6 +446,96 @@ impl McpHost {
             }
         }
         Ok(registered)
+    }
+
+    /// 记录一次正在启动，并入队/广播 starting。
+    fn begin_starting(&self, config: &McpServerConfig) {
+        let started_at = now_epoch_secs();
+        self.store(Entry::starting(config.clone(), started_at));
+    }
+
+    /// 写入 entry，并广播它的状态。
+    fn store(&self, entry: Entry) {
+        let change = state_change(&entry);
+        let name = entry.config.name.clone();
+        {
+            let mut entries = self.write_entries();
+            if let Some(previous) = entries.insert(name, entry) {
+                // 正常路径（begin_starting 再 store）覆盖的是自己刚插入的 Starting，
+                // 只有配置里出现同名 server 时才是真正的后者覆盖前者。
+                if !matches!(previous.state, ServerState::Starting) {
+                    tracing::warn!(
+                        server = %previous.config.name,
+                        "duplicate mcp server name; the last definition wins"
+                    );
+                }
+            }
+        }
+        self.emit(change);
+    }
+
+    /// 入队并广播一次状态转换。
+    ///
+    /// 必须在不持有 entry 锁时调用：监听器可能重入 host（例如立刻查状态）。
+    fn emit(&self, change: StateChange) {
+        let listener = {
+            let mut queue = self
+                .transitions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if queue.len() == MAX_PENDING_TRANSITIONS {
+                queue.remove(0);
+            }
+            queue.push(change.clone());
+            self.listener
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        };
+        if let Some(listener) = listener {
+            listener(change);
+        }
+    }
+
+    /// 探测所有 Ready server 的子进程；已退出的纠正为 Failed 并广播。
+    ///
+    /// status() 与 register_tools() 之前必须做这一步，否则 MCP server 崩溃后
+    /// host 会永远报告 Ready，并继续注入已经不可用的工具。
+    fn refresh_liveness(&self) -> Vec<StateChange> {
+        let mut changes = Vec::new();
+        let mut dead_clients = Vec::new();
+        {
+            let mut entries = self.write_entries();
+            for entry in entries.values_mut() {
+                let Some(client) = entry.client.as_ref() else {
+                    continue;
+                };
+                if client.is_alive() {
+                    continue;
+                }
+                let stderr_tail = client.stderr_tail();
+                tracing::warn!(
+                    server = %entry.config.name,
+                    "mcp server process exited unexpectedly; marking it failed"
+                );
+                entry.state = ServerState::Failed {
+                    reason: "server process exited unexpectedly".into(),
+                    stderr_tail,
+                };
+                entry.last_error_at = Some(now_epoch_secs());
+                entry.tools.clear();
+                if let Some(client) = entry.client.take() {
+                    dead_clients.push(client);
+                }
+                changes.push(state_change(entry));
+            }
+        }
+        // 客户端 Drop 会同步清理子进程树，放在 entry 锁外，避免边持锁边等进程退出。
+        drop(dead_clients);
+        for change in &changes {
+            self.emit(change.clone());
+        }
+        changes
     }
 
     /// 一次「spawn + 握手 + tools/list」尝试。不会 panic；失败同时体现在返回的
@@ -432,6 +627,16 @@ impl McpHost {
     }
 }
 
+/// 把 entry 的当前状态映射成对外广播的状态转换。
+fn state_change(entry: &Entry) -> StateChange {
+    let (state, detail) = match &entry.state {
+        ServerState::Starting => ("starting", None),
+        ServerState::Ready => ("ready", None),
+        ServerState::Failed { reason, .. } => ("failed", Some(reason.clone())),
+    };
+    StateChange::new(entry.config.name.clone(), state, detail)
+}
+
 /// 构造失败 entry；先等一下让 stderr 读取任务把管道里剩余内容写完。
 async fn failed_entry(
     config: McpServerConfig,
@@ -460,6 +665,7 @@ fn unknown_server(name: &str) -> McpError {
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
@@ -474,6 +680,8 @@ mod tests {
         handshake_error: Option<String>,
         tools: Vec<Value>,
         stderr: String,
+        /// 存活位；测试把它翻成 false 来模拟 server 进程退出。
+        alive: Arc<AtomicBool>,
     }
 
     impl MockTransport {
@@ -492,6 +700,7 @@ mod tests {
                     })
                     .collect(),
                 stderr: String::new(),
+                alive: Arc::new(AtomicBool::new(true)),
             })
         }
 
@@ -501,6 +710,7 @@ mod tests {
                 handshake_error: Some("initialize rejected".into()),
                 tools: Vec::new(),
                 stderr: stderr.into(),
+                alive: Arc::new(AtomicBool::new(true)),
             })
         }
     }
@@ -540,6 +750,10 @@ mod tests {
 
         fn stderr_tail(&self) -> String {
             self.stderr.clone()
+        }
+
+        fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::SeqCst)
         }
     }
 
@@ -738,24 +952,233 @@ mod tests {
         assert!(host.status().is_empty());
     }
 
-    /// Fail 策略在首个失败后停止，但仍返回 host 且失败可查。
-    /// Fail 策略在首个失败后停止启动，但仍返回 host 且失败可查。
+    /// Fail 策略在首个失败后停止实际启动，但后续 server 仍以 skipped 失败进表。
     #[tokio::test]
-    async fn fail_policy_stops_after_the_first_failure_but_returns_a_host() {
+    async fn fail_policy_stops_starting_but_records_the_remaining_servers() {
+        // 第二个 transport 故意不提供：若实现仍在 Fail 后继续连接，就会用光剧本并
+        // 产生 no scripted transport left 的失败原因，测试可据此发现回归。
         let host = McpHost::start_with(
             &settings(&["broken", "later"]),
             McpStartupPolicy::Fail,
-            scripted_launcher(vec![
-                MockTransport::failing("nope"),
-                MockTransport::ready(&["x"]),
-            ]),
+            scripted_launcher(vec![MockTransport::failing("nope")]),
         )
         .await;
 
         let status = host.status();
-        assert_eq!(status.len(), 1);
+        assert_eq!(status.len(), 2);
         assert_eq!(status[0].name, "broken");
         assert!(matches!(&status[0].state, ServerState::Failed { .. }));
+        assert_eq!(status[1].name, "later");
+        match &status[1].state {
+            ServerState::Failed { reason, .. } => {
+                assert!(reason.contains("skipped"), "reason: {reason}");
+                assert!(reason.contains("broken"), "reason: {reason}");
+            }
+            other => panic!("expected a skipped failed server, got {other:?}"),
+        }
+        assert!(status[1].last_error_at.is_some());
+
+        let transitions = host.take_transitions();
+        let observed: Vec<(&str, &str)> = transitions
+            .iter()
+            .map(|change| (change.server.as_str(), change.state))
+            .collect();
+        assert_eq!(
+            observed,
+            vec![
+                ("broken", "starting"),
+                ("broken", "failed"),
+                ("later", "failed"),
+            ]
+        );
+    }
+
+    /// 启动成功会依次广播 starting → ready，且 take_transitions 取走一次后清空。
+    #[tokio::test]
+    async fn start_records_starting_then_ready_transitions() {
+        let host = McpHost::start_with(
+            &settings(&["alpha"]),
+            McpStartupPolicy::Warn,
+            scripted_launcher(vec![MockTransport::ready(&["a"])]),
+        )
+        .await;
+
+        assert_eq!(
+            host.take_transitions(),
+            vec![
+                StateChange::new("alpha", "starting", None),
+                StateChange::new("alpha", "ready", None),
+            ]
+        );
+        assert!(host.take_transitions().is_empty());
+    }
+
+    /// 握手失败会广播 starting → failed，detail 带上失败原因。
+    #[tokio::test]
+    async fn failed_start_records_starting_then_failed_transition() {
+        let host = McpHost::start_with(
+            &settings(&["crashy"]),
+            McpStartupPolicy::Warn,
+            scripted_launcher(vec![MockTransport::failing("boom")]),
+        )
+        .await;
+
+        let transitions = host.take_transitions();
+        assert_eq!(transitions.len(), 2);
+        assert_eq!(transitions[0], StateChange::new("crashy", "starting", None));
+        assert_eq!(transitions[1].server, "crashy");
+        assert_eq!(transitions[1].state, "failed");
+        let detail = transitions[1].detail.as_deref().unwrap_or_default();
+        assert!(detail.contains("handshake"), "detail: {detail}");
+    }
+
+    /// restart 广播 stopped → starting → ready，remove 广播 stopped。
+    #[tokio::test]
+    async fn remove_and_restart_emit_stopped_transitions() {
+        let host = McpHost::start_with(
+            &settings(&["flaky"]),
+            McpStartupPolicy::Warn,
+            scripted_launcher(vec![
+                MockTransport::ready(&["a"]),
+                MockTransport::ready(&["b"]),
+            ]),
+        )
+        .await;
+        host.take_transitions();
+
+        host.restart("flaky").await.expect("restart");
+        let transitions = host.take_transitions();
+        let observed: Vec<(&str, &str)> = transitions
+            .iter()
+            .map(|change| (change.server.as_str(), change.state))
+            .collect();
+        assert_eq!(
+            observed,
+            vec![
+                ("flaky", "stopped"),
+                ("flaky", "starting"),
+                ("flaky", "ready")
+            ]
+        );
+
+        host.remove("flaky").await.expect("remove");
+        assert_eq!(
+            host.take_transitions(),
+            vec![StateChange::new("flaky", "stopped", None)]
+        );
+        assert!(host.status().is_empty());
+    }
+
+    /// 安装监听器后，之后的状态转换会实时回调。
+    #[tokio::test]
+    async fn listener_receives_transitions_after_start() {
+        let host = McpHost::start_with(
+            &McpSettings::default(),
+            McpStartupPolicy::Warn,
+            scripted_launcher(vec![MockTransport::ready(&["a"])]),
+        )
+        .await;
+        assert!(host.take_transitions().is_empty());
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        host.set_listener(Arc::new(move |change: StateChange| {
+            sink.lock().expect("listener lock").push(change);
+        }));
+
+        host.add(config("beta")).await.expect("add");
+        let seen_guard = seen.lock().expect("listener lock");
+        let observed: Vec<(&str, &str)> = seen_guard
+            .iter()
+            .map(|change| (change.server.as_str(), change.state))
+            .collect();
+        assert_eq!(observed, vec![("beta", "starting"), ("beta", "ready")]);
+        // 实时回调之后，转换仍留在队列里供启动期补发逻辑去重使用。
+        assert_eq!(host.take_transitions().len(), 2);
+    }
+
+    /// connect 完成前 status() 就能看到 Starting 中间态。
+    #[tokio::test]
+    async fn starting_state_is_visible_before_the_connect_finishes() {
+        let host = McpHost::start_with(
+            &McpSettings::default(),
+            McpStartupPolicy::Warn,
+            scripted_launcher(Vec::new()),
+        )
+        .await;
+        host.take_transitions();
+
+        host.begin_starting(&config("slow"));
+        let status = host.status();
+        assert_eq!(status.len(), 1);
+        assert_eq!(status[0].name, "slow");
+        assert_eq!(status[0].state, ServerState::Starting);
+        assert_eq!(status[0].tool_count, 0);
+        assert_eq!(
+            host.take_transitions(),
+            vec![StateChange::new("slow", "starting", None)]
+        );
+    }
+
+    /// 子进程死亡后 status() 会纠正状态并广播一次 failed（不重复广播）。
+    #[tokio::test]
+    async fn dead_child_is_marked_failed_by_status_and_emits_transition() {
+        let transport = MockTransport::ready(&["x"]);
+        let alive = Arc::clone(&transport.alive);
+        let host = McpHost::start_with(
+            &settings(&["sudden"]),
+            McpStartupPolicy::Warn,
+            scripted_launcher(vec![transport]),
+        )
+        .await;
+        host.take_transitions();
+
+        alive.store(false, Ordering::SeqCst);
+        let status = host.status();
+        assert_eq!(status.len(), 1);
+        assert_eq!(status[0].tool_count, 0);
+        assert!(status[0].last_error_at.is_some());
+        match &status[0].state {
+            ServerState::Failed {
+                reason,
+                stderr_tail,
+            } => {
+                assert!(reason.contains("exited"), "reason: {reason}");
+                assert!(stderr_tail.is_empty(), "stderr: {stderr_tail:?}");
+            }
+            other => panic!("expected a failed server, got {other:?}"),
+        }
+        let transitions = host.take_transitions();
+        assert_eq!(transitions.len(), 1);
+        assert_eq!(transitions[0].state, "failed");
+        assert!(transitions[0]
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("exited"));
+
+        // 再查一次不应重复广播。
+        host.status();
+        assert!(host.take_transitions().is_empty());
+    }
+
+    /// register_tools 注册前刷新存活：死掉的 server 不注入工具。
+    #[tokio::test]
+    async fn register_tools_refreshes_liveness_before_registering() {
+        let transport = MockTransport::ready(&["ping"]);
+        let alive = Arc::clone(&transport.alive);
+        let host = McpHost::start_with(
+            &settings(&["gone"]),
+            McpStartupPolicy::Warn,
+            scripted_launcher(vec![transport]),
+        )
+        .await;
+        alive.store(false, Ordering::SeqCst);
+
+        let mut registry = Registry::new();
+        let registered = host.register_tools(&mut registry).await.expect("register");
+        assert!(registered.is_empty(), "registered: {registered:?}");
+        assert!(registry.names().is_empty());
     }
 
     /// StderrTail 只保留最近的字节，并正确处理非 UTF-8。

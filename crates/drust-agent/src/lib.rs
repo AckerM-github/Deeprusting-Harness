@@ -35,7 +35,7 @@ pub use context::{estimate_tokens, plan, ContextPlan};
 /// 循环的失败类型与结果别名。
 pub use error::{AgentError, Result};
 /// 工具调用事件总线：同步策略钩子，可以一票否决。
-pub use events::{Denial, EventBus, ToolCallEvent, ToolCallHandler, Verdict};
+pub use events::{Denial, EventBus, PolicyHook, ToolCallEvent, ToolCallHandler, Verdict};
 /// 执行 seam：把一批已宣告的调用变成逐个完成的结果。
 pub use executor::{NativeExecutor, ToolExecutor, ToolRun};
 /// 循环的观察者回调。

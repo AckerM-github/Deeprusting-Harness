@@ -724,6 +724,42 @@ async function scenarioTeam() {
   const shotChild = await shot('e2e-team-child');
   return { done, tree, child, shotPath, shotChild };
 }
+
+/* ------------------------------------------------------------ workspace -- */
+
+/* 一轮里改了文件：最后一轮下面必须出现「工作区改动」卡片，点开能看到 git 补丁。
+   假 provider 的提示词分支会把 e2e-workspace-probe.txt 写出来（未跟踪文件走 --no-index 兜底）。 */
+async function scenarioWorkspace() {
+  const before = JSON.parse(await ev(PROBE));
+  await sendPrompt('请改文件验证工作区 diff zeta');
+  await waitFor('turn to start', RUNNING_EXPR, 30000, 100);
+  await waitTurnSettled(before.flowChars);
+  const card = await waitFor(
+    'the workspace card',
+    "!!document.querySelector('section[aria-label=\"工作区改动\"]')",
+    30000,
+    120
+  );
+  const rows = await ev(
+    "document.querySelectorAll('section[aria-label=\"工作区改动\"] li').length"
+  );
+  await ev(
+    "(function(){var b=document.querySelector('section[aria-label=\"工作区改动\"] li button');" +
+      'if(b) b.click();return !!b;})()'
+  );
+  const diffChars = await waitFor(
+    'the diff body',
+    "(function(){var li=document.querySelector('section[aria-label=\"工作区改动\"] li[data-open=\"true\"]');" +
+      "var pre=li && li.querySelector('pre');return pre ? pre.textContent.length : 0;})()",
+    30000,
+    150
+  );
+  await sleep(300);
+  const shotPath = await shot('e2e-workspace');
+  check(Number(rows) > 0, 'the workspace card must list the changed file, got ' + rows);
+  check(Number(diffChars) > 0, 'the diff must render, got ' + diffChars + ' chars');
+  return { rows, diffChars, card, shotPath };
+}
 /* -------------------------------------------------------------- scenario -- */
 
 const runners = {
@@ -738,6 +774,7 @@ const runners = {
   tasks: scenarioTasks,
   team: scenarioTeam,
   question: scenarioQuestion,
+  workspace: scenarioWorkspace,
 };
 
 const results = {};

@@ -47,6 +47,9 @@ const TODO_ARGS = {
 
 const SHELL_ARGS = { command: 'echo drust-approval-probe' };
 
+/* 工作区 diff 场景用 write_file：edit_file 需要 old/new 两段文本，空文件不好造。 */
+const EDIT_ARGS = { path: 'e2e-workspace-probe.txt', content: 'workspace diff probe\n' };
+
 const TEAM_ARGS = {
   tasks: [
     { prompt: '子任务甲：列出当前目录' },
@@ -75,6 +78,8 @@ function chooseTool(messages, tools) {
   }
   const pick = /团队|team/i.test(text)
     ? { name: 'team', args: TEAM_ARGS }
+    : /改文件|工作区|workspace/i.test(text)
+        ? { name: 'write_file', args: EDIT_ARGS }
     : /任务清单|todo/i.test(text)
       ? { name: 'todo_write', args: TODO_ARGS }
       : /提问|问题|question/i.test(text)

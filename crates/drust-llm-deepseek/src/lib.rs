@@ -8,6 +8,6 @@ pub mod factory;
 pub mod provider;
 
 /// 注册表工厂。
-pub use factory::DeepSeekFactory;
+pub use factory::{resolve_api_key, DeepSeekFactory};
 /// 以 deepseek 名字上报的 provider。
 pub use provider::DeepSeekProvider;

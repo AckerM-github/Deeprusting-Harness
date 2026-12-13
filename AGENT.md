@@ -213,7 +213,7 @@ JSON 回灌宿主注册表），审批与沙箱仍逐次生效；不把 JS 运�
 - **桌面沙箱**：Tauri 进程内 `windows` crate 的 Job Object 与受限 token 要按 `drust-sandbox-windows` 的既有顺序创建，别在 UI 线程做阻塞调用。
 
 - **release 与 dist 是两份文件**：`cargo build --release` 只更新 `target/release`；分发用 `scripts/package.ps1`（复制 exe、重打 zip）。改完 UI 必须先 `npm run build` 再编 Rust。
-- **e2e 场景是十个**：`normal/approval/abort/rename/search/settings/usage/tasks/team/question`；`delete` 要显式加。改 UI 选择器时同步改 `apps/desktop/e2e.mjs`，否则端到端会静默漏测。
+- **e2e 场景是十一个**：`normal/approval/abort/rename/search/settings/usage/tasks/team/question/workspace`；`delete` 要显式加。改 UI 选择器时同步改 `apps/desktop/e2e.mjs`，否则端到端会静默漏测。
 
 ## 12. 文档维护
 

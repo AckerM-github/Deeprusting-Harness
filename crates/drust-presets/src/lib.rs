@@ -34,7 +34,10 @@ pub use inventory::{
     inventory, save_plugin_patch, PluginInventory, PluginPatch, PluginReport, PluginRow,
 };
 /// 预设加载入口与结果类型。
-pub use preset::{builtin_names, layers, load, load_with, Preset, PresetOptions};
+pub use preset::{
+    builtin_names, layers, load, load_with, locate_failure_in_layers, locate_plugin_line, Preset,
+    PresetOptions,
+};
 /// 本 crate 内置的工具插件组。
 pub use tools::{FsTools, NoopPlugin, ShellTools, WebTools};
 

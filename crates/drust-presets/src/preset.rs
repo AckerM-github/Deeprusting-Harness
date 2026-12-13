@@ -127,7 +127,11 @@ pub fn load(data_dir: Option<&Path>, name: &str) -> Result<Preset, PresetError> 
     let registry = crate::factory_registry();
     let assembly = assemble_located(&registry, &layers, &paths)?;
 
-    let builder = Kernel::builder().mount(Mounted::bare(HostPlugin));
+    // 真实装配路径显式打开配置校验：坏配置在 apply 之前就以带 JSON Pointer 的
+    // KernelError::Config 暴露，再由 locate_failure 定位到 TOML 行。
+    let builder = Kernel::builder()
+        .validate_config(true)
+        .mount(Mounted::bare(HostPlugin));
     let kernel = assembly.mount_into(builder).build()?;
     let host = kernel
         .get::<ToolHost>()
@@ -258,12 +262,110 @@ fn locate_failure(
         return match paths.get(index).and_then(Option::as_ref) {
             Some(path) => PresetError::Toml {
                 path: path.clone(),
-                message: failure.to_string(),
+                message: with_source_line(path, &failure),
             },
             None => bundle_error(failure),
         };
     }
     bundle_error(error)
+}
+
+/// 把失败定位到层文件里声明该插件 id 的行。
+///
+/// 只有错误本身带“肇事插件 id”时才定位（配置校验、工厂失败、未知排序目标、
+/// apply 失败…）；定位不到时保留原始错误文本，绝不编造行号。
+fn with_source_line(path: &Path, failure: &KernelError) -> String {
+    let message = failure.to_string();
+    let Some(id) = failure_plugin_id(failure) else {
+        return message;
+    };
+    match locate_plugin_line(path, id) {
+        Some(line) => format!("{message} (line {line})"),
+        None => message,
+    }
+}
+
+// 从错误里取出“哪个插件行该负责”；组合级错误（如环）没有单一肇事者。
+fn failure_plugin_id(failure: &KernelError) -> Option<&str> {
+    match failure {
+        KernelError::Config { plugin, .. } => Some(plugin.as_str()),
+        KernelError::Apply { id, .. } => Some(id.as_str()),
+        KernelError::UnknownRequirement { plugin, .. } => Some(plugin.as_str()),
+        KernelError::UnknownPlugin { id } => Some(id.as_str()),
+        KernelError::UnknownOrderTarget { plugin, .. } => Some(plugin.as_str()),
+        KernelError::Bundle(bundle) => match bundle {
+            BundleError::DuplicateId { id }
+            | BundleError::InvalidId { id }
+            | BundleError::MissingFactory { id, .. }
+            | BundleError::Factory { id, .. }
+            | BundleError::UnknownOrderTarget { id, .. }
+            | BundleError::PluginChanged { id, .. } => Some(id.as_str()),
+            BundleError::IdMismatch { declared, .. } => Some(declared.as_str()),
+            BundleError::Toml(_) => None,
+        },
+        KernelError::Cycle(_)
+        | KernelError::Duplicate(_)
+        | KernelError::MissingService { .. }
+        | KernelError::NothingApplied { .. } => None,
+    }
+}
+
+/// 把自己装配 kernel 的宿主（如 runtime）的错误定位到用户层文件与行号。
+///
+/// [load] 内部走同一套归因；runtime 之类自己建 kernel 的宿主拿不到层路径，
+/// 可以在装配失败后调用本函数，把 [KernelError] 里的肇事插件 id 映射回
+/// `<data_dir>/presets/<name>.toml` 或 `<data_dir>/plugins.toml` 的具体行。
+///
+/// 由窄到宽查找：同一 id 可能同时出现在预设层与 plugins.toml，最窄一层才是
+/// 用户实际要改的那行。内置层（仓库自带 TOML）出错属于仓库 bug，返回 None。
+pub fn locate_failure_in_layers(
+    data_dir: Option<&Path>,
+    name: &str,
+    failure: &KernelError,
+) -> Option<(PathBuf, usize)> {
+    let id = failure_plugin_id(failure)?;
+    let (_, paths) = layers_with_paths(data_dir, name).ok()?;
+    paths
+        .iter()
+        .rev()
+        .flatten()
+        .find_map(|path| locate_plugin_line(path, id).map(|line| (path.clone(), line)))
+}
+
+/// 在 TOML 文件里找出 `id = "<id>"` 所在的 1 基行号。
+///
+/// 逐行扫描而不是用 toml 的 span：kernel 的配置错误只带插件 id，不带源位置；
+/// 行扫描对两种引号、缩进与行尾注释都成立，且文件读不了时安静地返回 `None`。
+pub fn locate_plugin_line(path: &Path, id: &str) -> Option<usize> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines()
+        .position(|line| line_declares_id(line, id))
+        .map(|index| index + 1)
+}
+
+// 判断一行是否是 `id = "<id>"` 形式的行（忽略缩进、引号风格与行尾注释）。
+fn line_declares_id(line: &str, id: &str) -> bool {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return false;
+    }
+    let Some((key, value)) = line.split_once('=') else {
+        return false;
+    };
+    if key.trim() != "id" {
+        return false;
+    }
+    // 去掉可能存在的行尾注释：引号内的内容不含注释起始符，因此从两侧引号截取即可。
+    let value = value.trim();
+    let value = value
+        .strip_prefix('"')
+        .and_then(|rest| rest.split('"').next())
+        .or_else(|| {
+            value
+                .strip_prefix('\'')
+                .and_then(|rest| rest.split('\'').next())
+        });
+    value == Some(id)
 }
 
 // KernelError 里的 Bundle 子错误原样上抛，其余包装成 Kernel 变体。

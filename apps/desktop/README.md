@@ -210,8 +210,8 @@ node e2e.mjs
 node e2e.mjs --scenario normal,abort --out D:/tmp/shots
 ```
 
-默认十场景：`normal`、`approval`、`abort`、`rename`、`search`、`settings`、`usage`、`tasks`、
-`team`、`question`。`delete` 要显式指定（它会把刚建的会话删掉）。几条值得知道的断言：
+默认十一场景：`normal`、`approval`、`abort`、`rename`、`search`、`settings`、`usage`、`tasks`、
+`team`、`question`、`workspace`。`delete` 要显式指定（它会把刚建的会话删掉）。几条值得知道的断言：
 
 * `approval` 等到 `#approvalDialog.open`（`shell` 调用）截图，然后**拒绝**，要求本轮仍然正常结束且
   拒绝记录落盘。

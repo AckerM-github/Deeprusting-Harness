@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use drust_kernel::{Ctx, Plugin};
-use drust_mcp::{McpHost, McpServerStatus, McpSettings};
+use drust_mcp::{McpHost, McpServerStatus, McpSettings, StateChange};
 use drust_tools::Registry;
 use serde_json::Value;
 
@@ -23,6 +23,9 @@ pub struct McpRuntime {
     host: Option<Arc<McpHost>>,
     /// 已解析的 `mcp.toml`（空 runtime 时为缺省值），用于诊断 `startup`。
     settings: McpSettings,
+    /// 尚未写进会话日志的状态转换：启动期的加上之后 add/remove/restart 产生的。
+    /// 装配层在拿到会话写入器后调用 [`McpRuntime::take_transitions`] 把它们落到日志。
+    transitions: Arc<std::sync::Mutex<Vec<StateChange>>>,
 }
 
 impl McpRuntime {
@@ -44,9 +47,18 @@ impl McpRuntime {
         let settings = McpSettings::parse(&text)
             .map_err(|error| RuntimeError::Mcp(format!("{}: {error}", path.display())))?;
         let host = McpHost::start(&settings, settings.startup_policy()).await;
+        // 启动期的 starting/ready/failed 先收进队列，之后的变化走回调入同一个队列。
+        let transitions = Arc::new(std::sync::Mutex::new(host.take_transitions()));
+        let pending = Arc::clone(&transitions);
+        host.set_listener(Arc::new(move |change| {
+            if let Ok(mut queue) = pending.lock() {
+                queue.push(change);
+            }
+        }));
         Ok(Self {
             host: Some(Arc::new(host)),
             settings,
+            transitions,
         })
     }
 
@@ -55,6 +67,7 @@ impl McpRuntime {
         Self {
             host: None,
             settings: McpSettings::default(),
+            transitions: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
@@ -96,6 +109,14 @@ impl McpRuntime {
     /// host 里的 server 数量（失败与就绪都算）。
     pub fn server_count(&self) -> usize {
         self.status().len()
+    }
+
+    /// 取走尚未写进会话日志的状态转换（启动期与之后的增删/重连都在这里）。
+    pub fn take_transitions(&self) -> Vec<StateChange> {
+        self.transitions
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default()
     }
 }
 

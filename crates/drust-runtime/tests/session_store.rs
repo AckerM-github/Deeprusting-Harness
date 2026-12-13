@@ -9,7 +9,7 @@ use drust_core::SessionId;
 use drust_runtime::{
     FsSessionStore, MemorySessionStore, RuntimeConfig, RuntimeError, SessionStore,
 };
-use drust_session::{EventIds, EventKind, TodoData, TodoWrittenData};
+use drust_session::{EventIds, EventKind, Origin, TodoData, TodoWrittenData};
 
 fn config(dir: &Path) -> RuntimeConfig {
     RuntimeConfig::new(dir)
@@ -150,4 +150,54 @@ fn fs_and_memory_backends_agree_on_the_visible_outcome() {
             .collect::<Vec<_>>()
     );
     assert_eq!(fs_names, vec!["model.selected", "todo.written"]);
+}
+
+// 新会话的 header 与首条事件必须照抄配置：preset 名、cwd、origin、provider/model。
+// 两种后端都要一致，否则会话元数据会随后端悄悄漂移。
+#[test]
+fn a_new_session_records_the_configured_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path());
+    config.preset = Some("minimal".to_string());
+    config.session_origin = Origin::Schedule;
+    let expected_cwd = config.cwd.display().to_string();
+
+    let stores: Vec<(&str, Box<dyn SessionStore>)> = vec![
+        (
+            "fs",
+            Box::new(FsSessionStore::from_config(
+                &config,
+                "test-provider",
+                "test-model",
+            )),
+        ),
+        (
+            "memory",
+            Box::new(MemorySessionStore::from_config(
+                &config,
+                "test-provider",
+                "test-model",
+            )),
+        ),
+    ];
+    for (backend, store) in stores {
+        let writer = store
+            .open(dir.path(), None)
+            .unwrap_or_else(|error| panic!("{backend}: {error}"));
+        let id = writer.session_id().clone();
+        drop(writer);
+        let loaded = store
+            .read(dir.path(), &id)
+            .unwrap_or_else(|error| panic!("{backend}: {error}"));
+        assert_eq!(loaded.header.preset, "minimal", "{backend}");
+        assert_eq!(loaded.header.cwd, expected_cwd, "{backend}");
+        assert_eq!(loaded.header.origin, Origin::Schedule, "{backend}");
+        match loaded.events.first().map(|event| &event.kind) {
+            Some(EventKind::ModelSelected(selected)) => {
+                assert_eq!(selected.provider, "test-provider", "{backend}");
+                assert_eq!(selected.model, "test-model", "{backend}");
+            }
+            other => panic!("{backend}: expected model.selected, got {other:?}"),
+        }
+    }
 }

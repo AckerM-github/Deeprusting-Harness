@@ -2,7 +2,9 @@
 //!
 //! 服务按 `TypeId` 存放在类型表里，插件只能取到自己显式请求的类型；另一张按
 //! 字符串索引的裸 JSON 表（[`Ctx::provide_raw`]）让第三方插件共享
-//! `serde_json::Value` 而无需导出 Rust 类型。每个上下文还持有一个 [`Scope`]：
+//! `serde_json::Value` 而无需导出 Rust 类型；第三张按名字索引的 Any 表
+//! （[`Ctx::provide_any`]）让第三方插件交换 `Arc<dyn Any + Send + Sync>`
+//! 里的富类型而不必让消费方依赖提供方的 crate。每个上下文还持有一个 [`Scope`]：
 //! [`Ctx::effect`] 注册的清理回调在作用域释放时按注册逆序各执行一次，服务注册
 //! （类型化服务的 `TypeId`/类型名与裸服务 key）也记在所属作用域上。两者叠加
 //! 起来才能以插件为单位卸载或热重载。本文件不做依赖排序与配置校验。
@@ -32,6 +34,10 @@ type Effect = Box<dyn FnOnce() + Send + 'static>;
 pub struct Services {
     map: RwLock<HashMap<TypeId, Service>>,
     raw: RwLock<HashMap<String, Value>>,
+    // 具名富类型服务：名字由提供方定义，消费方用同一名字 downcast。与类型化表
+    // 分开是为了允许“不导出类型”的跨 crate 协作；与 JSON 裸表分开是因为值不是
+    // `Value` 而是任意 `Arc<dyn Any>`。
+    any: RwLock<HashMap<&'static str, Service>>,
 }
 
 impl Services {
@@ -76,6 +82,27 @@ impl Services {
         names
     }
 
+    /// 存入一个具名富类型服务（`Arc<dyn Any + Send + Sync>`）。
+    ///
+    /// 与 [`Services::provide_raw`] 的区别是值不必是 JSON，适合传递计数器、句柄、
+    /// 回调注册表之类不适合序列化的共享对象。同名后写覆盖先写。
+    pub fn provide_any(&self, name: &'static str, value: Service) {
+        self.any.write().insert(name, value);
+    }
+
+    /// 按名字取富类型服务并用类型 `T` downcast；名字不存在或类型不符都返回 `None`。
+    pub fn get_any<T: Any + Send + Sync>(&self, name: &'static str) -> Option<Arc<T>> {
+        let stored = self.any.read().get(name)?.clone();
+        stored.downcast::<T>().ok()
+    }
+
+    /// 当前已注册的具名富类型服务名，按字典序排序。
+    pub fn any_names(&self) -> Vec<&'static str> {
+        let mut names: Vec<&'static str> = self.any.read().keys().copied().collect();
+        names.sort_unstable();
+        names
+    }
+
     /// 移除全部已注册服务。
     ///
     /// 内核 dispose 时会在插件清理回调之后调用它，从而撤销 [`Ctx::provide`]
@@ -84,8 +111,10 @@ impl Services {
     pub fn clear(&self) {
         let typed = std::mem::take(&mut *self.map.write());
         let raw = std::mem::take(&mut *self.raw.write());
+        let any = std::mem::take(&mut *self.any.write());
         drop(typed);
         drop(raw);
+        drop(any);
     }
 
     /// 复制当前两张表。值都是共享指针或小型 JSON，克隆很便宜。
@@ -93,6 +122,7 @@ impl Services {
         ServicesSnapshot {
             map: self.map.read().clone(),
             raw: self.raw.read().clone(),
+            any: self.any.read().clone(),
         }
     }
 
@@ -104,8 +134,10 @@ impl Services {
     pub(crate) fn restore(&self, snapshot: ServicesSnapshot) {
         let typed = std::mem::replace(&mut *self.map.write(), snapshot.map);
         let raw = std::mem::replace(&mut *self.raw.write(), snapshot.raw);
+        let any = std::mem::replace(&mut *self.any.write(), snapshot.any);
         drop(typed);
         drop(raw);
+        drop(any);
     }
 
     /// 按作用域登记过的标识移除服务。
@@ -122,6 +154,9 @@ impl Services {
         for name in scope.raw_registrations() {
             self.raw.write().remove(&name);
         }
+        for name in scope.any_registrations() {
+            self.any.write().remove(name);
+        }
     }
 }
 
@@ -129,6 +164,7 @@ impl Services {
 pub(crate) struct ServicesSnapshot {
     map: HashMap<TypeId, Service>,
     raw: HashMap<String, Value>,
+    any: HashMap<&'static str, Service>,
 }
 
 /// 一个作用域上登记过的服务贡献，用于热重载时按插件撤销。
@@ -139,6 +175,7 @@ pub(crate) struct ServicesSnapshot {
 struct Registrations {
     typed: Mutex<Vec<(TypeId, &'static str)>>,
     raw: Mutex<Vec<String>>,
+    any: Mutex<Vec<&'static str>>,
 }
 
 impl Registrations {
@@ -153,6 +190,13 @@ impl Registrations {
         let mut raw = self.raw.lock();
         if !raw.iter().any(|known| known == name) {
             raw.push(name.to_string());
+        }
+    }
+
+    fn record_any(&self, name: &'static str) {
+        let mut any = self.any.lock();
+        if !any.contains(&name) {
+            any.push(name);
         }
     }
 }
@@ -243,6 +287,11 @@ impl Scope {
         self.state.registrations.record_raw(name);
     }
 
+    /// 记录一次具名富类型服务注册；由 [`Ctx::provide_any`] 调用。
+    pub(crate) fn record_any(&self, name: &'static str) {
+        self.state.registrations.record_any(name);
+    }
+
     /// 本作用域登记过的类型化服务（`TypeId` 与类型名），按首次注册顺序。
     pub(crate) fn typed_registrations(&self) -> Vec<(TypeId, &'static str)> {
         self.state.registrations.typed.lock().clone()
@@ -251,6 +300,11 @@ impl Scope {
     /// 本作用域登记过的裸服务 key，按首次注册顺序。
     pub(crate) fn raw_registrations(&self) -> Vec<String> {
         self.state.registrations.raw.lock().clone()
+    }
+
+    /// 本作用域登记过的具名富类型服务名，按首次注册顺序。
+    pub(crate) fn any_registrations(&self) -> Vec<&'static str> {
+        self.state.registrations.any.lock().clone()
     }
 
     /// 仍在等待执行的回调数量。
@@ -373,5 +427,20 @@ impl Ctx {
     /// 可以接受。
     pub fn get_raw(&self, name: &str) -> Option<Value> {
         self.services.get_raw(name)
+    }
+
+    /// 注册一个具名富类型服务。
+    ///
+    /// 消费方不必依赖提供方 crate：双方约定一个稳定的字符串名字，提供方把
+    /// `Arc<Counter>` 之类的共享对象放进来，消费方用 [`Ctx::get_any`] 取回并
+    /// downcast。注册同样记进作用域，热重载时按名字撤销。
+    pub fn provide_any(&self, name: &'static str, value: Arc<dyn Any + Send + Sync>) {
+        self.scope.record_any(name);
+        self.services.provide_any(name, value);
+    }
+
+    /// 按名字取富类型服务并 downcast；名字不存在或类型不符返回 `None`。
+    pub fn get_any<T: Any + Send + Sync>(&self, name: &'static str) -> Option<Arc<T>> {
+        self.services.get_any::<T>(name)
     }
 }

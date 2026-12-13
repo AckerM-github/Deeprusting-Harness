@@ -5,13 +5,13 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
-use drust_agent::{AgentError, AgentLoop};
+use drust_agent::{AgentError, AgentLoop, EventBus, ToolCallEvent, ToolCallHandler, Verdict};
 use drust_core::{CallId, Message, MessageSource, Part, RunId, SessionId, StepId, TraceId, TurnId};
 use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest};
 use drust_session::{
     fold, read_session, AssistantMessageData, Budgets, Empty, EventIds, EventKind, FinishReason,
     MessageData, Origin, RunCheckpointData, RunStartedData, RunStatus, SessionHeader,
-    SessionWriter, ToolCallData,
+    SessionWriter, ToolCallData, ToolCallRecord, ToolCallStatus,
 };
 use drust_tools::Registry;
 
@@ -311,5 +311,155 @@ async fn resume_does_not_rerun_an_unanswered_tool_call() {
     assert_eq!(
         repair.tool_call_id.as_deref(),
         Some(call_id.to_string().as_str())
+    );
+}
+
+/// 否决所有调用的总线，用固定原因。
+struct DenyAllCalls {
+    reason: String,
+}
+
+impl DenyAllCalls {
+    fn new(reason: &str) -> Self {
+        Self {
+            reason: reason.to_string(),
+        }
+    }
+}
+
+impl ToolCallHandler for DenyAllCalls {
+    fn name(&self) -> &str {
+        "policy"
+    }
+
+    fn tool_call(&self, _event: &ToolCallEvent<'_>) -> Verdict {
+        Verdict::Deny {
+            reason: self.reason.clone(),
+        }
+    }
+}
+
+/// 恢复路径同样要过事件总线：崩溃后重启再否决，调用得到失败结果与 hook.denied，
+/// 不会被重放执行，run 继续跑到结束。
+#[tokio::test]
+async fn resume_vetoes_an_orphaned_call_and_records_the_denial() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut writer = new_session(dir.path(), 1_700_000_000_000);
+
+    // 模型宣告了一次工具调用，之后进程就死了，结果没落地。
+    let call_id = CallId::new();
+    let message = Message::assistant(
+        vec![Part::ToolCall {
+            id: call_id.to_string(),
+            name: "echo".to_string(),
+            arguments: "{\"text\":\"pong\"}".to_string(),
+        }],
+        1_700_000_000_001,
+        MessageSource::Model {
+            provider: "scripted".to_string(),
+            model: "scripted-1".to_string(),
+        },
+    );
+    let (run_id, turn_id) = write_crashed_prefix(&mut writer, Some(message));
+    // 真实崩溃点：checkpoint 已把调用记成 pending、tool.call 已宣告，但结果没落地。
+    let last_seq = writer.last_seq();
+    writer
+        .append(
+            EventIds::run(run_id.clone(), TraceId::new()),
+            EventKind::RunCheckpoint(RunCheckpointData {
+                last_seq,
+                status: RunStatus::Running,
+                budgets: zero_budgets(),
+                tool_calls: vec![ToolCallRecord {
+                    call_id: call_id.clone(),
+                    name: "echo".to_string(),
+                    state: ToolCallStatus::Pending,
+                    idempotency_key: Some("resume-veto".to_string()),
+                }],
+                approvals: Vec::new(),
+                last_message_id: None,
+            }),
+        )
+        .expect("checkpoint with the running call");
+    let step_id = StepId::new();
+    let trace_id = TraceId::new();
+    writer
+        .append(
+            EventIds::step(run_id, turn_id, step_id, trace_id),
+            EventKind::ToolCall(ToolCallData {
+                call_id: call_id.clone(),
+                name: "echo".to_string(),
+                arguments: "{\"text\":\"pong\"}".to_string(),
+            }),
+        )
+        .expect("tool.call");
+    let session_id = writer.session_id().clone();
+    drop(writer);
+
+    // 重启后总线按策略否决这次恢复的调用。
+    let mut writer = SessionWriter::open(dir.path(), session_id.clone()).expect("reopen");
+    let provider = Arc::new(Scripted::new(vec![reply("after the veto")]));
+    let bus = EventBus::new().with_tool_call(Arc::new(DenyAllCalls::new("policy says no")));
+    let agent =
+        AgentLoop::new(provider, "scripted-1", Registry::new()).with_event_bus(Arc::new(bus));
+    let result = agent.resume(&mut writer).await.expect("resume");
+    assert_eq!(result.status, RunStatus::Completed);
+    assert_eq!(result.final_text, "after the veto");
+
+    let names = event_names(&writer);
+    assert_eq!(
+        names.iter().filter(|name| *name == "hook.denied").count(),
+        1,
+        "the veto must be recorded as an audit event"
+    );
+    assert_eq!(
+        names.iter().filter(|name| *name == "tool.result").count(),
+        1,
+        "a vetoed recovery still answers the call"
+    );
+    assert_eq!(
+        names.iter().filter(|name| *name == "tool.call").count(),
+        1,
+        "recovery must not replay the call"
+    );
+
+    let loaded = read_session(dir.path(), session_id).expect("read session");
+    let denial = loaded
+        .events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::HookDenied(data) => Some(data),
+            _ => None,
+        })
+        .expect("hook.denied");
+    assert_eq!(denial.hook, "policy");
+    assert_eq!(denial.call, call_id);
+    assert_eq!(denial.tool, "echo");
+    assert_eq!(denial.reason, "policy says no");
+
+    let reported = loaded
+        .events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data) => Some(data),
+            _ => None,
+        })
+        .expect("tool.result");
+    assert_eq!(reported.call_id, call_id);
+    assert_eq!(reported.error_code.as_deref(), Some("hook_denied"));
+    assert!(reported.message.is_error);
+    assert!(reported
+        .message
+        .text()
+        .contains("denied by hook: policy says no"));
+
+    let view = fold(&loaded.header, &loaded.events);
+    assert!(view.issues.is_empty(), "issues: {:?}", view.issues);
+    assert!(
+        !view
+            .messages
+            .iter()
+            .any(|message| matches!(message.source, MessageSource::Repair { .. })),
+        "the veto answer must pair with the declared call"
     );
 }

@@ -1,8 +1,11 @@
 //! 事件载荷的定义。`type` 是标签，`data` 是载荷对象。
 //!
 //! 本文件只负责线上形状与关联规则，不负责折叠语义（见 fold）或文件读写（见
-//! reader/writer）。两个不变量：事件类型集合是闭集，未知 `type` 一律拒绝；
+//! reader/writer）。两个不变量：写侧的事件类型集合是闭集，未知 `type` 一律拒绝；
 //! 每种事件必须携带且只能携带 [Correlation] 规定的关联 ID。
+//!
+//! 读侧反过来要容忍未知类型：回滚到旧版本后仍要能打开新版本写出的会话，
+//! 所以 reader 会跳过未知事件并告警（见 reader::SkippedEvent），而不是让整份日志打不开。
 
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
@@ -279,6 +282,10 @@ pub struct HookDeniedData {
 }
 
 /// `model.selected` 的载荷。
+///
+/// 只记 provider kind 与模型名；base_url 与凭据是部署细节，刻意不落盘
+/// （本地 llama.cpp 的地址、代理地址都可能是隐私），需要时由配置与
+/// `effective.provider` 现算，日志里不重复。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelSelectedData {
@@ -1016,7 +1023,8 @@ mod tests {
         );
     }
 
-    // 事件类型是闭集：未知 type 必须解析失败，避免旧版本静默吞掉新事件。
+    // 写侧的闭集契约：EventKind 严格拒绝未知 type，保证任何写入路径都产不出未知事件；
+    // 读侧另有容错（reader 跳过未知事件并告警），两条契约各自都有测试。
     #[test]
     fn unknown_event_type_is_rejected() {
         let json = r#"{"type":"telepathy.fired","data":{}}"#;

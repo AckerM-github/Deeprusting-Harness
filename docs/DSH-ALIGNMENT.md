@@ -81,6 +81,20 @@
 | B9 工作区 diff | `drust-workspace` + `workspace.changed` + 桌面卡片 |
 | B10 计划任务 | 桌面 ticker + `origin=schedule` + `schedule.fired` |
 
++### 4.3 审查修复（REVIEW-B1-B10）
+
+B1–B10 提交后做了一轮独立复核（`docs/REVIEW-B1-B10.md`），结论是「代码与测试在，但若干验收点在真实路径上没接上」。已补齐的部分与落点：
+
+| 缺口 | 修法 | 证据 |
+|---|---|---|
+| 事件总线无人接线 | `RuntimeConfig.event_bus` → 父 agent 与子 agent；`PolicyHook` 示例；veto 在审批后执行前 | `drust-agent/tests/resume.rs`、`drust-headless/tests/run.rs` |
+| 配置校验默认关 | `Builder` 默认 `validate_config(true)`，错误带 JSON Pointer + 预设文件行号；`mount_critical` 按行决定中止/跳过 | `drust-kernel/tests/contract.rs`、`drust-presets/tests/inventory.rs` |
+| 桌面看不到 diff | `WorkspaceDiffCard` + `workspace_diff(path)`；tracker 并发读管道修死锁；根取会话 cwd | `apps/desktop` 22 tests、e2e |
+| 三家 provider 实为两家 | `OpenAiFactory` 注册；`runtime-provider` 行可改模型/地址/凭据 | `drust-llm-openai/src/factory.rs`、`drust-runtime/tests/layers.rs` |
+| `mcp.server` 无生产者 | `McpHost` 状态迁移广播 → runtime 装配期写事件 | `drust-mcp/tests/mcp_server_events.rs` |
+| 子代理进度第二轮丢 | 缓存命中时 `set_progress_bus(bus)`；`Lagged` 独立事件；`run --stream` | `drust-team/tests/progress_bus.rs`、`drust-cli/tests/cli.rs` |
+| 定时任务不可注入 | `Clock` + `start_with(interval)`；`schedule_update/cancel`；事件同步 | `apps/desktop` 17 tests |
+
 ## 5. 仍然开放的差距
 
 不再维护「DSH 有什么我们缺什么」的全量清单——它会立刻过时。判断新差距时用这四条验收标准：

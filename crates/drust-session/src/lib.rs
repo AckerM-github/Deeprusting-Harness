@@ -38,6 +38,6 @@ pub use fork::{fork, ForkError};
 /// 会话 header 与 schema 版本。
 pub use header::{Origin, SessionHeader, SCHEMA};
 /// 读取并校验整份日志：文件与进程内字节两种来源。
-pub use reader::{read_memory, read_session, LoadedSession};
+pub use reader::{read_memory, read_session, LoadedSession, SkippedEvent};
 /// 单写者日志写入器，含内存后端的构造入口。
 pub use writer::{create_in_memory, open_in_memory, SessionWriter};

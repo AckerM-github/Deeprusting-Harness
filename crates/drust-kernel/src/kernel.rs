@@ -210,11 +210,29 @@ impl Drop for Kernel {
 }
 
 /// 因可选依赖缺失而未进入内核的插件。
+///
+/// 历史结构：可选依赖语义改为「不跳过插件、由插件自行判断」之后，内核不再因为
+/// 可选依赖缺失而跳过插件，这个类型与 [`BuildReport::skipped`] 仅为兼容既有读取
+/// 方而保留（当前实现始终为空）。缺失信息见 [`BuildReport::missing_optional`]。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkippedPlugin {
     /// 被跳过插件的 id。
     pub id: &'static str,
     /// 没有任何活跃插件提供的可选依赖名。
+    pub missing: Vec<&'static str>,
+}
+
+/// 可选依赖未满足、但插件仍照常应用的记录。
+///
+/// 内核不再因为可选依赖缺失而跳过插件：插件照常 `apply`，自行用
+/// [`Ctx::get`](crate::Ctx::get) 判断能力是否可用；缺失的名字记在这里，供宿主在
+/// 插件页或日志里展示「这个插件在降级模式运行」。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingOptional {
+    /// 插件 id。
+    pub id: &'static str,
+    /// 插件声明了、但既没有插件在 `provides` 中提供、也不是任何已挂载插件 id 的
+    /// 可选依赖名。
     pub missing: Vec<&'static str>,
 }
 
@@ -232,8 +250,11 @@ pub struct PluginFailure {
 pub struct BuildReport {
     /// 实际应用的插件 id，按应用顺序。
     pub applied: Vec<&'static str>,
-    /// 因可选依赖缺失而跳过的插件。
+    /// 历史字段：内核不再因可选依赖缺失跳过插件（见 [`MissingOptional`]），
+    /// 当前实现始终为空，保留以兼容既有读取方。
     pub skipped: Vec<SkippedPlugin>,
+    /// 可选依赖未满足、但插件仍成功应用的记录，按应用顺序。
+    pub missing_optional: Vec<MissingOptional>,
     /// 被 `fail_fast(false)` 容忍的插件失败。
     pub failed: Vec<PluginFailure>,
 }
@@ -249,9 +270,19 @@ struct OrderHint {
     after: Option<&'static str>,
 }
 
+/// 一个挂载条目：插件实例、配置，以及它是否为关键行。
+///
+/// critical 放在 Builder 侧而不是 [`Mounted`] 里，避免改动已有的字面量构造点
+/// （运行时与预设都直接用 `Mounted { plugin, config }`）。
+struct MountedEntry {
+    mounted: Mounted,
+    /// 关键行：即使宿主选择 `fail_fast(false)`，它失败也要中止构建。
+    critical: bool,
+}
+
 /// 先收集插件，再按依赖顺序解析它们。
 pub struct Builder {
-    entries: Vec<Mounted>,
+    entries: Vec<MountedEntry>,
     hints: Vec<OrderHint>,
     validate_config: bool,
     fail_fast: bool,
@@ -262,22 +293,44 @@ impl Default for Builder {
         Self {
             entries: Vec::new(),
             hints: Vec::new(),
-            validate_config: false,
+            // 默认开启校验：真实装配路径（presets/runtime）不必再显式打开，
+            // 坏配置在 apply 之前就以带 pointer 的错误暴露。
+            validate_config: true,
             fail_fast: true,
         }
     }
 }
 
 impl Builder {
-    /// 添加一个插件。
+    /// 添加一个非关键行插件。
+    ///
+    /// 非关键行只在 `fail_fast(false)` 时才享受失败隔离；默认的
+    /// `fail_fast(true)` 仍会在它失败时中止构建。
     pub fn mount(mut self, mounted: Mounted) -> Self {
-        self.entries.push(mounted);
+        self.entries.push(MountedEntry {
+            mounted,
+            critical: false,
+        });
+        self
+    }
+
+    /// 添加一个插件并声明它是否为关键行。
+    ///
+    /// 关键行 `apply` 失败时，即使构建选择了 `fail_fast(false)` 也会中止并回滚
+    /// 已应用插件；非关键行则记录进 [`BuildReport::failed`] 后继续。包文件里的
+    /// `critical` 字段经 `drust-kernel::bundle` 透传到这个入口。
+    pub fn mount_critical(mut self, mounted: Mounted, critical: bool) -> Self {
+        self.entries.push(MountedEntry { mounted, critical });
         self
     }
 
     /// 批量添加插件。
     pub fn mount_all(mut self, mounted: impl IntoIterator<Item = Mounted>) -> Self {
-        self.entries.extend(mounted);
+        self.entries
+            .extend(mounted.into_iter().map(|mounted| MountedEntry {
+                mounted,
+                critical: false,
+            }));
         self
     }
 
@@ -295,7 +348,7 @@ impl Builder {
             panic!("Builder::order_hint called before any plugin was mounted");
         };
         self.hints.push(OrderHint {
-            plugin: entry.plugin.id(),
+            plugin: entry.mounted.plugin.id(),
             before: (!before.is_empty()).then_some(before),
             after: (!after.is_empty()).then_some(after),
         });
@@ -304,9 +357,11 @@ impl Builder {
 
     /// 在应用任何插件之前，用各插件的 `schema` 校验其配置。
     ///
-    /// 默认关闭，以保持既有构建行为不变。开启后第一个不合法的配置会以
+    /// 默认开启。第一个不合法的配置会以
     /// [`KernelError::Config`] 中止构建，错误里带插件名与形如
     /// `/plugins/0/config/approval` 的 JSON Pointer。
+    ///
+    /// 关闭后 schema 退化为建议：只有插件自己在 `apply` 里检查配置。
     ///
     /// 只强制执行 `validate` 模块描述的那部分 schema 子集，子集之外的
     /// 关键字会被忽略。
@@ -317,7 +372,8 @@ impl Builder {
 
     /// 选择第一次 `apply` 失败是否中止构建。
     ///
-    /// 默认开启。关闭时失败插件会记录进 [`BuildReport`]，其余插件继续应用；
+    /// 默认开启。关闭时失败按行处理：非关键行失败会记录进 [`BuildReport`]，
+    /// 其余插件继续应用；关键行（见 [`Builder::mount_critical`]）失败仍然中止。
     /// 此时 [`Builder::build`] 只有在没有任何插件成功应用时才返回失败。
     pub fn fail_fast(mut self, fail_fast: bool) -> Self {
         self.fail_fast = fail_fast;
@@ -327,10 +383,10 @@ impl Builder {
     /// 构建内核。
     ///
     /// 默认 `fail_fast(true)`：第一次 `apply` 失败即中止构建。`fail_fast(false)`
-    /// 时失败会记录进报告，只有所有插件都没应用成功才返回失败。
+    /// 时非关键行失败会记录进报告，只有所有插件都没应用成功才返回失败。
     ///
-    /// 可选依赖缺失的插件只会被跳过，绝不算失败；返回内核上的
-    /// [`Kernel::build_report`] 会列出它们。
+    /// 可选依赖缺失不会跳过插件，也不会失败：插件照常应用，缺失名字记进
+    /// [`BuildReport::missing_optional`]。
     pub fn build(self) -> Result<Kernel> {
         self.assemble().0
     }
@@ -343,7 +399,7 @@ impl Builder {
         self.assemble()
     }
 
-    // 构建主流程：查重 → 校验配置 → 剔除可选依赖缺失者 → 检查硬依赖 → 拓扑排序 → 按序 apply。
+    // 构建主流程：查重 → 校验配置 → 检查硬依赖 → 拓扑排序 → 按序 apply（失败时按行 critical 决定中止或继续）。
     fn assemble(self) -> (Result<Kernel>, BuildReport) {
         let Builder {
             entries,
@@ -355,7 +411,7 @@ impl Builder {
 
         let mut mounted: HashMap<&'static str, usize> = HashMap::new();
         for (index, entry) in entries.iter().enumerate() {
-            let id = entry.plugin.id();
+            let id = entry.mounted.plugin.id();
             if mounted.insert(id, index).is_some() {
                 return (Err(KernelError::Duplicate(id.to_string())), report);
             }
@@ -363,16 +419,17 @@ impl Builder {
 
         if validate_config {
             for (index, entry) in entries.iter().enumerate() {
-                let Some(schema) = entry.plugin.schema() else {
+                let plugin = &entry.mounted.plugin;
+                let Some(schema) = plugin.schema() else {
                     continue;
                 };
-                let Some(error) = validate::validate(&schema, &entry.config) else {
+                let Some(error) = validate::validate(&schema, &entry.mounted.config) else {
                     continue;
                 };
                 let pointer = format!("/plugins/{index}/config{}", error.pointer);
                 return (
                     Err(KernelError::Config {
-                        plugin: entry.plugin.id().to_string(),
+                        plugin: plugin.id().to_string(),
                         pointer,
                         message: error.message,
                     }),
@@ -381,81 +438,41 @@ impl Builder {
             }
         }
 
-        // 可选依赖按“服务名”匹配：名字被某个活跃插件在 `provides` 中声明，或
-        // 恰好是某个活跃插件的 id，就算满足。可选依赖未满足的插件会被跳过，
-        // 并连带不再提供自己的服务，所以要迭代到活跃集合不再收缩为止。
-        let mut active = vec![true; entries.len()];
-        loop {
-            let provided: HashSet<&'static str> = entries
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| active[*index])
-                .flat_map(|(_, entry)| entry.plugin.provides().iter().copied())
-                .collect();
-            let active_ids: HashSet<&'static str> = entries
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| active[*index])
-                .map(|(_, entry)| entry.plugin.id())
-                .collect();
-            let mut changed = false;
-            for (index, entry) in entries.iter().enumerate() {
-                if !active[index] {
-                    continue;
-                }
-                let missing: Vec<&'static str> = entry
-                    .plugin
+        // 可选依赖缺失不再跳过插件（设计：插件照常 apply，自行用 ctx.get 判断
+        // 能力是否可用），内核只把缺失名字记进报告。名字被某个插件的 provides
+        // 声明、或恰好是某个已挂载插件的 id，就算满足。
+        let provided: HashSet<&'static str> = entries
+            .iter()
+            .flat_map(|entry| entry.mounted.plugin.provides().iter().copied())
+            .collect();
+        let mounted_ids: HashSet<&'static str> = entries
+            .iter()
+            .map(|entry| entry.mounted.plugin.id())
+            .collect();
+        let missing_optional: HashMap<&'static str, Vec<&'static str>> = entries
+            .iter()
+            .filter_map(|entry| {
+                let plugin = &entry.mounted.plugin;
+                let missing: Vec<&'static str> = plugin
                     .optional_requires()
                     .iter()
                     .copied()
-                    .filter(|name| !provided.contains(name) && !active_ids.contains(name))
+                    .filter(|name| !provided.contains(name) && !mounted_ids.contains(name))
                     .collect();
-                if !missing.is_empty() {
-                    active[index] = false;
-                    report.skipped.push(SkippedPlugin {
-                        id: entry.plugin.id(),
-                        missing,
-                    });
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-
-        // 指向被跳过插件的排序提示直接丢弃而不是报错：插件确实被挂载了，只是
-        // 可选依赖没满足。指向“从未挂载过的 id”的提示仍会在下面报错。
-        let active_ids: HashSet<&'static str> = entries
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| active[*index])
-            .map(|(_, entry)| entry.plugin.id())
-            .collect();
-        let known_target =
-            |target: &'static str| active_ids.contains(target) || !mounted.contains_key(target);
-        let hints: Vec<OrderHint> = hints
-            .into_iter()
-            .filter(|hint| active_ids.contains(hint.plugin))
-            .filter(|hint| hint.before.is_none_or(known_target))
-            .filter(|hint| hint.after.is_none_or(known_target))
+                (!missing.is_empty()).then(|| (plugin.id(), missing))
+            })
             .collect();
 
-        let entries: Vec<Mounted> = entries
-            .into_iter()
-            .zip(active)
-            .filter_map(|(entry, active)| active.then_some(entry))
-            .collect();
         let mut by_id: HashMap<&'static str, usize> = HashMap::with_capacity(entries.len());
         for (index, entry) in entries.iter().enumerate() {
-            by_id.insert(entry.plugin.id(), index);
+            by_id.insert(entry.mounted.plugin.id(), index);
         }
         for entry in &entries {
-            for requirement in entry.plugin.requires() {
+            for requirement in entry.mounted.plugin.requires() {
                 if !by_id.contains_key(requirement) {
                     return (
                         Err(KernelError::UnknownRequirement {
-                            plugin: entry.plugin.id().to_string(),
+                            plugin: entry.mounted.plugin.id().to_string(),
                             missing: (*requirement).to_string(),
                         }),
                         report,
@@ -471,7 +488,7 @@ impl Builder {
         // 每个插件在 apply 前拿到自己的作用域与服务登记：释放该作用域只会撤销
         // 这一个插件的贡献，单插件热重载因此可以做到。槽位用 `Option` 以便按顺序
         // 取出实例的所有权。
-        let mut entries: Vec<Option<Mounted>> = entries.into_iter().map(Some).collect();
+        let mut entries: Vec<Option<MountedEntry>> = entries.into_iter().map(Some).collect();
         let ordered = order.len();
         let services = Arc::new(Services::new());
         let mut applied = Vec::with_capacity(ordered);
@@ -479,7 +496,10 @@ impl Builder {
 
         for index in order {
             // `order` 是 entries 下标的排列，每个槽位只会被取走一次。
-            let Mounted { plugin, config } = entries[index]
+            let MountedEntry {
+                mounted: Mounted { plugin, config },
+                critical,
+            } = entries[index]
                 .take()
                 .expect("plugin order visits each entry once");
             let id = plugin.id();
@@ -490,6 +510,12 @@ impl Builder {
             match plugin.apply(&ctx, &config) {
                 Ok(()) => {
                     applied.push(id);
+                    if let Some(missing) = missing_optional.get(id) {
+                        report.missing_optional.push(MissingOptional {
+                            id,
+                            missing: missing.clone(),
+                        });
+                    }
                     records.push(PluginRecord {
                         plugin,
                         config,
@@ -501,7 +527,9 @@ impl Builder {
                     // apply 可能已经登记了清理回调或服务：释放本次作用域来撤销
                     // 半成品，与旧实现里整个共享作用域在构建失败时被释放一致。
                     scope.dispose();
-                    if fail_fast {
+                    // 关键行永远中止；非关键行只在 fail_fast(false) 下被容忍。
+                    // 这是包文件 critical 字段在真实装配路径上的落点。
+                    if fail_fast || critical {
                         report.applied = applied;
                         // 已应用插件按应用逆序回滚，效果与旧的整作用域释放一致。
                         for record in records.into_iter().rev() {
@@ -559,7 +587,7 @@ impl std::fmt::Display for ApplyFailure {
 impl std::error::Error for ApplyFailure {}
 
 fn resolve_order(
-    entries: &[Mounted],
+    entries: &[MountedEntry],
     by_id: &HashMap<&'static str, usize>,
     hints: &[OrderHint],
 ) -> Result<Vec<usize>> {
@@ -575,12 +603,12 @@ fn resolve_order(
     // 不存在目标的提示一律报错，绝不静默忽略。
     let mut dependencies: Vec<Vec<usize>> = vec![Vec::new(); entries.len()];
     for (index, entry) in entries.iter().enumerate() {
-        for requirement in entry.plugin.requires() {
+        for requirement in entry.mounted.plugin.requires() {
             let dependency =
                 by_id
                     .get(*requirement)
                     .ok_or_else(|| KernelError::UnknownRequirement {
-                        plugin: entry.plugin.id().to_string(),
+                        plugin: entry.mounted.plugin.id().to_string(),
                         missing: (*requirement).to_string(),
                     })?;
             dependencies[index].push(*dependency);
@@ -588,15 +616,15 @@ fn resolve_order(
     }
 
     // 已满足的可选依赖同样让提供方排在使用方之前，效果与硬性依赖一致；未满足
-    // 的可选依赖在跳过阶段已处理，不会进到这次排序。
+    // 的可选依赖不加边（插件照常应用，自行判断能力是否可用）。
     let mut providers: HashMap<&'static str, usize> = HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
-        for name in entry.plugin.provides() {
+        for name in entry.mounted.plugin.provides() {
             providers.entry(*name).or_insert(index);
         }
     }
     for (index, entry) in entries.iter().enumerate() {
-        for requirement in entry.plugin.optional_requires() {
+        for requirement in entry.mounted.plugin.optional_requires() {
             let provider = providers
                 .get(*requirement)
                 .or_else(|| by_id.get(*requirement));
@@ -652,7 +680,9 @@ fn resolve_order(
             match marks[index] {
                 Mark::Done => continue,
                 Mark::Visiting => {
-                    return Err(KernelError::Cycle(entries[index].plugin.id().to_string()));
+                    return Err(KernelError::Cycle(
+                        entries[index].mounted.plugin.id().to_string(),
+                    ));
                 }
                 Mark::Fresh => {}
             }
@@ -662,7 +692,7 @@ fn resolve_order(
                 match marks[*dependency] {
                     Mark::Visiting => {
                         return Err(KernelError::Cycle(
-                            entries[*dependency].plugin.id().to_string(),
+                            entries[*dependency].mounted.plugin.id().to_string(),
                         ));
                     }
                     Mark::Done => {}

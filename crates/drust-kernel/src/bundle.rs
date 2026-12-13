@@ -233,6 +233,8 @@ fn merge_layers(layers: &[Bundle]) -> Result<Vec<Merged>> {
 /// 一个已实例化的插件及其声明的排序提示。
 struct Assembled {
     mounted: Mounted,
+    /// 包文件里的 `critical` 字段：透传给内核按行决定失败隔离。
+    critical: bool,
     before: Vec<&'static str>,
     after: Vec<&'static str>,
 }
@@ -259,7 +261,9 @@ impl Assembly {
     pub fn mount_into(self, builder: Builder) -> Builder {
         let mut builder = builder;
         for entry in self.entries {
-            builder = builder.mount(entry.mounted);
+            // critical 是包文件语义，只有经由 bundle 装配的插件才带上它；内核
+            // 在 fail_fast(false) 时据此决定中止还是记失败继续。
+            builder = builder.mount_critical(entry.mounted, entry.critical);
             for target in entry.before {
                 builder = builder.order_hint(target, "");
             }
@@ -374,6 +378,7 @@ pub fn assemble(registry: &Registry, layers: &[Bundle]) -> Result<Assembly> {
         }
         entries.push(Assembled {
             mounted,
+            critical: entry.critical,
             before,
             after,
         });

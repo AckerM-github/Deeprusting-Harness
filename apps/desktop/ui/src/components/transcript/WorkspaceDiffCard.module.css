@@ -1,0 +1,129 @@
+/* 「工作区改动」卡片：与工具卡片同一套发丝边框，diff 用等宽字体。
+ * 颜色只引用 tokens.css 的 --dr-* 变量，深浅主题自动镜像。 */
+
+.card {
+  margin-top: 10px;
+  border: 1px solid var(--dr-border);
+  border-radius: var(--dr-radius-md);
+  background: var(--dr-surface);
+  overflow: hidden;
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+  padding: 0 10px;
+  border-bottom: 1px solid var(--dr-hairline);
+}
+
+.title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--dr-fg);
+}
+
+.meta {
+  font-size: 11px;
+  color: var(--dr-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.hint {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--dr-faint);
+}
+
+.list {
+  display: flex;
+  flex-direction: column;
+}
+
+.item + .item {
+  border-top: 1px solid var(--dr-hairline);
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 28px;
+  padding: 0 10px;
+  text-align: left;
+}
+
+.row:hover {
+  background: var(--dr-hover);
+}
+
+.status {
+  flex: none;
+  min-width: 40px;
+  font-size: 11px;
+  color: var(--dr-muted-fg);
+}
+
+.path {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--dr-font-mono);
+  font-size: 12px;
+  color: var(--dr-fg);
+}
+
+.delta {
+  flex: none;
+  font-family: var(--dr-font-mono);
+  font-size: 11px;
+  color: var(--dr-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.chev {
+  color: var(--dr-muted);
+  transition: transform var(--dr-dur) var(--dr-ease);
+}
+
+.item[data-open='true'] .chev {
+  transform: rotate(180deg);
+}
+
+.body {
+  padding: 0 10px 10px;
+}
+
+.diff {
+  max-height: 420px;
+  margin: 0;
+  padding: 8px 10px;
+  overflow: auto;
+  border-radius: var(--dr-radius-sm);
+  background: var(--dr-surface-2);
+  font-family: var(--dr-font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre;
+  color: var(--dr-fg);
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.note {
+  display: block;
+  padding-top: 6px;
+  font-size: 11px;
+  color: var(--dr-muted);
+}
+
+.error {
+  display: block;
+  padding-top: 6px;
+  font-size: 11px;
+  color: var(--dr-danger);
+}

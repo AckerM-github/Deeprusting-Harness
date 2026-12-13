@@ -11,6 +11,7 @@ import type {
   PluginInventory,
   PluginPatch,
   SearchResults,
+  ScheduleChange,
   ScheduleEntry,
   ScheduleInput,
   SessionLoad,
@@ -78,6 +79,21 @@ function asApprovalPayload(payload: unknown): ApprovalRequestPayload | null {
   const candidate = payload as Partial<ApprovalRequestPayload>;
   if (typeof candidate.approvalId !== "string") return null;
   return candidate as ApprovalRequestPayload;
+}
+
+/* 定时任务事件只强校验 phase 与 scheduleId：其它字段缺失按缺省处理，坏数据直接丢弃。 */
+function asScheduleChange(payload: unknown): ScheduleChange | null {
+  if (typeof payload !== "object" || payload === null) return null;
+  const candidate = payload as Partial<ScheduleChange>;
+  if (candidate.phase !== "started" && candidate.phase !== "finished") return null;
+  if (typeof candidate.schedule !== "string") return null;
+  return {
+    phase: candidate.phase,
+    schedule: candidate.schedule,
+    session: typeof candidate.session === "string" ? candidate.session : undefined,
+    error: typeof candidate.error === "string" ? candidate.error : undefined,
+    source: typeof candidate.source === "string" ? candidate.source : "schedule",
+  };
 }
 
 /* 事件负载来自 Rust：只信任 questionId，其余字段做最小收窄，坏数据直接丢弃。 */
@@ -238,6 +254,17 @@ export function createTauriBridge(invoke: TauriInvoke, Channel: ChannelCtor<unkn
         prompt: input.prompt,
         everySecs: input.everySecs ?? null,
         at: input.at ?? null,
+        utcOffsetSecs: input.utcOffsetSecs ?? null,
+      })) as ScheduleEntry;
+    },
+
+    async scheduleUpdate(id: string, input: ScheduleInput): Promise<ScheduleEntry> {
+      return (await invoke("schedule_update", {
+        id,
+        prompt: input.prompt,
+        everySecs: input.everySecs ?? null,
+        at: input.at ?? null,
+        utcOffsetSecs: input.utcOffsetSecs ?? null,
       })) as ScheduleEntry;
     },
 
@@ -247,6 +274,30 @@ export function createTauriBridge(invoke: TauriInvoke, Channel: ChannelCtor<unkn
 
     async scheduleDelete(id: string): Promise<boolean> {
       return (await invoke("schedule_delete", { id })) as boolean;
+    },
+
+    async scheduleCancel(id: string): Promise<boolean> {
+      return (await invoke("schedule_cancel", { id })) as boolean;
+    },
+
+    /** 订阅后台定时轮的开始/结束；返回取消订阅函数。 */
+    onSchedulesChanged(handler: (change: ScheduleChange) => void): Promise<() => void> {
+      const api = readEventApi();
+      if (!api) return Promise.resolve(() => {});
+      return api
+        .listen("schedules-changed", (event: unknown) => {
+          if (typeof event !== "object" || event === null) return;
+          const change = asScheduleChange((event as { payload?: unknown }).payload);
+          if (change) handler(change);
+        })
+        .catch(() => () => {});
+    },
+
+    /** 后台轮新建了会话；负载为空，只当刷新信号用。 */
+    onSessionsChanged(handler: () => void): Promise<() => void> {
+      const api = readEventApi();
+      if (!api) return Promise.resolve(() => {});
+      return api.listen("sessions-changed", () => handler()).catch(() => () => {});
     },
 
     async pluginsGet(): Promise<PluginInventory> {

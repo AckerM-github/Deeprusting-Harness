@@ -289,6 +289,15 @@ pub enum TurnEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// 子 agent 进度通道跟不上、丢了事件（瞬态事件，永不进日志）。
+    ///
+    /// 这只说明观察者丢了若干条进度，本轮本身没有失败，所以不能伪装成
+    /// [`TurnEvent::Error`]：前端应当提示「进度显示可能不完整」，而不是判失败。
+    #[serde(rename = "subagent_progress_lagged")]
+    SubagentProgressLagged {
+        /// 因通道滞后而丢弃的事件条数。
+        missed: u64,
+    },
 }
 
 impl TurnEvent {
@@ -550,7 +559,6 @@ mod tests {
             "{json}"
         );
         assert!(json.contains("\"tool\":\"read_file\""), "{json}");
-        eprintln!("subagent_progress sample: {json}");
     }
 
     #[test]
@@ -583,5 +591,21 @@ mod tests {
                 other => panic!("unexpected event for {expected}: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    /// 进度滞后是「观察者掉队」，序列化成独立事件而不是 Error，前端才不会误判失败。
+    fn lagged_progress_is_its_own_event_and_not_an_error() {
+        let json = serde_json::to_string(&TurnEvent::SubagentProgressLagged { missed: 7 })
+            .expect("serialize lagged progress");
+        assert!(
+            json.contains("\"type\":\"subagent_progress_lagged\""),
+            "{json}"
+        );
+        assert!(json.contains("\"missed\":7"), "{json}");
+        assert!(
+            !json.contains("\"type\":\"error\""),
+            "lagging is not a failure: {json}"
+        );
     }
 }

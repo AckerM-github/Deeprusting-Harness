@@ -5,6 +5,8 @@
  * 同一串事件必须得到同一份视图（便于对照日志排查）。
  */
 
+import { projectionWorkspace } from "./lib/projections";
+import { publishWorkspaceCard, resetWorkspaceCard } from "./lib/workspace-cards";
 import type {
   AppState,
   AssistantBlock,
@@ -539,6 +541,9 @@ export function reduce(state: AppState, action: Action): AppState {
         lastSeq: load.lastSeq || 0,
         draft: false,
       };
+      /* 工作区卡片挂在 Turn 里、拿不到 App 的 props，所以由 reducer 把会话级投影同步进外部 store；
+       * 这里只发布派生数据，reducer 本身仍是同输入同输出的纯函数。 */
+      publishWorkspaceCard(session.id, projectionWorkspace(load.projections));
       return {
         ...state,
         session,
@@ -561,6 +566,8 @@ export function reduce(state: AppState, action: Action): AppState {
         lastSeq: 0,
         draft: true,
       };
+      /* 新草稿还没有任何一轮改动，先清掉上一个会话的卡片数据。 */
+      resetWorkspaceCard();
       return {
         ...state,
         session,
@@ -576,6 +583,10 @@ export function reduce(state: AppState, action: Action): AppState {
     case "session/projections": {
       /* 续跑后刷新投影；cwd/标题只在本地还没有值时用新载荷补齐。 */
       const load = action.load || ({} as SessionLoad);
+      publishWorkspaceCard(
+        state.session ? state.session.id : "",
+        projectionWorkspace(load.projections),
+      );
       return {
         ...state,
         projections: load.projections || {},

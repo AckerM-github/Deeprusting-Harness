@@ -110,6 +110,9 @@ pub struct RuntimeConfig {
     pub subagent_progress: Option<drust_team::ProgressTx>,
     /// 每轮固定的附加上下文。
     pub turn_context: Option<String>,
+    /// 工具调用事件总线；`Some` 时父 agent 与它派出的子 agent 都会先问它
+    /// （veto 在审批之后、执行之前）。`None` 表示没有 hook，行为不变。
+    pub event_bus: Option<Arc<drust_agent::EventBus>>,
     /// 已构造好的 provider；给了它就不看 provider_spec（实例优先）。
     pub provider: Option<Arc<dyn LlmProvider>>,
     /// 声明式的 provider 选择；没有现成实例时由装配阶段按它构造 provider。
@@ -156,6 +159,7 @@ impl RuntimeConfig {
             subagent_hooks: None,
             subagent_progress: None,
             turn_context: None,
+            event_bus: None,
             provider: None,
             provider_spec: None,
             session_id: None,
@@ -294,11 +298,23 @@ pub enum RuntimeError {
     /// kernel 装配失败（依赖缺失、环、重复插件等）。
     #[error("kernel failed: {0}")]
     Kernel(#[from] KernelError),
+    /// kernel 装配失败，且已定位到用户层预设文件里的具体行。
+    #[error("kernel failed: {failure} ({}:{line})", path.display())]
+    KernelAt {
+        /// 原始装配错误。
+        failure: Box<KernelError>,
+        /// 肇事插件所在文件。
+        path: PathBuf,
+        /// 1 基行号。
+        line: usize,
+    },
     /// kernel 服务表里缺少某个服务。
-    #[error("kernel service missing: {service}")]
+    #[error("kernel service missing: {service} (needed by the {row} capability)")]
     MissingService {
         /// 缺失服务的类型名。
         service: &'static str,
+        /// 哪个能力行需要它；报错时能直接指向预设文件里该删/该加的那一行。
+        row: &'static str,
     },
     /// 某个 runtime 插件行的配置无法解析。
     #[error("plugin {plugin} config is invalid: {message}")]

@@ -7,6 +7,7 @@
 
 use std::collections::VecDeque;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -83,6 +84,14 @@ pub trait McpTransport: Send + Sync {
     fn stderr_tail(&self) -> String {
         String::new()
     }
+
+    /// server 进程是否仍然存活。
+    ///
+    /// 内存版测试传输层默认恒为 true；真实 stdio 传输层由后台监视任务在子进程
+    /// 退出后置为 false，host 据此把 Ready 状态纠正为 Failed。
+    fn is_alive(&self) -> bool {
+        true
+    }
 }
 
 /// stdio 传输层：通过管道与一个子进程对话。
@@ -90,7 +99,12 @@ pub struct StdioTransport {
     session: Mutex<Session>,
     stderr: Arc<StdMutex<StderrTail>>,
     timeout: Duration,
-    child: Child,
+    /// 子进程句柄。用 std 锁包住，Drop 与存活探测都要在同步上下文里访问它。
+    child: Arc<StdMutex<Child>>,
+    /// 子进程存活位，由下面的监视任务在进程退出后置 false。
+    alive: Arc<AtomicBool>,
+    /// 子进程 pid；用于 Drop 时清理整棵进程树。
+    pid: Option<u32>,
 }
 
 /// 运行中 server 进程的管道；作为一个整体被串行化使用。
@@ -103,8 +117,8 @@ impl StdioTransport {
     /// 启动 `config.command` 并建立到它的传输层。
     ///
     /// 子进程的 stderr 被接管，由后台任务排进有界的 [`StderrTail`] 环形缓冲；
-    /// 传输层 drop 时子进程会被杀掉。必须在 Tokio 运行时内调用，
-    /// 否则 stderr 抽取任务无处运行。
+    /// 传输层 drop 时子进程（Windows 上连同其子进程树）会被杀掉。必须
+    /// 在 Tokio 运行时内调用，否则 stderr 抽取任务与存活监视任务无处运行。
     ///
     /// # Errors
     ///
@@ -123,6 +137,8 @@ impl StdioTransport {
             command: config.command.clone(),
             message: error.to_string(),
         })?;
+        // pid 在丢弃 child 之前取，供 Drop 里清理整棵进程树。
+        let pid = child.id();
         let stdin = child
             .stdin
             .take()
@@ -149,6 +165,29 @@ impl StdioTransport {
                 }
             });
         }
+        let child = Arc::new(StdMutex::new(child));
+        let alive = Arc::new(AtomicBool::new(true));
+        {
+            // 监视任务在 Tokio 上下文里轮询子进程退出，把存活位翻成 false；
+            // host 的同步 status() 只读这个原子位，因而不需要在无运行时的
+            // 上下文里调用 tokio Child::try_wait。
+            let child = Arc::clone(&child);
+            let alive = Arc::clone(&alive);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let exited = match child.lock() {
+                        Ok(mut child) => !matches!(child.try_wait(), Ok(None)),
+                        // 锁中毒说明持有者 panic 了，按已退出处理，避免永远报 Ready。
+                        Err(_) => true,
+                    };
+                    if exited {
+                        alive.store(false, Ordering::SeqCst);
+                        break;
+                    }
+                }
+            });
+        }
         Ok(Self {
             session: Mutex::new(Session {
                 stdin,
@@ -156,6 +195,8 @@ impl StdioTransport {
             }),
             stderr: stderr_tail,
             timeout: DEFAULT_TIMEOUT,
+            alive,
+            pid,
             child,
         })
     }
@@ -169,9 +210,37 @@ impl StdioTransport {
 
 impl Drop for StdioTransport {
     fn drop(&mut self) {
-        let _ = self.child.start_kill();
+        // 先清整棵进程树再杀直接子进程：Windows 上 server 常常再拉起子进程，
+        // 只杀直接子进程会留下孤儿。
+        if let Some(pid) = self.pid {
+            kill_process_tree(pid);
+        }
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.start_kill();
+        }
     }
 }
+
+/// 尽力杀掉 pid 及其子进程树。
+///
+/// Windows 用系统自带的 taskkill /T：不引入新依赖（本 crate 没有 windows-sys），
+/// 执行失败只会让系统在父进程退出后自行回收孤儿子进程。
+#[cfg(windows)]
+fn kill_process_tree(pid: u32) {
+    let _ = std::process::Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// 非 Windows 平台的进程树清理。
+///
+/// 没有 libc / 进程组 API 就无法安全地枚举子进程，因此这里退化为空操作，
+/// 由随后的 start_kill 杀掉直接子进程；孙进程留给系统回收。
+#[cfg(not(windows))]
+fn kill_process_tree(_pid: u32) {}
 
 #[async_trait]
 impl McpTransport for StdioTransport {
@@ -200,6 +269,10 @@ impl McpTransport for StdioTransport {
             .lock()
             .map(|tail| tail.text())
             .unwrap_or_default()
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
     }
 }
 
@@ -248,5 +321,104 @@ where
             Some(response_id) if response_id == id => return Ok(message),
             _ => continue,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(command: &str, args: &[&str]) -> McpServerConfig {
+        McpServerConfig {
+            name: "test-server".into(),
+            command: command.into(),
+            args: args.iter().map(|arg| (*arg).to_string()).collect(),
+            env: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// tasklist 查询进程是否存在；查询失败时保守地认为还在。
+    #[cfg(windows)]
+    fn process_exists(pid: u32) -> bool {
+        let filter = format!("PID eq {pid}");
+        let output = std::process::Command::new("tasklist")
+            .args(["/FI", &filter, "/NH", "/FO", "CSV"])
+            .output();
+        match output {
+            Ok(output) => String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\"")),
+            Err(_) => true,
+        }
+    }
+
+    /// 用 CIM 查某个父进程的子进程，供进程树清理测试断言孙进程也死了。
+    #[cfg(windows)]
+    fn child_pids(parent: u32) -> Vec<u32> {
+        let script =
+            format!("(Get-CimInstance Win32_Process -Filter 'ParentProcessId={parent}').ProcessId");
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output();
+        match output {
+            Ok(output) => String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|line| line.trim().parse::<u32>().ok())
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// 子进程退出后存活位要翻成 false，host 才能发现 MCP server 崩溃。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn is_alive_turns_false_after_the_child_exits() {
+        let transport = StdioTransport::spawn(&config("cmd", &["/C", "exit /b 0"])).expect("spawn");
+        for _ in 0..50 {
+            if !transport.is_alive() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("server process exit was not observed within 5s");
+    }
+
+    /// drop 传输层要清掉整个进程树，而不只是直接子进程。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn drop_kills_the_whole_process_tree() {
+        // cmd 常驻等待 ping 结束，ping 是它的子进程，借此验证 /T 的树清理。
+        let transport = StdioTransport::spawn(&config("cmd", &["/C", "ping -n 60 127.0.0.1 >NUL"]))
+            .expect("spawn");
+        let parent = transport.pid.expect("child pid");
+        assert!(process_exists(parent), "direct child should be running");
+
+        let mut grandchildren = Vec::new();
+        for _ in 0..30 {
+            grandchildren = child_pids(parent);
+            if !grandchildren.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            !grandchildren.is_empty(),
+            "expected the test server to spawn a grandchild process"
+        );
+
+        drop(transport);
+
+        for _ in 0..50 {
+            if !process_exists(parent) && grandchildren.iter().all(|pid| !process_exists(*pid)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!(
+            "process tree was not cleaned up: parent alive={} grandchildren={:?}",
+            process_exists(parent),
+            grandchildren
+                .iter()
+                .map(|pid| (*pid, process_exists(*pid)))
+                .collect::<Vec<_>>()
+        );
     }
 }

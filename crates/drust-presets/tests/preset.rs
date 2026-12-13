@@ -6,9 +6,12 @@
 
 use std::path::Path;
 
-use drust_kernel::PluginKind;
+use drust_kernel::{KernelError, PluginKind};
 use drust_presets::layers;
-use drust_presets::{builtin_names, factory_registry, load, Preset, PresetError, PresetOptions};
+use drust_presets::{
+    builtin_names, factory_registry, load, locate_failure_in_layers, locate_plugin_line, Preset,
+    PresetError, PresetOptions,
+};
 use drust_tools::{Registry, ToolContext};
 use serde_json::json;
 use tempfile::TempDir;
@@ -223,6 +226,92 @@ before = ["not-a-plugin"]
     assert!(
         text.contains("plugins.toml"),
         "message lacks the file path: {text}"
+    );
+    // 校验失败落在用户层：必须带出声明该插件 id 的 TOML 行号。
+    assert!(text.contains("(line 3)"), "message lacks the line: {text}");
+}
+
+#[test]
+// 行号定位只认 `id = "..."` 行：支持单引号/缩进/行尾注释，不误报其他键。
+fn plugin_ids_are_located_for_source_attribution() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(
+        dir.path(),
+        "plugins.toml",
+        "[[plugins]]\nid = \"tool-fs\"\nplugin = \"fs\"\n\n[[plugins]]\n  id = 'tool-web' # patched\nplugin = \"web_fetch\"\n",
+    );
+    let path = dir.path().join("plugins.toml");
+
+    assert_eq!(locate_plugin_line(&path, "tool-fs"), Some(2));
+    assert_eq!(locate_plugin_line(&path, "tool-web"), Some(6));
+    assert_eq!(locate_plugin_line(&path, "tool-nope"), None);
+    assert_eq!(
+        locate_plugin_line(&path, "patched"),
+        None,
+        "a value inside a line comment is not a plugin id"
+    );
+
+    // 缺失文件安静地返回 None，加载器不应因为“定位不到”而失败。
+    assert_eq!(
+        locate_plugin_line(&dir.path().join("absent.toml"), "tool-fs"),
+        None
+    );
+}
+
+#[test]
+// 自装配宿主（runtime）拿不到层路径，用 locate_failure_in_layers 把内核错误
+// 映射回最窄的用户层：plugins.toml 优先于 presets/<name>.toml。
+fn kernel_failures_are_located_in_the_narrowest_user_layer() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(
+        dir.path(),
+        "presets/standard.toml",
+        "[[plugins]]\nid = \"tool-fs\"\nplugin = \"fs\"\n\n[[plugins]]\nid = \"tool-shell\"\nplugin = \"shell\"\n",
+    );
+    write_file(
+        dir.path(),
+        "plugins.toml",
+        "[[plugins]]\nid = \"tool-fs\"\nplugin = \"fs\"\n",
+    );
+    let config_error = |plugin: &str| KernelError::Config {
+        plugin: plugin.to_string(),
+        pointer: "/config/root".to_string(),
+        message: "expected string".to_string(),
+    };
+
+    let (path, line) =
+        locate_failure_in_layers(Some(dir.path()), "standard", &config_error("tool-fs"))
+            .expect("the narrowest layer declaring the id is located");
+    assert!(path.ends_with("plugins.toml"), "unexpected path: {path:?}");
+    assert_eq!(line, 2);
+
+    let (path, line) =
+        locate_failure_in_layers(Some(dir.path()), "standard", &config_error("tool-shell"))
+            .expect("the preset layer is located when plugins.toml lacks the id");
+    assert!(
+        path.ends_with("presets/standard.toml"),
+        "unexpected path: {path:?}"
+    );
+    assert_eq!(line, 6);
+
+    // 没有任何用户层声明该 id：不编造位置，内置层错误留给仓库修。
+    assert_eq!(
+        locate_failure_in_layers(Some(dir.path()), "standard", &config_error("tool-absent")),
+        None
+    );
+    // 组合级错误（环）没有单一肇事插件。
+    assert_eq!(
+        locate_failure_in_layers(
+            Some(dir.path()),
+            "standard",
+            &KernelError::Cycle("a".into())
+        ),
+        None
+    );
+    // 数据目录不存在时同样安静返回 None。
+    assert_eq!(
+        locate_failure_in_layers(None, "standard", &config_error("tool-fs")),
+        None
     );
 }
 

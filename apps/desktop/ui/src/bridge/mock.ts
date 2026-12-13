@@ -10,6 +10,7 @@ import type {
   PluginInventory,
   PluginPatch,
   PluginRow,
+  ScheduleChange,
   ScheduleEntry,
   ScheduleInput,
   SearchHit,
@@ -97,18 +98,60 @@ function mockNowSeconds(): number {
   return Math.floor(Date.now() / 1000);
 }
 
-/* 下一次触发：有 at 就找最近的 UTC 时刻，否则从现在起算一个间隔。 */
-function mockNextAt(everySecs: number | null, at: string | null, base: number): number {
+/* 当前窗口相对 UTC 的偏移秒数（东正西负），与 Rust 侧 utcOffsetSecs 同口径。 */
+function mockLocalOffsetSecs(): number {
+  return -new Date().getTimezoneOffset() * 60;
+}
+
+/* 下一次触发：有 at 就按记录时区找最近的墙上时刻，否则从现在起算一个间隔。 */
+function mockNextAt(
+  everySecs: number | null,
+  at: string | null,
+  base: number,
+  utcOffsetSecs?: number | null,
+): number {
   if (at) {
     const parts = at.split(":");
     const hour = Math.min(23, Math.max(0, Number(parts[0]) || 0));
     const minute = Math.min(59, Math.max(0, Number(parts[1]) || 0));
     const offset = hour * 3600 + minute * 60;
-    const dayStart = base - (((base % 86400) + 86400) % 86400);
-    const candidate = dayStart + offset;
+    /* at 是「该偏移时区下的墙上时间」：先把 now 换算到那个时区的墙上秒数，对齐当天再换回 epoch。 */
+    const tz = utcOffsetSecs ?? 0;
+    const wall = base + tz;
+    const dayStart = wall - (((wall % 86400) + 86400) % 86400);
+    const candidate = dayStart + offset - tz;
     return candidate > base ? candidate : candidate + 86400;
   }
   return base + (everySecs && everySecs > 0 ? everySecs : 3600);
+}
+
+/* 与 Rust 侧的 checked_cadence 同口径：prompt 必填、间隔与每日时刻二选一；间隔型不记偏移。 */
+function mockCadence(input: ScheduleInput): {
+  prompt: string;
+  everySecs: number | null;
+  at: string | null;
+  utcOffsetSecs: number | null;
+} {
+  const prompt = String(input.prompt ?? "").trim();
+  if (!prompt) throw new Error("a schedule needs a prompt");
+  const everySecs = input.everySecs == null ? null : Number(input.everySecs);
+  const at = input.at == null || String(input.at).trim() === "" ? null : String(input.at).trim();
+  if (everySecs == null && at == null) {
+    throw new Error("a schedule needs an interval or a time of day");
+  }
+  if (everySecs != null && (!Number.isFinite(everySecs) || everySecs <= 0)) {
+    throw new Error("the interval must be a positive number of seconds");
+  }
+  if (at != null && !/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(at)) {
+    throw new Error("a time of day must look like HH:MM");
+  }
+  return {
+    prompt,
+    everySecs,
+    at,
+    /* 缺省按 UTC 解释；间隔型忽略带进来的偏移。 */
+    utcOffsetSecs: everySecs == null && at != null ? input.utcOffsetSecs ?? null : null,
+  };
 }
 
 /** 搜索片段：命中处前后各留 40 字，超出部分用省略号。 */
@@ -563,15 +606,17 @@ export function createMockBridge(): Bridge {
 
   /* 预览里的定时任务表：与 Rust 侧一样存 UTC 秒，给一个新的每日任务和一个已暂停的间隔任务。 */
   let scheduleCounter = 0;
+  const localOffset = mockLocalOffsetSecs();
   let schedules: ScheduleEntry[] = [
     {
       id: "sch-mock-daily",
       prompt: "总结昨天的工作区改动，并列出今天要跟进的三件事。",
       everySecs: null,
       at: "21:30",
+      utcOffsetSecs: localOffset,
       paused: false,
       lastFired: null,
-      nextAt: mockNextAt(null, "21:30", mockNowSeconds()),
+      nextAt: mockNextAt(null, "21:30", mockNowSeconds(), localOffset),
     },
     {
       id: "sch-mock-hourly",
@@ -842,28 +887,40 @@ export function createMockBridge(): Bridge {
 
     /* 校验与 Rust 侧一致：必须有 prompt，且 everySecs 与 at 至少给一个。 */
     scheduleCreate(input: ScheduleInput): Promise<ScheduleEntry> {
-      const prompt = String(input.prompt ?? "").trim();
-      if (!prompt) return Promise.reject(new Error("a schedule needs a prompt"));
-      const everySecs = input.everySecs == null ? null : Number(input.everySecs);
-      const at = input.at == null || String(input.at).trim() === "" ? null : String(input.at).trim();
-      if (everySecs == null && at == null) {
-        return Promise.reject(new Error("a schedule needs an interval or a time of day"));
-      }
-      if (everySecs != null && (!Number.isFinite(everySecs) || everySecs <= 0)) {
-        return Promise.reject(new Error("the interval must be a positive number of seconds"));
+      let cadence: ReturnType<typeof mockCadence>;
+      try {
+        cadence = mockCadence(input);
+      } catch (err) {
+        return Promise.reject(err);
       }
       scheduleCounter += 1;
       const anchor = mockNowSeconds();
       const entry: ScheduleEntry = {
         id: "sch-mock-" + scheduleCounter,
-        prompt,
-        everySecs,
-        at,
+        ...cadence,
         paused: false,
         lastFired: null,
-        nextAt: mockNextAt(everySecs, at, anchor),
+        nextAt: mockNextAt(cadence.everySecs, cadence.at, anchor, cadence.utcOffsetSecs),
       };
       schedules.push(entry);
+      return Promise.resolve({ ...entry });
+    },
+
+    /* 改写提示词与节奏，并按新节奏重算下次触发；在跑的一轮继续跑完。 */
+    scheduleUpdate(id: string, input: ScheduleInput): Promise<ScheduleEntry> {
+      const entry = schedules.find((schedule) => schedule.id === id);
+      if (!entry) return Promise.reject(new Error("unknown schedule"));
+      let cadence: ReturnType<typeof mockCadence>;
+      try {
+        cadence = mockCadence(input);
+      } catch (err) {
+        return Promise.reject(err);
+      }
+      entry.prompt = cadence.prompt;
+      entry.everySecs = cadence.everySecs;
+      entry.at = cadence.at;
+      entry.utcOffsetSecs = cadence.utcOffsetSecs;
+      entry.nextAt = mockNextAt(cadence.everySecs, cadence.at, mockNowSeconds(), cadence.utcOffsetSecs);
       return Promise.resolve({ ...entry });
     },
 
@@ -871,7 +928,9 @@ export function createMockBridge(): Bridge {
       const entry = schedules.find((schedule) => schedule.id === id);
       if (!entry) return Promise.reject(new Error("unknown schedule"));
       entry.paused = typeof paused === "boolean" ? paused : !entry.paused;
-      entry.nextAt = entry.paused ? null : mockNextAt(entry.everySecs, entry.at, mockNowSeconds());
+      entry.nextAt = entry.paused
+        ? null
+        : mockNextAt(entry.everySecs, entry.at, mockNowSeconds(), entry.utcOffsetSecs);
       return Promise.resolve({ ...entry });
     },
 
@@ -879,6 +938,23 @@ export function createMockBridge(): Bridge {
       const before = schedules.length;
       schedules = schedules.filter((schedule) => schedule.id !== id);
       return Promise.resolve(schedules.length !== before);
+    },
+
+    /* 预览里没有真正的后台轮：只有被标记成 running 时才报告取消成功。 */
+    scheduleCancel(id: string): Promise<boolean> {
+      const entry = schedules.find((schedule) => schedule.id === id);
+      if (!entry || !entry.running) return Promise.resolve(false);
+      entry.running = false;
+      return Promise.resolve(true);
+    },
+
+    /* 预览没有后台 ticker，事件永远不会发生；与审批事件一样给 no-op 订阅。 */
+    onSchedulesChanged(_handler: (change: ScheduleChange) => void): Promise<() => void> {
+      return Promise.resolve(() => {});
+    },
+
+    onSessionsChanged(_handler: () => void): Promise<() => void> {
+      return Promise.resolve(() => {});
     },
 
     /* 侧栏只显示有消息、非 hidden 的会话，按创建时间倒序。 */

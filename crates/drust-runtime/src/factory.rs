@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use drust_kernel::Plugin;
-use drust_llm::{LlmProvider, ProviderRegistry};
+use drust_llm::{LlmProvider, ProviderRegistry, ProviderSpec};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
@@ -133,9 +133,14 @@ impl fmt::Debug for FactoryRegistry {
 
 /// 解析一个 runtime 行的配置；空配置返回默认值。
 ///
+/// 错误里只带行 id（即 factory id）：本层拿不到源文件，无法给出 TOML 行号。
+/// 持有层路径的宿主（presets/runtime 装配层）可用
+/// [drust_presets::locate_failure_in_layers] 把行 id 映射回文件与行号，
+/// 而不要把整行 config 拼进错误——provider 行里可能含 api_key。
+///
 /// # Errors
 ///
-/// 配置不是期望的 JSON 形状时返回 [RuntimeError::Config]，错误里带行 id。
+/// 配置不是期望的 JSON 形状时返回 [RuntimeError::Config]。
 pub(crate) fn row_config<T>(plugin: &str, config: &Value) -> Result<T, RuntimeError>
 where
     T: DeserializeOwned + Default,
@@ -175,6 +180,127 @@ struct PromptRowConfig {
     plan_mode: Option<bool>,
 }
 
+/// provider 行的可选配置：换供应商/模型只改这一行，不必重编译。
+///
+/// 字段全部可选，缺省时依次回退到 [RuntimeConfig::provider_spec] 与
+/// [RuntimeConfig::model]；注入的 config.provider 优先，行配置不覆盖它。
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProviderRowConfig {
+    /// provider kind，例如 deepseek / openai / anthropic。
+    pub kind: Option<String>,
+    /// 模型名。
+    pub model: Option<String>,
+    /// API 端点；缺省用 adapter 的默认端点。
+    pub base_url: Option<String>,
+    /// API key；缺省时 adapter 还会回退到厂商环境变量。
+    pub api_key: Option<String>,
+}
+
+impl ProviderRowConfig {
+    /// 行里是否一个字段都没写。
+    pub fn is_empty(&self) -> bool {
+        self.kind.is_none()
+            && self.model.is_none()
+            && self.base_url.is_none()
+            && self.api_key.is_none()
+    }
+}
+
+/// 把 provider 行配置合并进运行时的 provider spec，得到实际要构建的供应商。
+///
+/// 优先级从高到低：provider 行字段 → [RuntimeConfig::provider_spec] →
+/// [RuntimeConfig::model]（仅模型名）。返回 Ok(None) 表示沿用装配层已解析好的
+/// provider：行里没有配置，或 config.provider 已被注入（桌面/测试注入优先）。
+///
+/// # Errors
+///
+/// 行配置给了 model/base_url 却没给 kind、且运行时也没有 provider_spec 时返回
+/// [RuntimeError::Config]：此时无法凭空猜出要构建哪个供应商。
+pub fn provider_row_spec(
+    config: &RuntimeConfig,
+    row: &ProviderRowConfig,
+) -> Result<Option<ProviderSpec>, RuntimeError> {
+    if row.is_empty() {
+        return Ok(None);
+    }
+    if config.provider.is_some() {
+        tracing::warn!(
+            plugin = PROVIDER_PLUGIN_ID,
+            "provider row config is ignored because a provider instance was injected"
+        );
+        return Ok(None);
+    }
+
+    let base = config.provider_spec.as_ref();
+    let kind = trimmed(row.kind.as_deref())
+        .or_else(|| trimmed(base.map(|spec| spec.kind.as_str())))
+        .ok_or_else(|| RuntimeError::Config {
+            plugin: PROVIDER_PLUGIN_ID.to_string(),
+            message: "provider row config sets a provider but no kind; add kind to the row or set provider_spec".to_string(),
+        })?;
+    let model = trimmed(row.model.as_deref())
+        .or_else(|| trimmed(base.map(|spec| spec.model.as_str())))
+        .unwrap_or_else(|| config.model.clone());
+
+    let mut spec = ProviderSpec::new(kind, model);
+    if let Some(base_url) = trimmed(row.base_url.as_deref())
+        .or_else(|| trimmed(base.and_then(|spec| spec.base_url.as_deref())))
+    {
+        spec = spec.with_base_url(base_url);
+    }
+    if let Some(api_key) = trimmed(row.api_key.as_deref())
+        .or_else(|| trimmed(base.and_then(|spec| spec.api_key.as_deref())))
+    {
+        spec = spec.with_api_key(api_key);
+    }
+    // 自由格式 options 不属于行配置（deny_unknown_fields），只在 provider_spec 里保留。
+    if let Some(base) = base {
+        spec.options = base.options.clone();
+    }
+    Ok(Some(spec))
+}
+
+// 去掉首尾空白并把空串视为“未设置”。
+fn trimmed(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// provider 行解析结果：生效的 spec 与已构建好的 provider 实例。
+///
+/// 单独起名是为了让装配层签名可读，也避免 clippy::type_complexity。
+pub type RowProvider = (ProviderSpec, Arc<dyn LlmProvider>);
+
+/// 按 provider 行的原始配置解析出实际要使用的 provider 实例。
+///
+/// 装配层要在创建 SessionService 之前调用它：会话 header 记录的 provider 名与
+/// 模型都来自这里解析出的 spec，否则“只改 `presets/standard.toml` 就换模型”
+/// 只会换掉 LlmService，会话与子代理仍用旧模型。
+///
+/// 返回 Ok(None) 表示行不存在/为空（沿用装配层已解析的 provider）或注入实例
+/// 优先；两种情况下调用方回退到 [RuntimeConfig::provider] /
+/// [RuntimeConfig::provider_spec]。
+///
+/// # Errors
+///
+/// 行配置结构非法时返回 [RuntimeError::Config]；需要构建 provider 但 kind 未知
+/// 或凭据缺失时返回 [RuntimeError::Provider]。
+pub fn provider_from_row(
+    config: &RuntimeConfig,
+    providers: &ProviderRegistry,
+    config_value: &Value,
+) -> Result<Option<RowProvider>, RuntimeError> {
+    let row: ProviderRowConfig = row_config(PROVIDER_PLUGIN_ID, config_value)?;
+    let Some(spec) = provider_row_spec(config, &row)? else {
+        return Ok(None);
+    };
+    let provider = providers.build(&spec).map_err(RuntimeError::Provider)?;
+    Ok(Some((spec, provider)))
+}
+
 struct ProviderFactory;
 
 #[async_trait]
@@ -183,12 +309,14 @@ impl RuntimeFactory for ProviderFactory {
         PROVIDER_PLUGIN_ID
     }
 
-    async fn build(
-        &self,
-        env: &BuildEnv,
-        _config: &Value,
-    ) -> Result<Box<dyn Plugin>, RuntimeError> {
-        Ok(Box::new(ProviderPlugin::new(env.provider.clone())))
+    async fn build(&self, env: &BuildEnv, config: &Value) -> Result<Box<dyn Plugin>, RuntimeError> {
+        // 行配置允许“只改 standard.toml 就换模型/供应商”；没写配置时沿用装配层
+        // 已解析好的 provider，保持桌面注入与既有行为不变。
+        let provider = match provider_from_row(&env.config, &env.providers, config)? {
+            Some((_, provider)) => provider,
+            None => env.provider.clone(),
+        };
+        Ok(Box::new(ProviderPlugin::new(provider)))
     }
 }
 
@@ -330,5 +458,221 @@ impl RuntimeFactory for McpFactory {
         // 而 apply 不会覆盖已有的 McpService。
         let empty = McpService(Arc::new(McpRuntime::empty()));
         Ok(Box::new(McpPlugin::build(empty)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use drust_llm::{LlmError, LlmEvent, ModelReply, ModelRequest};
+
+    /// 不需要网络的假 provider，只用于“注入优先”的测试。
+    struct FakeProvider;
+
+    #[async_trait]
+    impl LlmProvider for FakeProvider {
+        fn name(&self) -> &str {
+            "fake"
+        }
+
+        async fn stream(
+            &self,
+            _request: ModelRequest,
+            _tx: tokio::sync::mpsc::Sender<LlmEvent>,
+        ) -> Result<ModelReply, LlmError> {
+            Err(LlmError::Protocol("fake provider".to_string()))
+        }
+    }
+
+    fn runtime_config() -> RuntimeConfig {
+        // 这里只用到路径键，不会真的读写文件，因此临时目录可以立即丢弃。
+        RuntimeConfig::new(std::env::temp_dir())
+    }
+
+    fn row(kind: Option<&str>, model: Option<&str>) -> ProviderRowConfig {
+        ProviderRowConfig {
+            kind: kind.map(str::to_owned),
+            model: model.map(str::to_owned),
+            base_url: None,
+            api_key: None,
+        }
+    }
+
+    #[test]
+    // 行里没写配置：沿用装配层解析好的 provider，不重造。
+    fn an_empty_provider_row_keeps_the_assembled_provider() {
+        let config =
+            runtime_config().with_provider_spec(ProviderSpec::new("deepseek", "deepseek-chat"));
+        assert!(provider_row_spec(&config, &ProviderRowConfig::default())
+            .expect("empty row is not an error")
+            .is_none());
+    }
+
+    #[test]
+    // 只改模型：kind 与 base_url/api_key 从 provider_spec 回退。
+    fn a_row_model_overrides_only_the_model() {
+        let config = runtime_config().with_provider_spec(
+            ProviderSpec::new("deepseek", "deepseek-chat")
+                .with_base_url("https://api.deepseek.com/v1")
+                .with_api_key("spec-key"),
+        );
+        let spec = provider_row_spec(&config, &row(None, Some("deepseek-reasoner")))
+            .expect("row merges into the provider spec")
+            .expect("a configured row yields a spec");
+        assert_eq!(spec.kind, "deepseek");
+        assert_eq!(spec.model, "deepseek-reasoner");
+        assert_eq!(
+            spec.base_url.as_deref(),
+            Some("https://api.deepseek.com/v1")
+        );
+        assert_eq!(spec.api_key.as_deref(), Some("spec-key"));
+    }
+
+    #[test]
+    // 换供应商：行字段全部覆盖，不需要重编译。
+    fn a_row_can_switch_the_whole_provider() {
+        let config =
+            runtime_config().with_provider_spec(ProviderSpec::new("deepseek", "deepseek-chat"));
+        let row = ProviderRowConfig {
+            kind: Some("openai".to_string()),
+            model: Some("gpt-4o-mini".to_string()),
+            base_url: Some("https://proxy.example/v1".to_string()),
+            api_key: Some("row-key".to_string()),
+        };
+        let spec = provider_row_spec(&config, &row)
+            .expect("row merges")
+            .expect("a configured row yields a spec");
+        assert_eq!(spec.kind, "openai");
+        assert_eq!(spec.model, "gpt-4o-mini");
+        assert_eq!(spec.base_url.as_deref(), Some("https://proxy.example/v1"));
+        assert_eq!(spec.api_key.as_deref(), Some("row-key"));
+    }
+
+    #[test]
+    // 没有 provider_spec 时，模型名回退到 RuntimeConfig.model。
+    fn a_row_without_a_spec_falls_back_to_the_runtime_model() {
+        let mut config = runtime_config();
+        config.model = "fallback-model".to_string();
+        let spec = provider_row_spec(&config, &row(Some("anthropic"), None))
+            .expect("kind is enough to build a provider")
+            .expect("a configured row yields a spec");
+        assert_eq!(spec.kind, "anthropic");
+        assert_eq!(spec.model, "fallback-model");
+    }
+
+    #[test]
+    // 只有 model/base_url 而无法确定 kind 时，报带行 id 的配置错误而不是 panic。
+    fn a_row_that_cannot_pick_a_provider_kind_is_a_config_error() {
+        let error = provider_row_spec(&runtime_config(), &row(None, Some("gpt-4o-mini")))
+            .expect_err("without kind or provider_spec the provider is undecidable");
+        match error {
+            RuntimeError::Config { plugin, message } => {
+                assert_eq!(plugin, PROVIDER_PLUGIN_ID);
+                assert!(message.contains("kind"), "message lacks kind: {message}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    // 注入的 provider 优先：桌面/测试传入的实例不会被行配置替换。
+    fn an_injected_provider_wins_over_the_row_config() {
+        let config = runtime_config().with_provider(Arc::new(FakeProvider));
+        assert!(
+            provider_row_spec(&config, &row(Some("openai"), Some("gpt-4o-mini")))
+                .expect("an injected provider is not an error")
+                .is_none()
+        );
+    }
+
+    #[test]
+    // 行配置里的未知字段必须被拒绝，避免拼写错误静默失效。
+    fn unknown_provider_row_fields_are_rejected() {
+        let error = row_config::<ProviderRowConfig>(
+            PROVIDER_PLUGIN_ID,
+            &serde_json::json!({ "modle": "gpt-4o-mini" }),
+        )
+        .expect_err("typos must not be silently ignored");
+        match error {
+            RuntimeError::Config { plugin, message } => {
+                assert_eq!(plugin, PROVIDER_PLUGIN_ID);
+                assert!(
+                    message.contains("modle"),
+                    "message lacks the field: {message}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    fn providers_with_deepseek() -> ProviderRegistry {
+        ProviderRegistry::new().with(Arc::new(drust_llm_deepseek::DeepSeekFactory))
+    }
+
+    #[test]
+    // 装配层用行配置解析出的 spec 必须和 LlmService 实际拿到的 provider 一致。
+    fn provider_from_row_builds_the_provider_the_row_asks_for() {
+        let config = runtime_config();
+        let value = serde_json::json!({
+            "kind": "deepseek",
+            "model": "deepseek-reasoner",
+            "base_url": "https://api.deepseek.com/v1",
+            "api_key": "row-key"
+        });
+        let (spec, provider) = provider_from_row(&config, &providers_with_deepseek(), &value)
+            .expect("a well formed row builds a provider")
+            .expect("a configured row is not None");
+        assert_eq!(spec.kind, "deepseek");
+        assert_eq!(spec.model, "deepseek-reasoner");
+        assert_eq!(provider.name(), "deepseek");
+    }
+
+    #[test]
+    // 没有行配置时装配层自己解析，helper 不越权构造 provider。
+    fn provider_from_row_returns_none_for_an_empty_row() {
+        assert!(provider_from_row(
+            &runtime_config(),
+            &providers_with_deepseek(),
+            &serde_json::json!({})
+        )
+        .expect("an empty row is not an error")
+        .is_none());
+    }
+
+    #[test]
+    // 注入实例优先：即使行里写了完整配置也不构建新 provider。
+    fn provider_from_row_returns_none_when_a_provider_is_injected() {
+        let config = runtime_config().with_provider(Arc::new(FakeProvider));
+        // 空注册表即可：一旦尝试构建就会因 UnknownProvider 失败。
+        assert!(provider_from_row(
+            &config,
+            &ProviderRegistry::new(),
+            &serde_json::json!({ "kind": "openai", "model": "gpt-4o-mini" })
+        )
+        .expect("an injected provider is not an error")
+        .is_none());
+    }
+
+    #[test]
+    // 行里写了未注册的 kind：错误带已知 kind 列表，装配层可原样报给用户。
+    fn provider_from_row_reports_unknown_kinds() {
+        let result = provider_from_row(
+            &runtime_config(),
+            &providers_with_deepseek(),
+            &serde_json::json!({ "kind": "nope", "model": "x", "api_key": "k" }),
+        );
+        // Ok 分支持有 Arc<dyn LlmProvider>（不实现 Debug），不能直接用 expect_err。
+        let error = match result {
+            Ok(_) => panic!("unknown kinds must fail"),
+            Err(error) => error,
+        };
+        match error {
+            RuntimeError::Provider(LlmError::UnknownProvider { kind, known }) => {
+                assert_eq!(kind, "nope");
+                assert_eq!(known, vec!["deepseek".to_string()]);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 }

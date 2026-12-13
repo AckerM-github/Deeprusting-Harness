@@ -22,7 +22,8 @@ pub use ctx::{Ctx, Scope, Services};
 pub use error::{BundleError, KernelError, Result};
 /// 内核构建、依赖排序与构建报告。
 pub use kernel::{
-    build, valid_plugin_id, BuildReport, Builder, Kernel, PluginFailure, SkippedPlugin,
+    build, valid_plugin_id, BuildReport, Builder, Kernel, MissingOptional, PluginFailure,
+    SkippedPlugin,
 };
 /// 单个插件接口与挂载项。
 pub use plugin::{Mounted, Plugin};

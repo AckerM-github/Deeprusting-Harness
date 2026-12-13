@@ -39,14 +39,7 @@ impl ProviderFactory for AnthropicFactory {
 
     // 空字符串视为“未提供”，与未设置环境变量同样处理。
     fn build(&self, spec: &ProviderSpec) -> Result<Arc<dyn LlmProvider>, LlmError> {
-        let api_key = spec
-            .api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|key| !key.is_empty())
-            .map(str::to_string)
-            .or_else(|| env_value(&["ANTHROPIC_API_KEY", "DRUST_API_KEY"]))
-            .unwrap_or_default();
+        let api_key = resolve_api_key(spec).ok_or_else(|| LlmError::Protocol(missing_key()))?;
         let base_url = spec
             .base_url
             .as_deref()
@@ -61,6 +54,30 @@ impl ProviderFactory for AnthropicFactory {
         })?;
         Ok(Arc::new(provider))
     }
+}
+
+/// 解析实际使用的 API key：spec 优先，其次 ANTHROPIC_API_KEY，最后 DRUST_API_KEY。
+///
+/// 装配层（headless 的 check() 等）也应通过它判断凭据是否可用，避免出现
+/// “工厂能构建但预检提前拒绝”的不一致。
+pub fn resolve_api_key(spec: &ProviderSpec) -> Option<String> {
+    api_key_from(spec, env_value)
+}
+
+// 注入环境读取函数，便于确定性测试回退顺序（不改真实进程环境）。
+fn api_key_from(spec: &ProviderSpec, lookup: impl Fn(&[&str]) -> Option<String>) -> Option<String> {
+    spec.api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_string)
+        .or_else(|| lookup(&["ANTHROPIC_API_KEY", "DRUST_API_KEY"]))
+}
+
+// 缺凭据时的统一提示，列全可用来源。
+fn missing_key() -> String {
+    "missing API key: set api_key in the provider spec, ANTHROPIC_API_KEY or DRUST_API_KEY"
+        .to_string()
 }
 
 // 按顺序取第一个非空的环境变量值。
@@ -97,5 +114,33 @@ mod tests {
             .with_api_key("test-key")
             .with_base_url("http://127.0.0.1:1");
         assert!(AnthropicFactory.build(&spec).is_ok());
+    }
+
+    // 凭据回退顺序：spec 非空值优先；否则依次问环境变量。
+    #[test]
+    fn the_api_key_falls_back_from_the_spec_to_the_vendor_env() {
+        let spec = ProviderSpec::new("anthropic", "claude-test").with_api_key("  spec-key  ");
+        assert_eq!(
+            api_key_from(&spec, |_| Some("env-key".to_string())).as_deref(),
+            Some("spec-key")
+        );
+
+        let mut spec = ProviderSpec::new("anthropic", "claude-test");
+        spec.api_key = Some("   ".to_string());
+        // RefCell 让 Fn 闭包记录收到的环境变量名（不借助 FnMut/可变捕获）。
+        let asked = std::cell::RefCell::new(Vec::new());
+        let key = api_key_from(&spec, |names| {
+            *asked.borrow_mut() = names.iter().map(|name| name.to_string()).collect();
+            Some("env-key".to_string())
+        });
+        assert_eq!(key.as_deref(), Some("env-key"));
+        assert_eq!(*asked.borrow(), ["ANTHROPIC_API_KEY", "DRUST_API_KEY"]);
+    }
+
+    // 没有任何来源时解析为 None，由 build 给出统一的缺凭据错误。
+    #[test]
+    fn a_missing_api_key_is_reported_not_sent_as_an_empty_bearer() {
+        let spec = ProviderSpec::new("anthropic", "claude-test");
+        assert!(api_key_from(&spec, |_| None).is_none());
     }
 }

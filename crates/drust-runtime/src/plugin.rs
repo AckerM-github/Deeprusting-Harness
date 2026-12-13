@@ -104,7 +104,7 @@ impl ProviderPlugin {
     }
 }
 
-/// 内置 provider 注册表：deepseek 与 anthropic。
+/// 内置 provider 注册表：deepseek、anthropic 与 openai。
 ///
 /// headless、cli 与 desktop 共用这张表，所以切换 provider 只改配置；新增一种
 /// provider 也只需要在这里注册，未知 kind 的报错会自动带上完整的已知列表。
@@ -112,6 +112,7 @@ pub fn default_provider_registry() -> ProviderRegistry {
     ProviderRegistry::new()
         .with(Arc::new(AnthropicFactory::new()))
         .with(Arc::new(DeepSeekFactory::new()))
+        .with(Arc::new(drust_llm_openai::OpenAiFactory::new()))
 }
 
 impl Plugin for ProviderPlugin {
@@ -180,6 +181,10 @@ impl ToolsPlugin {
             if let Some(factory) = hooks {
                 // 每个子会话单独建 hooks：它自带 session_id 与单轮状态，不能共用。
                 host = host.with_hooks_factory(factory);
+            }
+            if let Some(bus) = config.event_bus.clone() {
+                // 子 agent 默认继承父总线：策略 hook 不该靠委派绕过。
+                host = host.with_event_bus(bus);
             }
             let host = Arc::new(host);
             let info = ParentInfo {
@@ -416,9 +421,11 @@ fn team_runtime(
         .lock()
         .map_err(|_| RuntimeError::Sandbox("the team runtime table is poisoned".to_string()))?;
     if let Some(runtime) = table.get(session_id) {
-        // 进程级缓存：运行时按父会话复用，已有条目时忽略本次的 bus，不重建
-        // 运行时（重建会丢掉已 spawn 的子代理，也让本轮的进度总线错过它们）。
-        return Ok(Arc::clone(runtime));
+        // 进程级缓存：运行时按父会话复用，但总线每轮都要换：本轮没人观察就
+        // 关掉旧转发，有人观察就把旧转发指向新总线（运行中的子代理也重起转发）。
+        let runtime = Arc::clone(runtime);
+        runtime.set_progress_bus(bus);
+        return Ok(runtime);
     }
     let runtime = match bus {
         Some(bus) => TeamRuntime::with_progress_bus(host, info, bus),

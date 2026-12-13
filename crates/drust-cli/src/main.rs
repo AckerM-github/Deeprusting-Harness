@@ -13,8 +13,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use drust_headless::{
     delete_session, fork_session, list_sessions, rename_session, resume_turn, run_turn,
-    search_session, search_sessions, ApprovalMode, CompactionPolicy, HeadlessConfig, HeadlessError,
-    OutputMode, RunStatus, TurnOutcome,
+    run_turn_streaming, search_session, search_sessions, ApprovalMode, CancelToken,
+    CompactionPolicy, HeadlessConfig, HeadlessError, OutputMode, RunStatus, TurnEvent, TurnOutcome,
 };
 use drust_llm::LlmProvider;
 use drust_mcp::{McpHost, McpServerStatus, McpSettings, ServerState};
@@ -133,6 +133,10 @@ enum Command {
         /// token 用量达到此值后停止。
         #[arg(long, value_name = "N")]
         max_tokens: Option<u64>,
+        /// 把这一轮的事件按 JSONL 逐行写到 stdout（含 subagent_progress），
+        /// 最后再补一行 `type=turn` 的整轮汇总。
+        #[arg(long)]
+        stream: bool,
     },
     /// 列出编译进二进制的 preset。
     Presets,
@@ -361,6 +365,7 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
             system,
             max_steps,
             max_tokens,
+            stream,
         } => {
             if let Some(system) = system {
                 config.system = Some(system);
@@ -368,6 +373,12 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
             config.limits.max_steps = max_steps;
             config.limits.max_tokens = max_tokens;
             let prompt = prompt.join(" ");
+            // 续跑没有模型流可放，混着 --stream 只会让两种输出格式打架，直接拒。
+            if resume && stream {
+                return Err(HeadlessError::BadUsage(
+                    "--resume cannot be combined with --stream".to_string(),
+                ));
+            }
             // --resume 续跑的是已存在的 run，语义上不接收新提示词；带了就按用法错误拒掉。
             if resume {
                 if !prompt.trim().is_empty() {
@@ -380,6 +391,9 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
                 })?;
                 let outcome = resume_turn(&config, &session).await?;
                 return Ok(report(&config, &outcome));
+            }
+            if stream {
+                return stream_turn(&config, &prompt, session.as_deref()).await;
             }
             let outcome = run_turn(&config, &prompt, session.as_deref()).await?;
             Ok(report(&config, &outcome))
@@ -777,6 +791,44 @@ fn print_usage(summary: &UsageSummary) {
     }
     if summary.skipped_lines > 0 {
         eprintln!("{} unreadable usage line(s) skipped", summary.skipped_lines);
+    }
+}
+
+/// 流式跑一轮：每个 [`TurnEvent`] 序列化成一行 JSON 写到 stdout，最后一行是整轮汇总。
+///
+/// 事件行与汇总行都是 JSON，脚本可以直接 `drust run --stream | jq`；顺序稳定在
+/// 汇总行之前，因为只有 `run_turn_streaming` 返回、通道关闭之后才打印汇总。
+///
+/// # Errors
+/// 配置非法、provider 装配失败或 loop 失败时返回错误；被取消不算错误，只体现在
+/// 汇总行与退出码上。
+async fn stream_turn(
+    config: &HeadlessConfig,
+    prompt: &str,
+    session: Option<&str>,
+) -> Result<ExitCode, HeadlessError> {
+    // 单独一个打印任务，主流程专心跑 agent：stdout 快慢不该卡住模型流。
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
+    let printer = tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            match serde_json::to_string(&event) {
+                Ok(line) => println!("{line}"),
+                // 事件序列化理论上不会失败；真失败也只丢这一行，不能让整轮因此失败。
+                Err(err) => eprintln!("error: cannot serialize a stream event: {err}"),
+            }
+        }
+    });
+    let outcome = run_turn_streaming(config, prompt, session, tx, CancelToken::new()).await;
+    // run_turn_streaming 返回时通道已关闭；等打印机排空，保证 turn_finished 与
+    // 汇总行是 stdout 的最后两行，不会被乱序插队。
+    let _ = printer.await;
+    let outcome = outcome?;
+    // 汇总行固定 type=turn，与普通 JSON 模式的输出结构一致。
+    println!("{}", outcome.to_json());
+    if outcome.status == RunStatus::Completed {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::FAILURE)
     }
 }
 

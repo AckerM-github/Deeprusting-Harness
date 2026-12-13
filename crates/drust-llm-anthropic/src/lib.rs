@@ -14,6 +14,6 @@ pub mod wire;
 /// Messages API 的配置。
 pub use config::AnthropicConfig;
 /// 注册表工厂。
-pub use factory::AnthropicFactory;
+pub use factory::{resolve_api_key, AnthropicFactory};
 /// HTTP 流式 provider。
 pub use provider::AnthropicProvider;

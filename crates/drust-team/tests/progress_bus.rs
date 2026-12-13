@@ -275,3 +275,109 @@ async fn a_runtime_without_a_bus_reports_zero_published_events() {
         "an unwatched child reports progress=0: {text}"
     );
 }
+
+/// 子代理到终态后转发任务必须被回收：缓存复用的运行时不回收旧任务就会越积越多。
+#[tokio::test]
+async fn progress_forwarders_are_reclaimed_at_terminal() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (parent, _writer) = new_parent(dir.path());
+    let provider = Arc::new(Scripted::delayed(
+        vec![reply("done")],
+        Duration::from_millis(10),
+    ));
+    let (bus, _events) = tokio::sync::broadcast::channel(16);
+    let runtime = TeamRuntime::with_progress_bus(
+        host_with_tools(dir.path(), provider, Registry::new()),
+        parent,
+        bus,
+    );
+
+    runtime.spawn(spec("short lived")).await.expect("spawn");
+    // spawn 返回时转发任务已经就位；这条断言同时证明转发确实被创建了。
+    assert_eq!(
+        runtime.live_progress_forwarders(),
+        1,
+        "a child with a bus gets one forwarder"
+    );
+
+    let handles = runtime.wait(&[], Some(Duration::from_secs(5))).await;
+    assert_eq!(handles[0].status, RunStatus::Completed);
+    // abort 只是发出取消信号，任务由调度器稍后收尾；给一小段时间再断言归零。
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while runtime.live_progress_forwarders() > 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        runtime.live_progress_forwarders(),
+        0,
+        "a finished child must not leave a forwarder behind"
+    );
+}
+
+/// 缓存复用运行时：换总线后旧总线不再收到事件，仍在跑的子代理改由新总线继续转发。
+#[tokio::test]
+async fn replacing_the_bus_redirects_a_running_child() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut tools = Registry::new();
+    tools.register(Arc::new(Sleepy)).expect("register sleepy");
+    let (parent, _writer) = new_parent(dir.path());
+    // 首条回复延迟 100ms：换总线时子代理还没开始发进度，旧总线必然是干净的。
+    let provider = Arc::new(Scripted::delayed(
+        vec![tool_reply("sleepy", json!({})), reply("slept well")],
+        Duration::from_millis(100),
+    ));
+    let (old_bus, mut old_events) = tokio::sync::broadcast::channel(16);
+    let runtime = TeamRuntime::with_progress_bus(
+        host_with_tools(dir.path(), provider, tools),
+        parent,
+        old_bus,
+    );
+    let spawned = runtime
+        .spawn(spec("call the sleepy tool"))
+        .await
+        .expect("spawn");
+
+    let (new_bus, mut new_events) = tokio::sync::broadcast::channel(16);
+    runtime.set_progress_bus(Some(new_bus));
+    assert_eq!(
+        runtime.live_progress_forwarders(),
+        1,
+        "the running child must be re-attached to the replacement bus"
+    );
+
+    // 新总线要看到子代理余下的生命周期，至少包括终端事件。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_event = false;
+    let mut finished = None;
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), new_events.recv()).await {
+            Ok(Ok(AgentProgress::Finished { status, .. })) => {
+                saw_event = true;
+                finished = Some(status);
+                break;
+            }
+            Ok(Ok(_)) => saw_event = true,
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+    assert!(saw_event, "the replacement bus saw no progress at all");
+    assert_eq!(finished.as_deref(), Some("completed"));
+
+    let handles = runtime
+        .wait(
+            std::slice::from_ref(&spawned.name),
+            Some(Duration::from_secs(5)),
+        )
+        .await;
+    assert_eq!(handles[0].status, RunStatus::Completed);
+
+    // 旧总线的接收端在换总线后不该再收到任何事件（转发任务已被 abort）。
+    assert!(
+        matches!(
+            old_events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+                | Err(tokio::sync::broadcast::error::TryRecvError::Closed)
+        ),
+        "the replaced bus must stop receiving events"
+    );
+}

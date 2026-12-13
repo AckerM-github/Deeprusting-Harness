@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use drust_agent::{AgentLoop, ApprovalPolicy, ApprovalRequest, ContextPlan, RunHooks, RunResult};
+use drust_agent::{
+    AgentLoop, ApprovalPolicy, ApprovalRequest, ContextPlan, EventBus, RunHooks, RunResult,
+};
 use drust_core::{now_ms, CallId, Message, RunId, SessionId};
 use drust_llm::{LlmProvider, ModelReply};
 use drust_sandbox::Sandbox;
@@ -53,6 +55,7 @@ pub struct SubagentHost {
     hooks_factory: Option<HooksFactory>,
     sandbox: Option<Arc<dyn Sandbox>>,
     approval: Option<ApprovalPolicy>,
+    event_bus: Option<Arc<EventBus>>,
 }
 
 impl SubagentHost {
@@ -73,6 +76,7 @@ impl SubagentHost {
             hooks_factory: None,
             sandbox: None,
             approval: None,
+            event_bus: None,
         }
     }
 
@@ -108,6 +112,15 @@ impl SubagentHost {
     /// 让每个子代理使用与父会话相同的审批策略。
     pub fn with_approval(mut self, policy: ApprovalPolicy) -> Self {
         self.approval = Some(policy);
+        self
+    }
+
+    /// 让子代理的工具调用也经过父会话的策略总线。
+    ///
+    /// 子会话 id 会写进 [`drust_agent::ToolCallEvent::session`]，handler 可以据此
+    /// 区分父会话与子代理；不设置时子代理不受父会话的 hook 约束（默认行为）。
+    pub fn with_event_bus(mut self, bus: Arc<EventBus>) -> Self {
+        self.event_bus = Some(bus);
         self
     }
 
@@ -326,6 +339,10 @@ impl SubagentHost {
         }
         if let Some(policy) = &self.approval {
             agent = agent.with_approval(policy.clone());
+        }
+        if let Some(bus) = &self.event_bus {
+            // 子代理的工具调用同样受父会话策略约束：否决不执行，只写 hook.denied。
+            agent = agent.with_event_bus(Arc::clone(bus));
         }
 
         let child_cancel = agent.cancel_handle();

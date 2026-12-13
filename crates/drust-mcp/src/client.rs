@@ -63,6 +63,18 @@ impl McpClient {
         &self.server
     }
 
+    /// 该客户端背后的 server 进程是否仍然存活。
+    ///
+    /// 内存版传输层恒为 true；stdio 传输层由后台监视任务在进程退出后置为 false。
+    pub fn is_alive(&self) -> bool {
+        self.transport.is_alive()
+    }
+
+    /// 底层传输层捕获的最近 stderr 内容；用于进程突然退出后的失败记录。
+    pub fn stderr_tail(&self) -> String {
+        self.transport.stderr_tail()
+    }
+
     /// 询问 server 提供哪些工具。
     ///
     /// # Errors

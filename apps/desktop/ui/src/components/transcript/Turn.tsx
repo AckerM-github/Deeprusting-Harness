@@ -7,6 +7,7 @@ import { LiveBlock } from "./LiveBlock";
 import { Step } from "./Step";
 import { formatDuration, formatTokens } from "./ToolCard";
 import { UserBubble } from "./UserBubble";
+import { WorkspaceDiffCard } from "./WorkspaceDiffCard";
 
 function Icon({ name }: { name: string }) {
   return (
@@ -53,15 +54,19 @@ function durationTotals(blocks: Block[]): number | null {
 }
 
 /* 步骤粒度与 DSH 一致：思考、工具调用（两条以上给「工具调用 ×N」）、正文、用量。 */
-/** 一轮对话；live 非空表示这一轮还在生成，标题显示“正在处理”并附加 spinner。 */
+/** 一轮对话；live 非空表示这一轮还在生成，标题显示“正在处理”并附加 spinner。
+ * `last` 为真表示这是消息流里最后一轮，在这一轮末尾挂「工作区改动」卡片。
+ */
 export function Turn({
   user,
   blocks,
   live,
+  last,
 }: {
   user: UserBlock;
   blocks: Block[];
   live: RunState | null;
+  last?: boolean;
 }) {
   const [open, setOpen] = useState(true);
   const tools = toolCount(blocks);
@@ -134,6 +139,7 @@ export function Turn({
           </div>
         </div>
       ) : null}
+      {last ? <WorkspaceDiffCard live={running} /> : null}
     </div>
   );
 }

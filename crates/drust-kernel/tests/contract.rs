@@ -1,14 +1,15 @@
 //! 插件契约的端到端测试。
 //!
-//! 覆盖可选依赖的跳过与级联、配置 schema 校验（含 JSON Pointer 与转义）、
-//! 裸服务与类型化服务共存，以及 fail-fast 开关对构建报告的影响。
+//! 覆盖可选依赖缺失时的降级应用与报告、配置 schema 校验（含 JSON Pointer 与
+//! 转义）、裸服务/具名富类型服务与类型化服务共存、按行 critical 的失败隔离，
+//! 以及 fail-fast 开关对构建报告的影响。
 
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
 use drust_kernel::{
-    Builder, Ctx, KernelError, Mounted, Plugin, PluginFailure, Result, SkippedPlugin,
+    Builder, Ctx, KernelError, MissingOptional, Mounted, Plugin, PluginFailure, Result,
 };
 
 /// 完全由数据定义的测试插件，每个测试只需描述自己关心的字段。
@@ -93,24 +94,26 @@ fn mount(plugin: TestPlugin) -> Mounted {
     Mounted::bare(plugin)
 }
 
-// -- 1. 可选依赖：跳过而不是失败 -------------------------------------------
+// -- 1. 可选依赖：照常应用，只记录缺失 -------------------------------------
 
 #[test]
-fn missing_optional_requirement_skips_the_plugin_and_records_it() {
+fn missing_optional_requirement_applies_the_plugin_and_records_it() {
     let (result, report) = Builder::default()
         .mount(mount(TestPlugin::new("core")))
         .mount(mount(TestPlugin::new("cache-user").optional(&["cache"])))
         .build_report();
 
-    let kernel = result.expect("a skipped plugin is not a build failure");
-    assert_eq!(kernel.applied(), &["core"]);
+    // 可选依赖缺失不是跳过、更不是失败：插件照常 apply，自行降级。
+    let kernel = result.expect("a missing optional dependency is not a build failure");
+    assert_eq!(kernel.applied(), &["core", "cache-user"]);
     assert_eq!(
-        report.skipped,
-        vec![SkippedPlugin {
+        report.missing_optional,
+        vec![MissingOptional {
             id: "cache-user",
             missing: vec!["cache"],
         }]
     );
+    assert!(report.skipped.is_empty(), "kernel no longer skips plugins");
     assert_eq!(kernel.build_report(), &report);
 }
 
@@ -124,6 +127,7 @@ fn satisfied_optional_requirement_orders_the_provider_first() {
         .expect("optional requirement is met");
     assert_eq!(kernel.applied(), &["cache", "consumer"]);
     assert!(kernel.build_report().skipped.is_empty());
+    assert!(kernel.build_report().missing_optional.is_empty());
 
     // A plugin id also satisfies an optional requirement.
     let kernel = Builder::default()
@@ -152,20 +156,26 @@ fn missing_hard_requirement_is_still_an_error() {
 }
 
 #[test]
-fn hard_requirement_on_a_skipped_plugin_is_an_error() {
-    let error = Builder::default()
+fn a_missing_optional_dependency_does_not_break_hard_dependents() {
+    // 旧语义里 feeder 会被跳过，needy 的硬依赖因此消失；新语义里 feeder 照常
+    // apply，硬依赖始终满足。
+    let kernel = Builder::default()
         .mount(mount(TestPlugin::new("feeder").optional(&["ghost"])))
         .mount(mount(TestPlugin::new("needy").requires(&["feeder"])))
         .build()
-        .expect_err("the provider was skipped, so the requirement is missing");
-    match error {
-        KernelError::UnknownRequirement { missing, .. } => assert_eq!(missing, "feeder"),
-        other => panic!("unexpected error: {other:?}"),
-    }
+        .expect("the feeder still applies, so the hard requirement is met");
+    assert_eq!(kernel.applied(), &["feeder", "needy"]);
+    assert_eq!(
+        kernel.build_report().missing_optional,
+        vec![MissingOptional {
+            id: "feeder",
+            missing: vec!["ghost"],
+        }]
+    );
 }
 
 #[test]
-fn skipping_a_provider_cascades_to_its_optional_dependents() {
+fn missing_optional_dependencies_are_reported_per_plugin() {
     let (result, report) = Builder::default()
         .mount(mount(
             TestPlugin::new("feeder")
@@ -175,33 +185,31 @@ fn skipping_a_provider_cascades_to_its_optional_dependents() {
         .mount(mount(TestPlugin::new("reader").optional(&["feed"])))
         .build_report();
 
-    let kernel = result.expect("everything was skipped, not failed");
-    assert!(kernel.applied().is_empty());
+    let kernel = result.expect("optional dependencies never fail the build");
+    assert_eq!(kernel.applied(), &["feeder", "reader"]);
     assert_eq!(
-        report.skipped,
+        report.missing_optional,
         vec![
-            SkippedPlugin {
+            MissingOptional {
                 id: "feeder",
                 missing: vec!["raw-cache"],
             },
-            SkippedPlugin {
-                id: "reader",
-                missing: vec!["feed"],
-            },
+            // reader 的 feed 由 feeder 的 provides 声明，所以并不缺失。
         ]
     );
+    assert!(report.skipped.is_empty());
 }
 
 #[test]
-fn ordering_hints_at_a_skipped_plugin_are_dropped() {
+fn ordering_hints_still_apply_when_an_optional_dependency_is_missing() {
     let kernel = Builder::default()
         .mount(mount(TestPlugin::new("core")))
         .mount(mount(TestPlugin::new("skipme").optional(&["ghost"])))
         .mount(mount(TestPlugin::new("after")))
         .order_hint("", "skipme")
         .build()
-        .expect("a hint at a mounted-but-skipped plugin must not fail the build");
-    assert_eq!(kernel.applied(), &["core", "after"]);
+        .expect("the plugin is applied, so its ordering hint is enforced");
+    assert_eq!(kernel.applied(), &["core", "skipme", "after"]);
 }
 
 // -- 3. schema 配置校验 -------------------------------------------------
@@ -376,9 +384,27 @@ fn config_pointer_counts_the_mount_position() {
 }
 
 #[test]
-fn validation_is_off_by_default() {
+fn validation_is_on_by_default() {
+    // 默认开启：真实装配路径（presets/runtime）不必显式打开，坏配置在 apply 前
+    // 就以带 pointer 的 Config 错误暴露。
+    let error = Builder::default()
+        .mount(approval_plugin(json!({ "approval": "sometimes" })))
+        .build()
+        .expect_err("validation runs by default");
+    match error {
+        KernelError::Config {
+            plugin, pointer, ..
+        } => {
+            assert_eq!(plugin, "approval");
+            assert_eq!(pointer, "/plugins/0/config/approval");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // 显式关闭后 schema 退化为建议。
     let kernel = Builder::default()
         .mount(approval_plugin(json!({ "approval": "sometimes" })))
+        .validate_config(false)
         .build()
         .expect("without validate_config, schemas are advisory");
     assert_eq!(kernel.applied(), &["approval"]);
@@ -457,7 +483,77 @@ fn raw_services_round_trip_and_coexist_with_typed_services() {
     assert_eq!(kernel.ctx("late").get_raw("missing"), None);
 }
 
-// -- 5./6. fail-fast 与构建报告 -----------------------------------------
+// -- 4b. 具名富类型服务（Any 通道）--------------------------------------
+
+/// 提供方与消费方共享的计数对象；不需要从某个 crate 导出给另一方，双方只约定
+/// 字符串名字。
+struct Counter(std::sync::Mutex<u32>);
+
+struct AnyProvider;
+
+impl Plugin for AnyProvider {
+    fn id(&self) -> &'static str {
+        "any-provider"
+    }
+
+    fn provides(&self) -> &'static [&'static str] {
+        &["counter"]
+    }
+
+    fn apply(&self, ctx: &Ctx, _config: &Value) -> Result<()> {
+        ctx.provide_any("counter", Arc::new(Counter(std::sync::Mutex::new(41))));
+        Ok(())
+    }
+}
+
+struct AnyConsumer {
+    seen: Arc<Mutex<Option<u32>>>,
+}
+
+impl Plugin for AnyConsumer {
+    fn id(&self) -> &'static str {
+        "any-consumer"
+    }
+
+    fn optional_requires(&self) -> &'static [&'static str] {
+        &["counter"]
+    }
+
+    fn apply(&self, ctx: &Ctx, _config: &Value) -> Result<()> {
+        // 没有导出类型也一样能取回 Arc：按约定名字 + downcast。
+        let counter = ctx
+            .get_any::<Counter>("counter")
+            .expect("provider ran first");
+        let mut value = counter.0.lock().expect("lock");
+        *value += 1;
+        *self.seen.lock().expect("lock") = Some(*value);
+        // 名字存在但类型不符时返回 None，不 panic。
+        assert!(ctx.get_any::<RawMarker>("counter").is_none());
+        assert!(ctx.get_any::<Counter>("missing").is_none());
+        Ok(())
+    }
+}
+
+#[test]
+fn named_any_services_are_shared_without_exporting_the_type() {
+    let seen = Arc::new(Mutex::new(None));
+    let kernel = Builder::default()
+        .mount(Mounted::bare(AnyConsumer { seen: seen.clone() }))
+        .mount(Mounted::bare(AnyProvider))
+        .build()
+        .expect("the provider satisfies the consumer's optional requirement");
+
+    assert_eq!(kernel.applied(), &["any-provider", "any-consumer"]);
+    assert_eq!(*seen.lock().expect("lock"), Some(42));
+    assert_eq!(kernel.services().any_names(), vec!["counter"]);
+    let counter = kernel
+        .services()
+        .get_any::<Counter>("counter")
+        .expect("the shared counter survives the build");
+    assert_eq!(*counter.0.lock().expect("lock"), 42);
+}
+
+// -- 5./6. fail-fast、按行 critical 与构建报告 ---------------------------
 
 #[test]
 fn fail_fast_false_continues_after_a_failure() {
@@ -478,6 +574,23 @@ fn fail_fast_false_continues_after_a_failure() {
         }]
     );
     assert_eq!(kernel.build_report(), &report);
+}
+
+#[test]
+fn a_critical_row_aborts_even_with_fail_fast_false() {
+    let (result, report) = Builder::default()
+        .mount(mount(TestPlugin::new("first")))
+        .mount_critical(mount(TestPlugin::new("critical").failing("boom")), true)
+        .mount(mount(TestPlugin::new("last")))
+        .fail_fast(false)
+        .build_report();
+
+    match result.expect_err("critical rows always abort the build") {
+        KernelError::Apply { id, .. } => assert_eq!(id, "critical"),
+        other => panic!("unexpected error: {other:?}"),
+    }
+    // 失败的关键行之前应用过的插件记录在报告里，之后的插件没跑。
+    assert_eq!(report.applied, vec!["first"]);
 }
 
 #[test]

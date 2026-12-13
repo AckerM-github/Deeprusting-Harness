@@ -503,16 +503,21 @@ headless 在 `agent.run` 之后与每个 goal 轮之后调用它；CLI 用 `--no
 投影 `workspace` 把它变成 `{files, additions, deletions}`；桌面检查器里是「工作区改动」
 小节（文件数、增删行、逐文件状态），不写回日志——日志里只有事件本身。
 
+点开某个文件看补丁走桌面的 `workspace_diff(path)` 命令：`drust-workspace::diff_path`
+先 `git diff -- path`，未跟踪文件退到 `git diff --no-index NUL file`，仍为空则把整个文件
+合成成“全是新增行”的补丁。首次 `git` 调用冷启动或超过 1s 超时不会让整次读取失败，
+而是继续走这两条兜底（审查 B9 项：老实现在这里直接返回 None，卡片显示“没有可展示的改动”）。
+
 ### 2.30 计划任务：桌面常驻 ticker 到点开新会话
 
 `<data>/schedules.json`（原子写、无 BOM、坏文件当空）存
 `Schedule { id, prompt, every_secs, at, paused, last_fired, next_at }`。桌面的
 `ScheduleHost` 每 30s tick 一次：`take_due` 先把 `last_fired` 落盘再返回，所以进程崩在
-「取任务」与「跑任务」之间最多重复一次、不会丢；停机期间错过多次只补一次（`missed` 计数）。
+「取任务」与「跑任务」之间会丢这一次（不会重复）；停机期间错过多次只补一次（`missed` 计数）。
 
-到点的轮用 `drust_headless::run_scheduled_turn` 跑：会话头 `origin = "schedule"`，
-会话里第一条事件是 `schedule.fired { schedule, scheduled_for, missed }`，然后才是普通的
-`run.started`…；桌面另在 `<data>/schedule-fires.jsonl` 记一行
+到点的轮用 `drust_headless::run_scheduled_turn` 跑：会话头 `origin = "schedule"`。
+会话打开时先由 `FsSessionStore::open` 写 `model.selected`，紧接着写
+`schedule.fired { schedule, scheduled_for, missed }`，然后才是普通的 `run.started`…；桌面另在 `<data>/schedule-fires.jsonl` 记一行
 `{type:"schedule.fired", schedule, session, scheduledFor, missed, firedAt, error?}` 便于对账。
 ticker 随窗口退出而停（不做后台守护进程）。
 
@@ -579,6 +584,36 @@ applied/skipped/failed（`PluginReport`），运行时行没有 schema。桌面 
 的 repair 消息（`"tool result was never recorded…"`）。这一条在日志里必须保留（事实不能改写），
 但渲染层把 `repair == true` 且原因是中止的卡片画成中性的「已停止」而不是红色失败；
 `UiMessage` 因此带一个 `repair` 标志，判断在投影侧、不在日志侧。
+
++### 2.36 审查修复轮（REVIEW-B1-B10）
+
+`docs/REVIEW-B1-B10.md` 对 B1–B10 逐条复核后，把「代码写了但真实路径没接上」的地方补齐：
+
+- **B4 总线真正可接**：`ToolCallEvent` 带 `session`；`EventBus::veto` 逐个 handler `catch_unwind`
+  （panic 视为未表态，不否决整轮）；导出 `PolicyHook::deny_tools` 示例；`RuntimeConfig.event_bus`
+  与 `HeadlessConfig.event_bus` 一路下传，父 agent 与它派出的子 agent 共用一条总线。
+- **B3 校验进真实路径**：`Builder` 默认 `validate_config = true`，错误带 JSON Pointer，装配层再用
+  `drust_presets::locate_failure_in_layers` 拼出 `(文件:行号)`；`mount_critical(row.critical)`
+  决定坏行是中止还是记 `BuildReport.failed` 继续；`Runtime` 保留 `Kernel` 并暴露 `build_report()`
+  与 `plugin_schemas()`（桌面插件页的第一个消费者）。`optional_requires` 改为不跳过、记
+  `missing_optional`。
+- **B9 工作区改动看得见**：`WorkspaceDiffCard` 消费 `workspace` 投影，`workspace_diff(path)`
+  命令按需 `git diff -- <path>`（截断）；tracker 改成并发读管道 + 轮询超时，修掉「先 wait 再 read」
+  在脏工作区死锁导致快照恒 None；根目录取会话 header 的 cwd（安装目录不是 git 仓库也成立）。
+- **B1/B2 provider 行生效**：新增 `OpenAiFactory`；`runtime-provider` 行可以改 kind/model/base_url/key，
+  解析结果覆盖 `RuntimeConfig` 的模型与实例；`check()` 交给工厂判断凭据（`<VENDOR>_API_KEY` 回退），
+  有 base_url 时允许无 key（本地服务）。
+- **B5/B6 状态与进度**：`McpHost` 每次状态迁移广播 `StateChange`，runtime 在装配时把它们写成
+  `mcp.server` 事件（重启后再产生的留到下次装配）；`startup = fail` 不再首败即止，后续 server 记 skipped；
+  子代理进度总线可替换（`set_progress_bus`），缓存命中也会改指向；`Lagged` 有独立事件
+  `subagent_progress_lagged`，不再伪装成 `error`；CLI `run --stream` 把 `TurnEvent` 逐行写成 JSONL。
+- **B10 定时任务可测可编辑**：ticker 的时钟与间隔可注入（10ms tick 的真实集成测试），`schedule_update`、
+  `schedule_cancel`、行内编辑、`schedules-changed` / `sessions-changed` 事件、重叠防护与轮转。
+- **旧日志可读**：reader 遇到未知事件类型跳过并记 `LoadedSession.skipped`，但仍校验 seq 连续与 ts 不倒退；
+  写侧仍是闭集（未知类型照旧拒绝）。
+
+偏离与取舍：`model.selected` 只记 provider kind 与模型名，base_url 属部署细节不落盘（事件注释里写明）；
+事件总线按配置注入而不是做成 kernel 插件（生命周期与 RunHook 一样是每次装配一份，做成服务反而要处理失效）。
 
 ## 3. 事件与关联
 
@@ -703,7 +738,7 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
 | M1 完成 | 续跑 ✅、trace/usage ✅、compaction ✅、自动标题 ✅、审批策略 ✅、用量汇总 ✅、会话搜索 ✅、MCP ✅、子代理 ✅、bundle 装配 ✅ | 长会话自动压缩；traces 只存 hash/计数；崩溃后 `drust run --resume` 续跑；`drust usage` / `drust search` 可查 |
 | M2 完成 | Tauri 桌面 + 复用 dsh-ui-reference 组件 | 桌面端能流式显示、能取消（文本流也即时停）、能回放、能改名/删除/搜索会话、能看累计用量、能审批、能看任务面板 |
 | M3 完成 | 架构对齐（投影注册表 ✅、执行器 seam ✅、离线评测 ✅、提示词装配 ✅、生命周期 ✅、task.* 事件链 ✅、skill/memory/jobs 工具 ✅、团队并行 ✅、稳定系统提示 ✅、工具结果剪枝 ✅、提问事件 ✅、edit_file ✅）、Windows 沙箱 ✅ | `drust eval` 可离线回放；沙箱拒绝时工具 fail-closed |
-| M4 完成 | DSH 对齐 B1–B10：多 provider、插件化收尾（预设唯一接线）、插件契约、工具调用 veto、MCP 管理面、子代理进度、fork、web_fetch、工作区 diff、计划任务 | `cargo tree -p drust-headless` 只剩 core/agent/runtime；删 preset 行可降级运行；全部测试与桌面测试全绿；打包 exe 十场景 CDP e2e 通过 |
+| M4 完成 | DSH 对齐 B1–B10：多 provider、插件化收尾（预设唯一接线）、插件契约、工具调用 veto、MCP 管理面、子代理进度、fork、web_fetch、工作区 diff、计划任务 | `cargo tree -p drust-headless` 只剩 core/agent/runtime；删 preset 行可降级运行；全部测试与桌面测试全绿；打包 exe 十一场景 CDP e2e 通过 |
 
 ## 7. 数据目录
 
@@ -813,7 +848,7 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
   用 `Runtime.evaluate` 填输入框并点发送，用 `Page.captureScreenshot` 留证，
   最后打印每一步的 title/model/status/token 与 JS 侧全部 error。
   合成键鼠（`SendKeys` / `SetCursorPos`）打不进 WebView2，别再试了。
-- 截图留在 `apps/desktop/shots/`：e2e 十场景（normal/approval/abort/rename/search/
+- 截图留在 `apps/desktop/shots/`：e2e 十一场景（normal/approval/abort/rename/search/
   settings/usage/tasks/team/question）全部由 release 二进制采集；审批被拒、任务面板与子代理树也在其中。
 - **草稿会话不是会话**：新建会话在前端只是个 `draft-<ms>` 占位对象（`bridge.js` 的
   `draftSession`），真正的 `session-<uuid>` 要等第一轮提交时由 Rust 侧建出来。

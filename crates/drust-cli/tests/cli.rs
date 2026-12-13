@@ -3,6 +3,7 @@
 //! 覆盖退出码、stdout/stderr 的分工、help 里可发现的开关，以及坏输入与坏配置的
 //! 报错；模型本身的行为不在这里验证（那部分靠录制回放）。
 
+use std::io::{Read, Write};
 use std::process::{Command, Output};
 
 /// 用临时数据目录和清空后的 DRUST_* 环境跑一次二进制，返回完整输出。
@@ -593,5 +594,277 @@ fn rename_and_delete_reject_bad_input() {
         stderr(&malformed).contains("invalid session id"),
         "{}",
         stderr(&malformed)
+    );
+}
+
+/// 一段固定的 OpenAI 兼容流式响应：文本增量，然后带 usage 的 stop 帧。
+const HELLO_BODY: &str = concat!(
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello \"},\"finish_reason\":null}]}\n\n",
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"world\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\n",
+    "data: [DONE]\n\n"
+);
+
+/// 模型请求 `spawn_agent` 的流式回复：让父代理派一个异步子代理。
+const SPAWN_AGENT_BODY: &str = concat!(
+    r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_spawn_1","type":"function","function":{"name":"spawn_agent","arguments":"{\"prompt\":\"say hello\"}"}}]},"finish_reason":null}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}"#,
+    "\n\n",
+    "data: [DONE]\n\n"
+);
+
+/// 模型请求 `wait_agent` 的流式回复：等子代理进入终态再继续，
+/// 保证子代理的进度事件在父轮结束前全部到达。
+const WAIT_AGENT_BODY: &str = concat!(
+    r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_wait_2","type":"function","function":{"name":"wait_agent","arguments":"{\"names\":[\"agent-1\"],\"timeout_ms\":5000}"}}]},"finish_reason":null}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}"#,
+    "\n\n",
+    "data: [DONE]\n\n"
+);
+/// 一个只会回放固定 SSE 的假服务，用来验证 CLI 的流式出口。
+///
+/// CLI 测试是同步的（逐条起子进程），所以这里用阻塞的 std 监听线程；不访问外网。
+struct FakeServer {
+    base_url: String,
+    addr: std::net::SocketAddr,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FakeServer {
+    fn start(body: &'static str) -> Self {
+        Self::start_routing(Vec::new(), body)
+    }
+
+    /// 按请求正文里的关键字选择响应。
+    ///
+    /// 异步委派时子代理请求与父请求会交错到达，顺序无法固定；用关键字路由
+    /// （如工具结果里出现的 `spawned agent-1`）才能让两侧都拿到预期响应。
+    fn start_routing(routes: Vec<(&'static str, &'static str)>, fallback: &'static str) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake server");
+        let addr = listener.local_addr().expect("local addr");
+        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = shutdown.clone();
+        let thread = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                // 每次 accept 之后检查一次退出标志；drop 时会连一下自己把 accept 叫醒。
+                if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                // 请求可能带 body，读干净再回；路由需要正文里的关键字。
+                let request = read_http_request(&mut stream).unwrap_or_default();
+                let body = routes
+                    .iter()
+                    .find(|(needle, _)| request.contains(needle))
+                    .map(|(_, body)| *body)
+                    .unwrap_or(fallback);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        Self {
+            base_url: format!("http://{addr}"),
+            addr,
+            shutdown,
+            thread: Some(thread),
+        }
+    }
+
+    fn base_url(&self) -> &str {
+        &self.base_url
+    }
+}
+
+impl Drop for FakeServer {
+    fn drop(&mut self) {
+        self.shutdown
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // 连一次自己，把阻塞在 accept 上的线程叫醒，然后等它退出。
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+// 读到空行（headers 结束）再按 Content-Length 读满 body；读失败不影响测试，
+// 对端最坏也只是看到连接被关。
+fn read_http_request(stream: &mut std::net::TcpStream) -> std::io::Result<String> {
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let header_end = loop {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(String::from_utf8_lossy(&buf).into_owned());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+    let length = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    while buf.len() < header_end + length {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+// --stream 把一轮事件按 JSONL 打到 stdout：每行都是合法 JSON，从 turn_started 开始、
+// 以 turn_finished 与 type=turn 的汇总收尾；--resume 不允许混用（续跑没有模型流）。
+#[test]
+fn stream_prints_the_turn_as_jsonl_and_refuses_resume() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = FakeServer::start(HELLO_BODY);
+    let output = drust(
+        &[
+            "--base-url",
+            server.base_url(),
+            "--api-key",
+            "test-key",
+            "run",
+            "--stream",
+            "say hello",
+        ],
+        dir.path(),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output_text = stdout(&output);
+    let lines: Vec<&str> = output_text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let events: Vec<serde_json::Value> = lines
+        .iter()
+        .map(|line| {
+            serde_json::from_str(line).unwrap_or_else(|err| panic!("not json: {line}: {err}"))
+        })
+        .collect();
+    assert_eq!(
+        events.first().and_then(|event| event["type"].as_str()),
+        Some("turn_started"),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(|event| event["type"] == "text_delta"),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(|event| event["type"] == "turn_finished"),
+        "{events:?}"
+    );
+    assert_eq!(
+        events.last().and_then(|event| event["type"].as_str()),
+        Some("turn"),
+        "{events:?}"
+    );
+    assert_eq!(
+        events.last().and_then(|event| event["status"].as_str()),
+        Some("completed"),
+        "{events:?}"
+    );
+    // 本轮没有失败；流里不能混进 error 事件。
+    assert!(
+        !events.iter().any(|event| event["type"] == "error"),
+        "{events:?}"
+    );
+
+    let session = write_session(dir.path());
+    let mixed = drust(
+        &["run", "--session", session.as_str(), "--resume", "--stream"],
+        dir.path(),
+    );
+    assert_eq!(mixed.status.code(), Some(1));
+    assert!(stderr(&mixed).contains("--stream"), "{}", stderr(&mixed));
+}
+
+// 异步委派时子代理的实时进度必须出现在 --stream 的 JSONL 里（B6 验收②：
+// `drust run --stream | grep subagent_progress`），且进度与滞后都不是 error。
+// 假 server 按请求正文路由：父请求 1 派子代理，父请求 2 等子代理，其余回文本。
+#[test]
+fn stream_reports_subagent_progress_with_async_agents() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = FakeServer::start_routing(
+        vec![
+            ("agent-1 completed", HELLO_BODY),
+            ("spawned agent-1", WAIT_AGENT_BODY),
+            ("spawn a helper", SPAWN_AGENT_BODY),
+        ],
+        HELLO_BODY,
+    );
+    let output = drust(
+        &[
+            "--base-url",
+            server.base_url(),
+            "--api-key",
+            "test-key",
+            "--async-agents",
+            "run",
+            "--stream",
+            "spawn a helper",
+        ],
+        dir.path(),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output_text = stdout(&output);
+    let events: Vec<serde_json::Value> = output_text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line).unwrap_or_else(|err| panic!("not json: {line}: {err}"))
+        })
+        .collect();
+    let progress: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|event| event["type"] == "subagent_progress")
+        .collect();
+    assert!(!progress.is_empty(), "no subagent progress in: {events:?}");
+    assert!(
+        progress.iter().all(|event| event["agent"] == "agent-1"),
+        "{progress:?}"
+    );
+    assert!(
+        progress.iter().any(|event| event["kind"] == "text_delta"),
+        "{progress:?}"
+    );
+    assert!(
+        progress.iter().any(|event| event["kind"] == "finished"),
+        "{progress:?}"
+    );
+    assert!(
+        !events.iter().any(|event| event["type"] == "error"),
+        "{events:?}"
+    );
+    assert_eq!(
+        events.last().and_then(|event| event["type"].as_str()),
+        Some("turn"),
+        "{events:?}"
+    );
+    assert_eq!(
+        events.last().and_then(|event| event["status"].as_str()),
+        Some("completed"),
+        "{events:?}"
     );
 }

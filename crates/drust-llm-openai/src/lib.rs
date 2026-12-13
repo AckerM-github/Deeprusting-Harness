@@ -6,11 +6,14 @@
 //! 变成 JSON，`sse` 把响应字节变成 `LlmEvent` 与 `ModelReply`，`provider` 把它们接到 HTTP。
 
 pub mod config;
+pub mod factory;
 pub mod provider;
 pub mod sse;
 pub mod wire;
 
 /// OpenAI 兼容端点的配置。
 pub use config::OpenAiConfig;
+/// OpenAI 官方端点的 provider 工厂。
+pub use factory::{resolve_api_key, OpenAiFactory, DEFAULT_BASE_URL};
 /// HTTP 流式 provider。
 pub use provider::OpenAiProvider;

@@ -107,8 +107,11 @@ pub struct TeamRuntime {
     inner: Arc<Mutex<Inner>>,
     /// 每个子代理进度广播的容量。
     progress_capacity: usize,
-    /// 可选的会话级接收端，每个子代理的进度都会转发进去。
-    bus: Option<ProgressTx>,
+    /// 会话级接收端，每个子代理的进度都会转发进去。
+    ///
+    /// 用锁包起来是为了让运行时被缓存复用后还能换总线（新一轮的接收端是新的），
+    /// 不必让宿主重建整个运行时、丢掉还活着的子代理。
+    bus: Arc<Mutex<Option<ProgressTx>>>,
     changed: watch::Sender<u64>,
 }
 
@@ -128,6 +131,8 @@ struct Slot {
     title: String,
     /// 该行是否已经发过终态 `task.state` 效果。
     reported: bool,
+    /// 把该子代理的进度转发到会话总线的后台任务；终态时 abort 回收。
+    forward: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl TeamRuntime {
@@ -176,9 +181,79 @@ impl TeamRuntime {
             parent,
             inner: Arc::new(Mutex::new(Inner::default())),
             progress_capacity: progress_capacity.max(1),
-            bus,
+            bus: Arc::new(Mutex::new(bus)),
             changed,
         })
+    }
+
+    /// 为该子代理起一个把进度转发到当前会话总线的后台任务。
+    ///
+    /// 当前没配总线时返回 `None`：这时保持「无人观察的子代理进度计数为 0」的
+    /// 既有语义，也不白起一个任务。句柄由调用方存进 slot，终态时 abort。
+    fn start_forwarder(&self, handle: &AgentHandle) -> Option<tokio::task::JoinHandle<()>> {
+        // 总线互斥锁中毒只说明别处 panic 过，读到的值仍然可用；换总线是尽力而为。
+        let bus = self.bus.lock().ok().and_then(|slot| slot.clone())?;
+        let mut events = handle.subscribe();
+        Some(tokio::spawn(async move {
+            while let Some(progress) = events.recv().await {
+                // 总线暂时/永久没有接收端时 send 会失败：转发是尽力而为，
+                // 继续等下一条即可，任务的生命周期由终态 abort 控制。
+                let _ = bus.send(progress);
+            }
+        }))
+    }
+
+    /// 换掉会话级进度总线；`None` 表示停掉转发。
+    ///
+    /// 宿主可能把 [`TeamRuntime`] 缓存到会话之外复用：新一轮的接收端是新的，
+    /// 旧总线已经没人读了。换总线时先回收所有旧转发任务，再给仍在运行的子代理
+    /// 按新总线重起转发；已结束的子代理不需要转发。
+    pub fn set_progress_bus(&self, bus: Option<ProgressTx>) {
+        if let Ok(mut current) = self.bus.lock() {
+            *current = bus;
+        }
+        // 先只取仍在运行的句柄，避免持着注册表锁去 spawn 任务。
+        let handles: Vec<AgentHandle> = {
+            let mut registry = self.inner();
+            for slot in &mut registry.slots {
+                if let Some(forward) = slot.forward.take() {
+                    forward.abort();
+                }
+            }
+            registry
+                .slots
+                .iter()
+                .filter(|slot| slot.handle.status == RunStatus::Running)
+                .map(|slot| slot.handle.clone())
+                .collect()
+        };
+        let forwards: Vec<(String, Option<tokio::task::JoinHandle<()>>)> = handles
+            .iter()
+            .map(|handle| (handle.name.clone(), self.start_forwarder(handle)))
+            .collect();
+        let mut registry = self.inner();
+        for (name, forward) in forwards {
+            if let Some(slot) = registry
+                .slots
+                .iter_mut()
+                .find(|slot| slot.handle.name == name)
+            {
+                slot.forward = forward;
+            }
+        }
+    }
+
+    /// 仍未结束的进度转发任务数；诊断用，子代理到终态后应归零。
+    pub fn live_progress_forwarders(&self) -> usize {
+        self.inner()
+            .slots
+            .iter()
+            .filter(|slot| {
+                slot.forward
+                    .as_ref()
+                    .is_some_and(|forward| !forward.is_finished())
+            })
+            .count()
     }
 
     /// 启动子代理并立即返回句柄，不等它跑完。
@@ -213,26 +288,19 @@ impl TeamRuntime {
                 started_ms: now_ms(),
                 progress: Arc::clone(&progress),
             };
-            inner.slots.push(Slot {
-                handle: handle.clone(),
-                cancel: Arc::clone(&cancel),
-                inbox: Some(inbox),
-                title,
-                reported: false,
-            });
             (name, progress, handle)
         };
-
-        if let Some(bus) = self.bus.clone() {
-            // 在子代理自己的任务里把事件转发到会话总线：子代理不等消费者，
-            // 转发在子代理进度通道关闭（其状态被 drop）时自然结束。
-            let mut events = handle.subscribe();
-            tokio::spawn(async move {
-                while let Some(progress) = events.recv().await {
-                    let _ = bus.send(progress);
-                }
-            });
-        }
+        // 转发任务必须在子代理开跑之前订阅好，否则最早的进度会漏；句柄存进 slot，
+        // 终态时主动 abort 回收（不存的话任务会一直活到运行时被丢弃）。
+        let forward = self.start_forwarder(&handle);
+        self.inner().slots.push(Slot {
+            handle: handle.clone(),
+            cancel: Arc::clone(&cancel),
+            inbox: Some(inbox),
+            title,
+            reported: false,
+            forward,
+        });
 
         let host = Arc::clone(&self.host);
         let parent = self.parent.clone();
@@ -253,24 +321,33 @@ impl TeamRuntime {
                 .await;
             let terminal = {
                 let mut registry = lock(&inner);
-                registry
+                let slot = registry
                     .slots
                     .iter_mut()
-                    .find(|slot| slot.handle.name == spawned_name)
-                    .map(|slot| {
-                        record(&mut slot.handle, result);
-                        slot.inbox = None;
-                        (slot.handle.status, slot.handle.text.clone())
-                    })
+                    .find(|slot| slot.handle.name == spawned_name);
+                slot.map(|slot| {
+                    record(&mut slot.handle, result);
+                    slot.inbox = None;
+                    (
+                        slot.handle.status,
+                        slot.handle.text.clone(),
+                        slot.forward.take(),
+                    )
+                })
             };
             // 运行时自己的状态才是权威，可能和 hooks 看到的不同（interrupt 能把
             // 已完成的 run 变成 cancelled）；只在两者不同时补发纠正事件。
-            if let Some((status, text)) = terminal {
+            if let Some((status, text, forward)) = terminal {
                 let status = status_str(status);
                 progress.finish_if_changed(
                     status,
                     finish_reason(status, text.as_deref().unwrap_or_default()),
                 );
+                // 终态进度已经发出，转发任务到此无事可做；主动 abort 回收，
+                // 否则它会一直挂在进度通道上，随运行时一起泄漏。
+                if let Some(forward) = forward {
+                    forward.abort();
+                }
             }
             changed.send_modify(|version| *version += 1);
         });

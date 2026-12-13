@@ -98,6 +98,11 @@ pub struct HeadlessConfig {
     /// `danger-full-access`（默认）行为与过去完全一致；其它模式把命令交给平台
     /// 沙箱执行，并逐条校验路径。
     pub sandbox: SandboxMode,
+    /// 宿主注入的工具调用策略总线；`None` 表示不加任何策略钩子。
+    ///
+    /// 总线只作用于本宿主装配的顶层 agent loop；子 agent 用哪条总线由 runtime
+    /// 装配时决定，调用方不要在这里替子代理接线。
+    pub event_bus: Option<Arc<drust_agent::EventBus>>,
 }
 
 impl std::fmt::Debug for HeadlessConfig {
@@ -126,6 +131,13 @@ impl std::fmt::Debug for HeadlessConfig {
             .field("workspace_diff", &self.workspace_diff)
             .field("ptc", &self.ptc)
             .field("sandbox", &self.sandbox)
+            .field(
+                "event_bus",
+                &self
+                    .event_bus
+                    .as_ref()
+                    .map(|bus| format!("{} handlers", bus.len())),
+            )
             .finish()
     }
 }
@@ -158,6 +170,7 @@ impl HeadlessConfig {
             workspace_diff: true,
             ptc: false,
             sandbox: SandboxMode::DangerFullAccess,
+            event_bus: None,
         })
     }
 
@@ -279,6 +292,7 @@ impl HeadlessConfig {
             prune: drust_agent::PrunePolicy::default(),
             auto_title: self.auto_title.then(drust_agent::TitlePolicy::default),
             turn_context: None,
+            event_bus: self.event_bus.clone(),
             provider: None,
             provider_spec: Some(provider),
             session_id: session.map(str::to_string),
@@ -294,17 +308,24 @@ impl HeadlessConfig {
     ///
     /// 在任何会话文件创建之前先对内置注册表校验 kind：像 --provider openai 这种
     /// 拼写错误会立刻失败并列出已知 kind，而不是跑到半轮才报错。
+    ///
+    /// 凭据是否齐全也交给各 adapter 的工厂判断：它们知道自己的厂商变量
+    /// （DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY）以及 DRUST_API_KEY 回退，
+    /// headless 只认 DRUST_API_KEY 会把「只用厂商变量」的合法配置提前拒掉。
     pub fn check(&self) -> Result<()> {
-        if self.base_url.is_none() && self.api_key.as_deref().unwrap_or("").is_empty() {
-            return Err(HeadlessError::Provider(
-                drust_runtime::drust_llm::LlmError::Protocol(
-                    "missing API key: set DRUST_API_KEY or DRUST_BASE_URL".to_string(),
-                ),
-            ));
+        let registry = drust_runtime::default_provider_registry();
+        // 有 base_url 时允许无 key（本地 llama.cpp 之类）；真正的凭据检查
+        // 交给工厂，它才知道厂商变量与 DRUST_API_KEY 的回退顺序。
+        if self.base_url.is_some() {
+            registry
+                .validate(&self.provider())
+                .map_err(HeadlessError::Provider)?;
+        } else {
+            registry
+                .build(&self.provider())
+                .map(|_| ())
+                .map_err(HeadlessError::Provider)?;
         }
-        drust_runtime::default_provider_registry()
-            .validate(&self.provider())
-            .map_err(HeadlessError::Provider)?;
         Ok(())
     }
 }

@@ -23,7 +23,9 @@ pub use client::McpClient;
 /// MCP 桥接可能返回的全部错误。
 pub use error::McpError;
 /// 管理多个 server 的 host、状态快照与启动策略。
-pub use host::{McpHost, McpServerStatus, McpStartupPolicy, ServerState};
+pub use host::{
+    McpHost, McpServerStatus, McpStartupPolicy, ServerState, StateChange, StateListener,
+};
 /// JSON-RPC 载荷解码后的协议类型。
 pub use protocol::{CallToolResult, McpContent, McpTool};
 /// 工具适配器与工具名/描述的公开上限。
@@ -55,7 +57,7 @@ pub struct McpSettings {
     #[serde(default)]
     pub servers: Vec<McpServerConfig>,
     /// server 启动或握手失败时的策略：`"warn"` 保留 `Failed` 状态并跳过其工具，
-    /// `"fail"` 在首个失败后停止启动其余 server。
+    /// `"fail"` 在首个失败后停止实际启动其余 server（剩余者以 skipped 失败记入状态表）。
     ///
     /// 缺省即 `"warn"`；取值在解析期校验，写错会在出错行报配置错误，
     /// 而不是静默回落。

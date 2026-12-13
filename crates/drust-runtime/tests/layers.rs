@@ -267,7 +267,11 @@ async fn removing_the_session_row_reports_missing_session_service() {
         .expect_err("a runtime without a session service must fail");
 
     match error {
-        RuntimeError::MissingService { service } => assert_eq!(service, "SessionService"),
+        RuntimeError::MissingService { service, row } => {
+            assert_eq!(service, "SessionService");
+            // 报错必须指出缺的是哪一类装配职责，不然只能靠人猜预设文件。
+            assert_eq!(row, "runtime-session");
+        }
         other => panic!("unexpected error: {other}"),
     }
 }

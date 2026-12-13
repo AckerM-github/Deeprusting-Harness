@@ -382,6 +382,7 @@ dependencies = [
  "drust-llm",
  "drust-llm-openai",
  "drust-session",
+ "serde_json",
  "tokio",
  "tracing",
 ]
@@ -409,6 +410,8 @@ name = "drust-mcp"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "drust-core",
+ "drust-session",
  "drust-tools",
  "serde",
  "serde_json",
@@ -479,6 +482,7 @@ dependencies = [
  "drust-llm",
  "drust-llm-anthropic",
  "drust-llm-deepseek",
+ "drust-llm-openai",
  "drust-mcp",
  "drust-presets",
  "drust-projection",
@@ -528,6 +532,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
+ "tracing",
  "uuid",
 ]
 
@@ -595,6 +600,7 @@ name = "drust-workspace"
 version = "0.1.0"
 dependencies = [
  "tempfile",
+ "tracing",
 ]
 
 [[package]]

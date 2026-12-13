@@ -19,6 +19,11 @@ use crate::schedule::Schedule;
 use crate::settings::{SandboxLevel, SettingsView};
 use crate::state::AppState;
 
+/* 工作区改动的读取放在独立的 workspace.rs；这里用 #[path] 直接声明子模块，
+ * 免得改 lib.rs 的模块列表：lead 只需在 handler 列表里加一行 commands::workspace_diff。 */
+#[path = "workspace.rs"]
+pub mod workspace;
+
 /// 一轮对话结束后的回执。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -200,8 +205,7 @@ pub fn session_load(
 /// 转换，免得两处对「会话不存在 / 正在写入」的判断渐渐走偏。
 #[tauri::command]
 pub fn session_delete(state: State<'_, AppState>, session_id: String) -> Result<bool, String> {
-    drust_headless::delete_session(state.data_dir(), &session_id)
-        .map_err(|err| err.to_string())?;
+    drust_headless::delete_session(state.data_dir(), &session_id).map_err(|err| err.to_string())?;
     eprintln!("[drust-desktop] session_delete {session_id}");
     Ok(true)
 }
@@ -244,15 +248,21 @@ pub fn schedule_list(state: State<'_, AppState>) -> Result<Vec<Schedule>, String
     Ok(state.schedules().list())
 }
 
-/// 新建计划任务。`every_secs` 与 `at`（UTC 的 `HH:MM`）二选一。
+/// 新建计划任务。`every_secs` 与 `at`（本地 `HH:MM`）二选一。
+///
+/// `utc_offset_secs` 是窗口所在时区相对 UTC 的偏移秒数（东正西负），
+/// 由 UI 传 `-new Date().getTimezoneOffset() * 60`；老调用方传 `None` 时按 UTC 理解。
 #[tauri::command]
 pub fn schedule_create(
     state: State<'_, AppState>,
     prompt: String,
     every_secs: Option<u64>,
     at: Option<String>,
+    utc_offset_secs: Option<i32>,
 ) -> Result<Schedule, String> {
-    state.schedules().create(&prompt, every_secs, at)
+    state
+        .schedules()
+        .create(&prompt, every_secs, at, utc_offset_secs)
 }
 
 /// 暂停或恢复一个计划任务；省略 `paused` 表示翻转当前状态。
@@ -269,6 +279,27 @@ pub fn schedule_toggle(
 #[tauri::command]
 pub fn schedule_delete(state: State<'_, AppState>, id: String) -> Result<bool, String> {
     state.schedules().delete(&id)
+}
+
+/// 编辑一个计划任务的提示词与周期；`every_secs` 与 `at` 的语义同 `schedule_create`。
+#[tauri::command]
+pub fn schedule_update(
+    state: State<'_, AppState>,
+    id: String,
+    prompt: String,
+    every_secs: Option<u64>,
+    at: Option<String>,
+    utc_offset_secs: Option<i32>,
+) -> Result<Schedule, String> {
+    state
+        .schedules()
+        .update(&id, &prompt, every_secs, at, utc_offset_secs)
+}
+
+/// 取消某个计划任务正在跑的那一轮；返回是否真的取消到了。
+#[tauri::command]
+pub fn schedule_cancel(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    Ok(state.schedules().cancel(&id))
 }
 
 /// 一条插件配置补丁：只带 id 与新配置，其余字段沿用预设里的行。
@@ -419,4 +450,18 @@ pub fn window_is_maximized(window: tauri::WebviewWindow) -> Result<bool, String>
 #[tauri::command]
 pub fn window_start_drag(window: tauri::WebviewWindow) -> Result<(), String> {
     window.start_dragging().map_err(|err| err.to_string())
+}
+
+/// 读取某个会话工作区里一条改动的 git diff（「工作区改动」卡片点开某一行时调用）。
+///
+/// 会话的 cwd 决定仓库根；真正的 git 调用、超时与体积上限都在 drust-workspace 里。
+///
+/// 在 lib.rs 的 invoke_handler 里注册为 `workspace_diff`。
+#[tauri::command]
+pub fn workspace_diff(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+) -> Result<workspace::WorkspaceDiffView, String> {
+    workspace::diff_for_session(state.data_dir(), &session_id, &path)
 }

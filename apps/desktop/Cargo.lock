@@ -767,6 +767,7 @@ dependencies = [
  "drust-presets",
  "drust-session",
  "drust-telemetry",
+ "drust-workspace",
  "serde",
  "serde_json",
  "tauri",
@@ -931,6 +932,7 @@ dependencies = [
  "drust-llm",
  "drust-llm-anthropic",
  "drust-llm-deepseek",
+ "drust-llm-openai",
  "drust-mcp",
  "drust-presets",
  "drust-projection",
@@ -979,6 +981,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
+ "tracing",
  "uuid",
 ]
 
@@ -1040,6 +1043,9 @@ dependencies = [
 [[package]]
 name = "drust-workspace"
 version = "0.1.0"
+dependencies = [
+ "tracing",
+]
 
 [[package]]
 name = "dtoa"

@@ -36,8 +36,12 @@ export interface SettingsDialogProps {
   schedules: ScheduleEntry[];
   schedulesState: string;
   onScheduleCreate(input: ScheduleInput): Promise<boolean>;
+  /** 保存行内编辑；返回 false 表示失败，面板保留编辑态。 */
+  onScheduleUpdate(id: string, input: ScheduleInput): Promise<boolean>;
   onScheduleToggle(id: string, paused: boolean): Promise<void>;
   onScheduleDelete(id: string): Promise<void>;
+  /** 取消正在跑的那一轮；返回 false 表示它已自然结束。 */
+  onScheduleCancel(id: string): Promise<boolean>;
   /** 预设插件的装配结果；null 表示还没读到。 */
   plugins: PluginInventory | null;
   /** 插件清单读取状态文案。 */
@@ -177,8 +181,10 @@ export function SettingsDialog(props: SettingsDialogProps) {
     schedules,
     schedulesState,
     onScheduleCreate,
+    onScheduleUpdate,
     onScheduleToggle,
     onScheduleDelete,
+    onScheduleCancel,
     plugins,
     pluginsState,
     onPluginsSave,
@@ -614,8 +620,10 @@ export function SettingsDialog(props: SettingsDialogProps) {
           schedules={schedules}
           state={schedulesState}
           onCreate={onScheduleCreate}
+          onUpdate={onScheduleUpdate}
           onToggle={onScheduleToggle}
           onDelete={onScheduleDelete}
+          onCancel={onScheduleCancel}
         />
 
         <section className="settings-plugins" id="settingsPlugins" aria-label="预设插件">

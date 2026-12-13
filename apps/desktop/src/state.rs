@@ -281,6 +281,9 @@ fn build_config(
         // 窗口正是值得展示 diff 卡片的地方，所以保留按 turn 的工作区快照。
         workspace_diff: true,
         ptc: false,
+        // 窗口暂不挂工具调用策略钩子：钩子是宿主注入的扩展点，桌面没有对应设置项，
+        // 先留空，需要时再从这里传入。
+        event_bus: None,
     })
 }
 

@@ -67,6 +67,7 @@ drust --mode json run ...           # 每行一个 JSON 事件，便于管道处
 | `--goal-rounds <N>` | 1 | 会话里有 active 目标时自动续跑，最多 N 轮（每轮都是新的 run） |
 | `--price-in` / `--price-out` | 内置价目表 | 覆盖当前模型每百万 token 的输入/输出单价（美元）；未覆盖的模型按内置表查 |
 | `--no-workspace-diff` | 开 | 关掉每轮前后的 git 快照；关掉后不再写 `workspace.changed` |
+| `--stream` | 关 | `run` 把 `TurnEvent` 逐行写成 JSONL（含 `subagent_progress` 与 `subagent_progress_lagged`）；`--resume` 不能与它同用 |
 | `--ptc` | 关 | PTC 执行：模型只看到 `run_code`，程序里的工具调用由宿主执行（需要本机 node） |
 
 预设是配置而不是代码分支：`presets/standard.toml` 内嵌在二进制里，运行时可被
@@ -144,12 +145,12 @@ cargo build --offline          # 独立 workspace，不参与根 workspace 的�
   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=9222'
   Start-Process .\target\debug\drust-desktop.exe
   node e2e.mjs "列一下当前目录" apps/desktop/e2e
-  # 十个场景一起跑（假 provider 就够，不需要真模型）：
-  node e2e.mjs --scenario normal,approval,abort,rename,search,settings,usage,tasks,team,question
+# 十一个场景一起跑（假 provider 就够，不需要真模型）：
+  node e2e.mjs --scenario normal,approval,abort,rename,search,settings,usage,tasks,team,question,workspace
   ```
 
   `e2e.mjs` 用 `Runtime.evaluate` 填输入框、点发送、轮询状态，再用 `Page.captureScreenshot`
-  把十个场景（normal/approval/abort/rename/search/settings/usage/tasks/team/question）的截图写进
+把十一个场景（normal/approval/abort/rename/search/settings/usage/tasks/team/question/workspace）的截图写进
   `apps/desktop/shots/`，最后打印一段 JSON（每步的 title/model/status/tokens 与 JS 侧 error）。
 - mock 分支也有端到端：`npm run preview` 后在 `apps/desktop` 跑 `node mock-e2e.mjs`，它用 Edge
   headless + CDP 打开 `?mock=chat`，真发一轮、开设置、读插件页与计划任务，断言没有 JS 错误。
@@ -279,3 +280,5 @@ pwsh ./scripts/package.ps1 -Version 0.1.0 -Offline   # 出 dist/DeepRusting 与 
 与 `desktop`（Node 22 构建前端 → `package.ps1` → 上传 `DeepRusting-win-x64` 构建产物）。
 
 架构细节见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+
+<!-- diff probe -->

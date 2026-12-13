@@ -10,15 +10,15 @@ use drust_agent::{
 use drust_kernel::{valid_plugin_id, Bundle, BundleEntry, Kernel, Mounted, Plugin, PluginKind};
 use drust_llm::{LlmProvider, ProviderRegistry};
 use drust_sandbox::Sandbox;
-use drust_session::SessionWriter;
+use drust_session::{EventIds, EventKind, McpServerData, SessionWriter};
 use drust_tools::Registry;
 
 use crate::config::{RuntimeConfig, RuntimeError};
-use crate::factory::{BuildEnv, FactoryRegistry};
+use crate::factory::{provider_from_row, BuildEnv, FactoryRegistry};
 use crate::mcp::McpService;
 use crate::plugin::{
     default_provider_registry, LlmService, PolicyService, PromptService, ToolsService,
-    TELEMETRY_PLUGIN_ID,
+    PROVIDER_PLUGIN_ID, TELEMETRY_PLUGIN_ID,
 };
 use crate::projection::ProjectionService;
 use crate::session::{FsSessionStore, SessionService};
@@ -59,6 +59,8 @@ pub struct Runtime {
     pub mcp: Option<McpService>,
     /// 本次装配打开的会话写入器；由调用方通过 take_session_writer 取走。
     writer: Option<SessionWriter>,
+    /// 装配后的内核：插件装载报告与配置 schema 都留在这里，供桌面插件页读取。
+    kernel: Kernel,
 }
 
 impl fmt::Debug for Runtime {
@@ -87,6 +89,7 @@ impl fmt::Debug for Runtime {
             .field("projection", &self.projection)
             .field("mcp", &self.mcp.is_some())
             .field("writer", &self.writer.is_some())
+            .field("kernel", &self.kernel)
             .finish()
     }
 }
@@ -99,39 +102,70 @@ impl Runtime {
     ///
     /// SessionService 是必需服务：删掉 runtime-session 行时这里会明确报缺
     /// SessionService，而不是让调用方到更远的地方才失败。
-    fn from_kernel(kernel: &Kernel, writer: Option<SessionWriter>) -> Result<Self, RuntimeError> {
+    fn from_kernel(
+        kernel: Kernel,
+        mut writer: Option<SessionWriter>,
+    ) -> Result<Self, RuntimeError> {
         let llm = kernel
             .get::<LlmService>()
             .ok_or(RuntimeError::MissingService {
                 service: "LlmService",
+                row: PROVIDER_PLUGIN_ID,
             })?;
         let tools = kernel
             .get::<ToolsService>()
             .ok_or(RuntimeError::MissingService {
                 service: "ToolsService",
+                row: crate::plugin::TOOLS_PLUGIN_ID,
             })?;
         let policy = kernel
             .get::<PolicyService>()
             .ok_or(RuntimeError::MissingService {
                 service: "PolicyService",
+                row: crate::plugin::POLICY_PLUGIN_ID,
             })?;
         let prompt = kernel
             .get::<PromptService>()
             .ok_or(RuntimeError::MissingService {
                 service: "PromptService",
+                row: crate::plugin::PROMPT_PLUGIN_ID,
             })?;
         let session = kernel
             .get::<SessionService>()
             .ok_or(RuntimeError::MissingService {
                 service: "SessionService",
+                row: crate::plugin::SESSION_PLUGIN_ID,
             })?;
         let projection = kernel
             .get::<ProjectionService>()
             .ok_or(RuntimeError::MissingService {
                 service: "ProjectionService",
+                row: crate::plugin::PROJECTION_PLUGIN_ID,
             })?;
         let telemetry = kernel.get::<TelemetryService>();
         let mcp = kernel.get::<McpService>();
+        // MCP 的状态转换（starting/ready/failed/stopped）是会话事实：装配层拿到写入器后
+        // 立刻补写这一批；之后增删/重连产生的转换留到下一次装配再落盘。
+        if let (Some(writer), Some(mcp)) = (writer.as_mut(), mcp.as_ref()) {
+            let batch = mcp
+                .0
+                .take_transitions()
+                .into_iter()
+                .map(|change| {
+                    (
+                        EventIds::default(),
+                        EventKind::McpServer(McpServerData {
+                            server: change.server,
+                            state: change.state.to_string(),
+                            detail: change.detail,
+                        }),
+                    )
+                })
+                .collect::<Vec<_>>();
+            if !batch.is_empty() {
+                writer.append_batch(batch)?;
+            }
+        }
         Ok(Self {
             provider: llm.0.clone(),
             tools: tools.0.clone(),
@@ -148,6 +182,7 @@ impl Runtime {
             projection: (*projection).clone(),
             mcp: mcp.map(|service| (*service).clone()),
             writer,
+            kernel,
         })
     }
 
@@ -166,6 +201,18 @@ impl Runtime {
     /// 一次装配只有一个写入器，重复调用会报 MissingSessionWriter。
     pub fn take_session_writer(&mut self) -> Result<SessionWriter, RuntimeError> {
         self.writer.take().ok_or(RuntimeError::MissingSessionWriter)
+    }
+
+    /// 装配报告：哪些插件行生效、哪些失败、哪些可选依赖没找到。
+    ///
+    /// 非 critical 行失败只记在这里，运行时会继续跑；桌面插件页用它显示装载状态。
+    pub fn build_report(&self) -> &drust_kernel::BuildReport {
+        self.kernel.build_report()
+    }
+
+    /// 每个插件行按执行顺序的配置 schema；没有 schema 的行是 None。
+    pub fn plugin_schemas(&self) -> Vec<(&'static str, Option<serde_json::Value>)> {
+        self.kernel.plugin_schemas()
     }
 
     /// 用内置 standard 能力层装配运行时。
@@ -187,9 +234,6 @@ impl Runtime {
         layers: &[Bundle],
     ) -> Result<Runtime, RuntimeError> {
         let providers = default_provider_registry();
-        // provider 先解析：没有 provider 时不应留下任何会话文件。
-        let provider = resolve_provider(config, &providers)?;
-
         let merged = Bundle::merged(layers)?;
         let rows: Vec<&BundleEntry> = merged
             .plugins
@@ -197,15 +241,31 @@ impl Runtime {
             .filter(|row| row.kind == PluginKind::Runtime)
             .collect();
 
+        // provider 行可以改 kind/model/base_url/api_key：先看这一行，再回退到注入
+        // 实例或 provider_spec。会话 header、子代理与工具都用解析后的模型名，
+        // 否则「只改预设就换模型」只会换掉 LlmService。
+        let row_provider = match rows.iter().find(|row| row.plugin == PROVIDER_PLUGIN_ID) {
+            Some(row) => provider_from_row(config, &providers, &row.config)?,
+            None => None,
+        };
+        let provider = match &row_provider {
+            Some((_, provider)) => provider.clone(),
+            None => resolve_provider(config, &providers)?,
+        };
+        let mut effective = config.clone();
+        if let Some((spec, _)) = &row_provider {
+            effective.model = spec.model.clone();
+            effective.provider = Some(provider.clone());
+        }
+
         let session = SessionService::new(Arc::new(FsSessionStore::from_config(
-            config,
+            &effective,
             provider.name(),
-            &config.model,
+            &effective.model,
         )));
-        let writer = session.open(&config.data_dir, config.session_id.as_deref())?;
+        let writer = session.open(&effective.data_dir, effective.session_id.as_deref())?;
         let session_id = writer.session_id().to_string();
 
-        let mut effective = config.clone();
         effective.session_id = Some(session_id.clone());
 
         let has_telemetry = rows.iter().any(|row| row.plugin == TELEMETRY_PLUGIN_ID);
@@ -261,12 +321,17 @@ impl Runtime {
             .iter()
             .map(|(row, plugin)| (row.id.as_str(), plugin.id()))
             .collect();
-        let mut builder = Kernel::builder();
+        // 非 critical 行失败只记进报告并继续，critical 行失败则中止并回滚；
+        // 这样删掉 runtime-telemetry 之类可选能力仍能起运行时。
+        let mut builder = Kernel::builder().fail_fast(false);
         for (row, plugin) in built {
-            builder = builder.mount(Mounted {
-                plugin,
-                config: row.config.clone(),
-            });
+            builder = builder.mount_critical(
+                Mounted {
+                    plugin,
+                    config: row.config.clone(),
+                },
+                row.critical,
+            );
             for target in &row.before {
                 match static_ids.get(target.as_str()) {
                     Some(id) => builder = builder.order_hint(id, ""),
@@ -288,8 +353,22 @@ impl Runtime {
                 }
             }
         }
-        let kernel = builder.build()?;
-        Self::from_kernel(&kernel, Some(writer))
+        let (kernel, _report) = builder.build_report();
+        let kernel = kernel.map_err(|failure| {
+            match drust_presets::locate_failure_in_layers(
+                Some(&config.data_dir),
+                "standard",
+                &failure,
+            ) {
+                Some((path, line)) => RuntimeError::KernelAt {
+                    failure: Box::new(failure),
+                    path,
+                    line,
+                },
+                None => RuntimeError::Kernel(failure),
+            }
+        })?;
+        Self::from_kernel(kernel, Some(writer))
     }
 }
 

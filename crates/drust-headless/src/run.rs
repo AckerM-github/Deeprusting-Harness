@@ -17,7 +17,7 @@ use drust_core::SessionId;
 use drust_runtime::drust_session::{
     EventIds, EventKind, GoalState, Origin, RunStatus, ScheduleFiredData, SessionWriter, TurnReason,
 };
-use drust_runtime::{FanoutHooks, WorkspaceWatch};
+use drust_runtime::{FanoutHooks, OutputMode, WorkspaceWatch};
 
 use crate::config::HeadlessConfig;
 use crate::error::{HeadlessError, Result};
@@ -154,8 +154,13 @@ pub async fn run_turn_with(
     let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
     let hooks = runtime.hooks().or(observer);
     let agent = build_agent(config, &runtime, hooks);
-    let mut watch = workspace_watch(config);
-    let result = agent.run(&mut writer, prompt).await?;
+    let mut watch = workspace_watch(config, &writer);
+    let result = agent.run(&mut writer, prompt).await;
+    // 失败/中止的轮次也要留下工作区改动，否则卡片只在成功的轮次出现。
+    if result.is_err() {
+        let _ = watch.record(&mut writer);
+    }
+    let result = result?;
     watch.record(&mut writer)?;
     let result = drive_goal(config, &runtime, &agent, &mut writer, &mut watch, result).await?;
     Ok(outcome(&writer, result))
@@ -173,45 +178,46 @@ pub async fn run_turn_streaming(
     cancel: CancelToken,
 ) -> Result<TurnOutcome> {
     check(config, Some(prompt), session)?;
+    // runtime 的打印观察者按输出模式直接写 stdout；流式调用方自己消费事件，裸文本会
+    // 插进它的输出（CLI --stream 的 JSONL 就是这样被污染的），所以本轮内部按 Quiet 装配。
+    let mut stream_config = config.clone();
+    stream_config.mode = OutputMode::Quiet;
     // 每轮一条独立总线：本轮派生的子 agent 把实时进度广播进来，下面的 pump 再把
     // 它转成 turn 事件。日志里只保留最终的 task.state 效果，这里的进度一律不落盘。
-    let (bus, mut progress_events) =
+    let (bus, progress_events) =
         tokio::sync::broadcast::channel::<drust_runtime::drust_team::AgentProgress>(128);
-    let mut runtime = build_runtime_with_bus(config, session, None, Some(bus)).await?;
+    let mut runtime = build_runtime_with_bus(&stream_config, session, None, Some(bus)).await?;
     let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
     let progress_tx = tx.clone();
     let stream = Arc::new(StreamHooks::new(writer.session_id().as_str(), tx));
-    let progress_pump = tokio::spawn(async move {
-        loop {
-            match progress_events.recv().await {
-                Ok(progress) => {
-                    let _ = progress_tx.send(TurnEvent::from_agent_progress(&progress));
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
-                    let _ = progress_tx.send(TurnEvent::Error {
-                        message: format!("subagent progress lagged by {missed}"),
-                    });
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
+    let progress_pump = tokio::spawn(pump_subagent_progress(progress_events, progress_tx));
     let observer: Arc<dyn RunHooks> = stream.clone();
     let hooks = combine_hooks(runtime.hooks(), Some(observer));
-    let agent = build_agent(config, &runtime, hooks);
+    let agent = build_agent(&stream_config, &runtime, hooks);
     cancel.bind(agent.cancel_handle());
-    let mut watch = workspace_watch(config);
+    let mut watch = workspace_watch(&stream_config, &writer);
     let first = agent.run(&mut writer, prompt).await;
     let result = match first {
         Ok(result) => {
             watch.record(&mut writer)?;
-            drive_goal(config, &runtime, &agent, &mut writer, &mut watch, result).await
+            drive_goal(
+                &stream_config,
+                &runtime,
+                &agent,
+                &mut writer,
+                &mut watch,
+                result,
+            )
+            .await
         }
         Err(err) => Err(err.into()),
     };
     // turn 已结束，但子 agent 可能活得更久；留着 pump 只会往没人读的 channel 里
     // 继续灌事件，所以收尾前直接 abort。
     progress_pump.abort();
+    // abort 之后还要等它真正结束：pump 自己持有一个 tx 克隆，只要它还活着，
+    // 调用方的接收端就看不到 channel 关闭，会一直等下去、收不到最后的 turn 事件。
+    let _ = progress_pump.await;
     match result {
         Ok(result) => {
             stream.finished(result.status, &result.final_text, &result.reason);
@@ -224,17 +230,39 @@ pub async fn run_turn_streaming(
     }
 }
 
-/// 跑一次由定时任务触发的 turn。
+/// 把子 agent 的实时进度转成 turn 事件，直到总线关闭。
 ///
-/// 会话是全新的，header 里写 `origin = schedule`；日志第一条是 `schedule.fired`，
-/// 让后来的读者知道这条 prompt 不是用户敲的。其余流程与普通 turn 完全一致，
-/// 包括 workspace diff。
-pub async fn run_scheduled_turn(
+/// 滞后（`Lagged`）只说明观察者丢了若干条进度，本轮本身没有失败，所以补发一条
+/// [`TurnEvent::SubagentProgressLagged`] 而不是 Error：前端应提示「进度显示可能
+/// 不完整」，绝不能据此判本轮失败。
+async fn pump_subagent_progress(
+    mut progress_events: tokio::sync::broadcast::Receiver<drust_runtime::drust_team::AgentProgress>,
+    progress_tx: UnboundedSender<TurnEvent>,
+) {
+    loop {
+        match progress_events.recv().await {
+            Ok(progress) => {
+                let _ = progress_tx.send(TurnEvent::from_agent_progress(&progress));
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                let _ = progress_tx.send(TurnEvent::SubagentProgressLagged { missed });
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        }
+    }
+}
+
+/// 与 [`run_scheduled_turn`] 相同，但把这一轮暴露给调用方的取消令牌。
+///
+/// 定时任务跑在后台，用户可能随时关掉或改动计划，调用方需要一个能中止正在跑的
+/// 这一轮的把手；取消只影响这一轮，日志与其他流程与普通定时 turn 完全一致。
+pub async fn run_scheduled_turn_with_cancel(
     config: &HeadlessConfig,
     prompt: &str,
     schedule: &str,
     scheduled_for: i64,
     missed: u32,
+    cancel: CancelToken,
 ) -> Result<TurnOutcome> {
     check(config, Some(prompt), None)?;
     let runtime_config =
@@ -253,20 +281,50 @@ pub async fn run_scheduled_turn(
     )?;
     let hooks = runtime.hooks();
     let agent = build_agent(config, &runtime, hooks);
-    let mut watch = workspace_watch(config);
+    // 取消句柄必须在 run 之前绑定，否则启动瞬间的取消会落空。
+    cancel.bind(agent.cancel_handle());
+    let mut watch = workspace_watch(config, &writer);
     let result = agent.run(&mut writer, prompt).await?;
     watch.record(&mut writer)?;
     let result = drive_goal(config, &runtime, &agent, &mut writer, &mut watch, result).await?;
     Ok(outcome(&writer, result))
 }
 
+/// 跑一次由定时任务触发的 turn。
+///
+/// 会话是全新的，header 里写 `origin = schedule`；header（含 model.selected）由存储层
+/// 写入，紧接着才是 `schedule.fired`，让后来的读者知道这条 prompt 不是用户敲的。其余流程
+/// 与普通 turn 完全一致，包括 workspace diff。
+pub async fn run_scheduled_turn(
+    config: &HeadlessConfig,
+    prompt: &str,
+    schedule: &str,
+    scheduled_for: i64,
+    missed: u32,
+) -> Result<TurnOutcome> {
+    run_scheduled_turn_with_cancel(
+        config,
+        prompt,
+        schedule,
+        scheduled_for,
+        missed,
+        CancelToken::new(),
+    )
+    .await
+}
+
 /// 监视进程工作目录的变化；配置关闭时返回 disabled，非 git 目录也只是记录为空，
 /// 两者都不算错误。
-fn workspace_watch(config: &HeadlessConfig) -> WorkspaceWatch {
+fn workspace_watch(
+    config: &HeadlessConfig,
+    writer: &drust_runtime::drust_session::SessionWriter,
+) -> WorkspaceWatch {
     if !config.workspace_diff {
         return WorkspaceWatch::disabled();
     }
-    let root = std::env::current_dir().unwrap_or_else(|_| config.data_dir.clone());
+    // 工作区根取会话 header 里的 cwd：桌面同时存在多个会话，用进程 cwd 会把改动
+    // 记到应用启动目录上（打包版尤其明显，exe 所在目录通常不是工程目录）。
+    let root = writer.header().cwd.clone();
     WorkspaceWatch::new(root)
 }
 
@@ -313,8 +371,12 @@ pub async fn resume_turn_with(
     let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
     let hooks = runtime.hooks().or(observer);
     let agent = build_agent(config, &runtime, hooks);
-    let mut watch = workspace_watch(config);
-    let result = agent.resume(&mut writer).await?;
+    let mut watch = workspace_watch(config, &writer);
+    let result = agent.resume(&mut writer).await;
+    if result.is_err() {
+        let _ = watch.record(&mut writer);
+    }
+    let result = result?;
     watch.record(&mut writer)?;
     Ok(outcome(&writer, result))
 }
@@ -447,6 +509,10 @@ fn build_agent(
         .with_turn_context(runtime.turn_context.clone().unwrap_or_default())
         .with_approval(runtime.approval.clone())
         .with_prune_policy(runtime.prune);
+    if let Some(bus) = config.event_bus.clone() {
+        // 宿主注入的策略总线：同步 veto；handler panic 由总线自己跳过并告警。
+        agent = agent.with_event_bus(bus);
+    }
     if let Some(hooks) = hooks {
         agent = agent.with_hooks(hooks);
     }
@@ -535,5 +601,61 @@ fn reason_name(reason: &TurnReason) -> String {
             None => "max_tokens".to_string(),
         },
         TurnReason::Blocked { message } => format!("blocked: {message}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // 只测子 agent 进度泵：滞后必须作为独立事件上报，不能伪装成本轮失败。
+    use super::*;
+    use drust_runtime::drust_team::AgentProgress;
+
+    /// 缓冲小于发送量时，泵先收到 Lagged(n)，随后把剩下的进度照常转成事件；
+    /// 全程不产生 Error。
+    #[tokio::test]
+    async fn lagged_progress_is_reported_as_lagged_not_as_an_error() {
+        let (bus, events) = tokio::sync::broadcast::channel::<AgentProgress>(2);
+        for index in 0..4 {
+            bus.send(AgentProgress::TextDelta {
+                agent: "agent-1".to_string(),
+                delta: format!("chunk-{index}"),
+            })
+            .expect("send progress");
+        }
+        // 关掉发送端，泵读到 Closed 后自行结束。
+        drop(bus);
+        let (turn_tx, mut turn_rx) = tokio::sync::mpsc::unbounded_channel();
+        let pump = tokio::spawn(pump_subagent_progress(events, turn_tx));
+        let mut turn_events = Vec::new();
+        while let Some(event) = turn_rx.recv().await {
+            turn_events.push(event);
+        }
+        pump.await.expect("pump joins");
+
+        assert!(
+            matches!(
+                turn_events.first(),
+                Some(TurnEvent::SubagentProgressLagged { missed: 2 })
+            ),
+            "lagged first: {turn_events:?}"
+        );
+        assert_eq!(
+            turn_events.len(),
+            3,
+            "one lagged plus two kept: {turn_events:?}"
+        );
+        assert!(
+            turn_events.iter().skip(1).all(|event| matches!(
+                event,
+                TurnEvent::SubagentProgress { agent, .. } if agent == "agent-1"
+            )),
+            "kept progress keeps flowing: {turn_events:?}"
+        );
+        assert!(
+            !turn_events
+                .iter()
+                .any(|event| matches!(event, TurnEvent::Error { .. })),
+            "lagging is not a failure: {turn_events:?}"
+        );
     }
 }

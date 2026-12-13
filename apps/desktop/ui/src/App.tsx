@@ -615,6 +615,40 @@ export default function App() {
     [bridge, refreshSchedules, showToast],
   );
 
+  /* 行内编辑保存：成功才刷新列表并提示；失败时返回 false，让面板保留编辑内容便于重试。 */
+  const updateSchedule = useCallback(
+    (id: string, input: ScheduleInput): Promise<boolean> =>
+      bridge
+        .scheduleUpdate(id, input)
+        .then(() => {
+          showToast("定时任务已更新", "info");
+          refreshSchedules();
+          return true;
+        })
+        .catch((err: unknown) => {
+          showToast("更新失败：" + messageOf(err), "error");
+          return false;
+        }),
+    [bridge, refreshSchedules, showToast],
+  );
+
+  /* 取消正在跑的这一轮；返回 false 表示后台轮已自然结束，不算失败。 */
+  const cancelSchedule = useCallback(
+    (id: string): Promise<boolean> =>
+      bridge
+        .scheduleCancel(id)
+        .then((cancelled) => {
+          showToast(cancelled ? "已请求取消本轮" : "这一轮已经跑完了", "info");
+          refreshSchedules();
+          return cancelled;
+        })
+        .catch((err: unknown) => {
+          showToast("取消失败：" + messageOf(err), "error");
+          return false;
+        }),
+    [bridge, refreshSchedules, showToast],
+  );
+
   const refreshPlugins = useCallback(() => {
     setPluginsState("正在读取…");
     bridge
@@ -748,6 +782,9 @@ export default function App() {
 
     let unlistenApproval: (() => void) | null = null;
     let unlistenQuestion: (() => void) | null = null;
+    /* 定时任务与后台会话的事件订阅：fire 后让侧栏/设置面板自己刷新，不必等用户手动重开。 */
+    let unlistenSchedules: (() => void) | null = null;
+    let unlistenSessions: (() => void) | null = null;
     let disposed = false;
 
     const boot = async () => {
@@ -760,6 +797,18 @@ export default function App() {
         unlistenQuestion = await bridge.onQuestionAsked(handleQuestionAsked);
       } catch {
         unlistenQuestion = null;
+      }
+      try {
+        unlistenSchedules = await bridge.onSchedulesChanged(() => refreshSchedules());
+      } catch {
+        unlistenSchedules = null;
+      }
+      try {
+        unlistenSessions = await bridge.onSessionsChanged(() => {
+          void refreshSessions();
+        });
+      } catch {
+        unlistenSessions = null;
       }
       if (disposed) return;
       try {
@@ -792,6 +841,8 @@ export default function App() {
       if (bridge.kind !== "mock") window.removeEventListener("resize", onResize);
       if (unlistenApproval) unlistenApproval();
       if (unlistenQuestion) unlistenQuestion();
+      if (unlistenSchedules) unlistenSchedules();
+      if (unlistenSessions) unlistenSessions();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -1024,8 +1075,10 @@ export default function App() {
           schedules={schedules}
           schedulesState={schedulesState}
           onScheduleCreate={createSchedule}
+          onScheduleUpdate={updateSchedule}
           onScheduleToggle={toggleSchedule}
           onScheduleDelete={deleteSchedule}
+          onScheduleCancel={cancelSchedule}
           plugins={plugins}
           pluginsState={pluginsState}
           onPluginsSave={savePlugins}

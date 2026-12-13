@@ -4,9 +4,11 @@
 //! 调用是终局：工具绝不执行，循环改为写一条失败的 `tool.result` 与一条
 //! `hook.denied` 事件。
 
+//! handler 是宿主或第三方代码，可能 panic：总线把 panic 兜底成「未表态」并记
+//! 一条告警，绝不让一个坏钩子把整个 turn 拖垮，也不让它静默变成放行。
 use std::sync::Arc;
 
-use drust_core::CallId;
+use drust_core::{CallId, SessionId};
 
 /// 循环马上要执行的一次工具调用。
 #[derive(Debug, Clone, Copy)]
@@ -17,6 +19,8 @@ pub struct ToolCallEvent<'a> {
     pub call_id: &'a CallId,
     /// 模型产出的原始 JSON 参数，逐字保留。
     pub arguments: &'a str,
+    /// 调用发生在哪个会话；子代理的调用带子会话 id，handler 可据此区分。
+    pub session: &'a SessionId,
 }
 
 /// 一个 handler 对一次调用的决定。
@@ -85,16 +89,32 @@ impl EventBus {
     }
 
     /// 按顺序询问 handler，返回第一个否决（若有）。
+    /// 单个 handler panic 时只记告警并跳过它（视为放行），后面的 handler 照常
+    /// 被询问；panic 不会变成否决，也不会让调用方失败。
     pub fn veto(&self, event: &ToolCallEvent<'_>) -> Option<Denial> {
-        self.handlers
-            .iter()
-            .find_map(|handler| match handler.tool_call(event) {
-                Verdict::Allow => None,
-                Verdict::Deny { reason } => Some(Denial {
-                    hook: handler.name().to_string(),
-                    reason,
-                }),
-            })
+        for handler in &self.handlers {
+            // handler 是第三方代码，包在 catch_unwind 里；否则一个 panic 就会
+            // 穿过同步 veto 直接终止整个 turn。
+            let verdict =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler.tool_call(event)));
+            match verdict {
+                Ok(Verdict::Allow) => {}
+                Ok(Verdict::Deny { reason }) => {
+                    return Some(Denial {
+                        hook: handler.name().to_string(),
+                        reason,
+                    });
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        hook = handler.name(),
+                        tool = event.tool,
+                        "a tool-call handler panicked; skipping it"
+                    );
+                }
+            }
+        }
+        None
     }
 
     /// 对一次调用给出最终决定：有否决就转成 `Deny`，否则 `Allow`。
@@ -108,11 +128,175 @@ impl EventBus {
     }
 }
 
+/// 用一个同步闭包实现 [`ToolCallHandler`] 的便捷钩子。
+///
+/// 宿主把策略接进总线时不必先定义一个结构体；[`PolicyHook::new`] 拿到名字与
+/// 闭包，名字会原样记进 `hook.denied` 事件。
+///
+/// 策略是同步的：循环在调用 handler 时没有 await 点。需要异步判断的宿主应把
+/// 结论提前算好（例如在装配阶段读配置），再由闭包读取。
+pub struct PolicyHook {
+    name: String,
+    policy: Box<dyn for<'a> Fn(&ToolCallEvent<'a>) -> Verdict + Send + Sync>,
+}
+
+impl PolicyHook {
+    /// 用钩子名与策略闭包构造一个 handler。
+    pub fn new(
+        name: impl Into<String>,
+        policy: impl for<'a> Fn(&ToolCallEvent<'a>) -> Verdict + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            policy: Box::new(policy),
+        }
+    }
+
+    /// 拒绝工具名出现在 `denied` 里的调用，其余放行。
+    ///
+    /// 这是给「禁掉某几个工具」这类最常见策略的现成实现，也是
+    /// `hook.denied` 的示例来源。
+    pub fn deny_tools(
+        name: impl Into<String>,
+        denied: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        let denied: Vec<String> = denied.into_iter().map(Into::into).collect();
+        Self::new(name, move |event| {
+            if denied.iter().any(|tool| tool == event.tool) {
+                Verdict::Deny {
+                    reason: format!("{} is denied by policy", event.tool),
+                }
+            } else {
+                Verdict::Allow
+            }
+        })
+    }
+}
+
+impl ToolCallHandler for PolicyHook {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn tool_call(&self, event: &ToolCallEvent<'_>) -> Verdict {
+        (self.policy)(event)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    /// 这些测试不关心具体会话值，共用一个进程级 id 即可。
+    fn test_session() -> &'static SessionId {
+        use std::sync::OnceLock;
+        static SESSION: OnceLock<SessionId> = OnceLock::new();
+        SESSION.get_or_init(SessionId::new)
+    }
+
+    /// handler panic 只被跳过并记为告警，绝不让 turn 失败；它之后的 handler 照常生效。
+    #[test]
+    fn a_panicking_handler_is_skipped_instead_of_vetoing() {
+        struct Panics;
+
+        impl ToolCallHandler for Panics {
+            fn name(&self) -> &str {
+                "panics"
+            }
+
+            fn tool_call(&self, _event: &ToolCallEvent<'_>) -> Verdict {
+                panic!("this handler is broken");
+            }
+        }
+
+        let call = CallId::new();
+        let event = ToolCallEvent {
+            tool: "shell",
+            call_id: &call,
+            session: test_session(),
+            arguments: "{}",
+        };
+
+        // 只有会 panic 的 handler：视为未表态，调用照常放行。
+        let only_panics = EventBus::new().with_tool_call(Arc::new(Panics));
+        assert_eq!(only_panics.veto(&event), None);
+        assert_eq!(only_panics.tool_call(&event), Verdict::Allow);
+
+        // panic 之后的 handler 仍会被询问，它的否决照样生效。
+        let bus = EventBus::new()
+            .with_tool_call(Arc::new(Panics))
+            .with_tool_call(Arc::new(Deny {
+                name: "policy",
+                reason: "not allowed",
+            }));
+        let denial = bus.veto(&event).expect("denial");
+        assert_eq!(denial.hook, "policy");
+        assert_eq!(denial.reason, "not allowed");
+    }
+
+    /// PolicyHook 是可直接注册的闭包式策略：命中名单就否决，其余放行。
+    #[test]
+    fn a_policy_hook_denies_the_tools_it_lists() {
+        let bus =
+            EventBus::new().with_tool_call(Arc::new(PolicyHook::deny_tools("no-shell", ["shell"])));
+        let call = CallId::new();
+        let denied = ToolCallEvent {
+            tool: "shell",
+            call_id: &call,
+            arguments: "{}",
+            session: test_session(),
+        };
+        let allowed = ToolCallEvent {
+            tool: "read_file",
+            call_id: &call,
+            arguments: "{}",
+            session: test_session(),
+        };
+
+        let denial = bus.veto(&denied).expect("denial");
+        assert_eq!(denial.hook, "no-shell");
+        assert!(denial.reason.contains("shell"));
+        assert_eq!(bus.veto(&allowed), None);
+    }
+
+    /// handler 能读到调用所属的会话，便于区分父会话与子代理。
+    #[test]
+    fn handlers_see_the_session_the_call_belongs_to() {
+        struct Recorder {
+            seen: std::sync::Mutex<Option<String>>,
+        }
+
+        impl ToolCallHandler for Recorder {
+            fn name(&self) -> &str {
+                "recorder"
+            }
+
+            fn tool_call(&self, event: &ToolCallEvent<'_>) -> Verdict {
+                *self.seen.lock().unwrap() = Some(event.session.as_str().to_string());
+                Verdict::Allow
+            }
+        }
+
+        let session = SessionId::new();
+        let call = CallId::new();
+        let recorder = Arc::new(Recorder {
+            seen: std::sync::Mutex::new(None),
+        });
+        let bus = EventBus::new().with_tool_call(recorder.clone());
+        let event = ToolCallEvent {
+            tool: "read_file",
+            call_id: &call,
+            arguments: "{}",
+            session: &session,
+        };
+        assert_eq!(bus.tool_call(&event), Verdict::Allow);
+        assert_eq!(
+            recorder.seen.lock().unwrap().clone().expect("seen session"),
+            session.as_str()
+        );
+    }
 
     struct Deny {
         name: &'static str,
@@ -154,6 +338,7 @@ mod tests {
         let event = ToolCallEvent {
             tool: "shell",
             call_id: &call,
+            session: test_session(),
             arguments: "{}",
         };
         assert!(bus.is_empty());
@@ -168,6 +353,7 @@ mod tests {
         let event = ToolCallEvent {
             tool: "shell",
             call_id: &call,
+            session: test_session(),
             arguments: "{\"command\":\"rm -rf /\"}",
         };
         let later = Arc::new(CountAllow {
@@ -224,6 +410,7 @@ mod tests {
         let event = ToolCallEvent {
             tool: "read_file",
             call_id: &call,
+            session: test_session(),
             arguments: "{\"path\":\"a.txt\"}",
         };
         assert_eq!(bus.tool_call(&event), Verdict::Allow);

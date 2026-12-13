@@ -5,20 +5,22 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde_json::json;
 
+use drust_agent::{EventBus, PolicyHook};
 use drust_core::{now_ms, SessionId};
-use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest};
+use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest, ToolCall};
 use drust_session::event::TaskStateData;
 use drust_session::paths::session_file;
 use drust_session::{
     read_session, EventKind, FinishReason, Origin, RunStatus, SessionHeader, SessionWriter,
 };
 use drust_team::{run_all, ParentInfo, SubagentHost, SubagentSpec, TeamError};
-use drust_tools::{Registry, ToolContext, ToolError};
+use drust_tools::{Registry, Tool, ToolContext, ToolError, ToolOutcome};
 
 /// 按顺序发放预写回复的 provider。
 struct Scripted {
@@ -61,6 +63,20 @@ fn reply(text: &str) -> ModelReply {
         reasoning: String::new(),
         tool_calls: Vec::new(),
         finish_reason: FinishReason::Stop,
+        usage: Some(drust_llm::Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+        }),
+    }
+}
+
+/// 一次工具调用回复，用来让子代理走到策略总线。
+fn tool_reply(call: ToolCall) -> ModelReply {
+    ModelReply {
+        text: String::new(),
+        reasoning: String::new(),
+        tool_calls: vec![call],
+        finish_reason: FinishReason::ToolCalls,
         usage: Some(drust_llm::Usage {
             input_tokens: 10,
             output_tokens: 5,
@@ -407,4 +423,95 @@ async fn subagent_tool_uses_a_placeholder_when_the_child_says_nothing() {
         .expect("tool call");
     assert!(!outcome.is_error);
     assert_eq!(outcome.content, "(the subagent produced no text)");
+}
+
+/// 子代理继承父会话的策略总线：被否决的调用不执行，只记 hook.denied。
+#[tokio::test]
+async fn a_child_inherits_the_parent_event_bus() {
+    struct WriteFile {
+        executed: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for WriteFile {
+        fn name(&self) -> &str {
+            "write_file"
+        }
+
+        fn description(&self) -> &str {
+            "writes a file"
+        }
+
+        fn schema(&self) -> serde_json::Value {
+            json!({"type": "object", "properties": {"path": {"type": "string"}}})
+        }
+
+        async fn call(
+            &self,
+            _args: serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> Result<ToolOutcome, ToolError> {
+            self.executed.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutcome::ok("wrote it"))
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (parent, _parent_writer) = new_parent(dir.path());
+    let executed = Arc::new(AtomicUsize::new(0));
+    let mut tools = Registry::new();
+    tools
+        .register(Arc::new(WriteFile {
+            executed: Arc::clone(&executed),
+        }))
+        .expect("register write_file");
+    let bus = Arc::new(
+        EventBus::new().with_tool_call(Arc::new(PolicyHook::deny_tools("policy", ["write_file"]))),
+    );
+    let host = Arc::new(
+        SubagentHost::new(
+            Arc::new(Scripted::new(vec![
+                tool_reply(ToolCall {
+                    id: "call_0123456789abcdef".to_string(),
+                    name: "write_file".to_string(),
+                    arguments: "{\"path\":\"side.txt\"}".to_string(),
+                }),
+                reply("done after the veto"),
+            ])),
+            "scripted-1",
+            tools,
+            dir.path().to_path_buf(),
+        )
+        .with_event_bus(bus),
+    );
+
+    let outcome = host
+        .run(&parent, spec("write the file"))
+        .await
+        .expect("run subagent");
+    assert_eq!(outcome.status, RunStatus::Completed);
+    assert_eq!(
+        outcome.tool_calls, 1,
+        "the vetoed call is still accounted for"
+    );
+    assert_eq!(
+        executed.load(Ordering::SeqCst),
+        0,
+        "a vetoed child call never runs"
+    );
+    assert_eq!(outcome.text, "done after the veto");
+
+    let loaded = read_session(dir.path(), outcome.session_id.clone()).expect("read child session");
+    assert_eq!(loaded.header.parent_id, Some(parent.session_id.clone()));
+    let denied: Vec<_> = loaded
+        .events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::HookDenied(data) => Some(data),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(denied.len(), 1, "one hook.denied event in the child log");
+    assert_eq!(denied[0].hook, "policy");
+    assert_eq!(denied[0].tool, "write_file");
 }

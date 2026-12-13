@@ -5,8 +5,11 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
-use drust_workspace::{ChangeStatus, WorkspaceTracker};
+use drust_workspace::{
+    diff_path, find_git_root, ChangeStatus, Snapshot, WorkspaceTracker, MAX_DIFF_BYTES, MAX_FILES,
+};
 
 fn git(repo: &Path, args: &[&str]) {
     let status = Command::new("git")
@@ -110,4 +113,81 @@ fn a_missing_root_is_skipped() {
     let dir = tempfile::tempdir().expect("tempdir");
     let tracker = WorkspaceTracker::new(dir.path().join("gone"));
     assert!(tracker.snapshot().is_none());
+}
+
+// 回归：脏文件足够多时 git status 的输出会超过管道缓冲。旧实现先等退出再读 stdout，
+// 父子进程互相等死、被 1s 超时误杀，整条快照返回 None（表现为“永久无 diff”）。
+// 这里用 600 个长路径文件把输出顶到约 80KiB，并要求默认超时内拿到快照。
+#[test]
+fn a_large_dirty_tree_does_not_deadlock_the_pipe() {
+    let dir = repo();
+    let tracker = WorkspaceTracker::new(dir.path()).with_timeout(Duration::from_secs(10));
+    // 文件名保持足够长，600 条记录 (>64KiB) 一定超过 Windows 管道缓冲。
+    let suffix = "x".repeat(110);
+    for index in 0..600 {
+        let name = format!("dirty-{index:03}-{suffix}.txt");
+        std::fs::write(dir.path().join(name), "one\n").expect("write");
+    }
+    let snapshot = tracker.snapshot().expect("大量脏文件时仍应拿到快照");
+    assert_eq!(snapshot.len(), MAX_FILES, "文件数要按上限截断");
+    assert!(snapshot.truncated(), "超过上限时 must 标记 truncated");
+    assert_eq!(
+        snapshot.changed_since(&Snapshot::default()).len(),
+        MAX_FILES
+    );
+}
+
+// find_git_root 从任意子目录向上找到仓库根；非仓库目录返回 None。
+#[test]
+fn find_git_root_walks_up_from_a_subdirectory() {
+    let dir = repo();
+    let nested = dir.path().join("src").join("deep");
+    std::fs::create_dir_all(&nested).expect("mkdir");
+    assert_eq!(find_git_root(&nested).as_deref(), Some(dir.path()));
+    let outside = tempfile::tempdir().expect("tempdir");
+    assert!(find_git_root(outside.path()).is_none());
+}
+
+// 单个文件的 diff：桌面「点开看 git diff」的数据源。
+#[test]
+fn diff_path_returns_a_patch_for_a_modified_file() {
+    let dir = repo();
+    std::fs::write(dir.path().join("tracked.txt"), "two\n").expect("write");
+    let diff = diff_path(dir.path(), "tracked.txt", MAX_DIFF_BYTES).expect("diff");
+    assert!(!diff.truncated);
+    assert!(diff.text.contains("+++ b/tracked.txt"), "{}", diff.text);
+    assert!(diff.text.contains("-one"), "{}", diff.text);
+    assert!(diff.text.contains("+two"), "{}", diff.text);
+}
+
+// diff 文本按字节预算截断，并保留 truncated 标记（UI 据此提示“已截断”）。
+#[test]
+fn diff_path_truncates_to_a_byte_budget() {
+    let dir = repo();
+    let content: String = (0..500).map(|line| format!("line-{line}\n")).collect();
+    std::fs::write(dir.path().join("tracked.txt"), content).expect("write");
+    let diff = diff_path(dir.path(), "tracked.txt", 64).expect("diff");
+    assert!(diff.truncated, "超过预算时必须标记截断");
+    assert!(diff.text.len() <= 64, "{} 字节", diff.text.len());
+    assert!(diff.bytes > 64);
+}
+
+// 未跟踪文件不在 git diff 里；diff_path 要给出（真实 --no-index 或兜底合成的）补丁。
+#[test]
+fn diff_path_covers_untracked_files() {
+    let dir = repo();
+    std::fs::write(dir.path().join("fresh.txt"), "hello\n").expect("write");
+    let diff = diff_path(dir.path(), "fresh.txt", MAX_DIFF_BYTES).expect("diff");
+    assert!(diff.text.contains("+hello"), "{}", diff.text);
+}
+
+// 路径越界（绝对路径 / 上跳 / 空）一律拒绝，命令不能被拿来读仓库外的文件。
+#[test]
+fn diff_path_rejects_paths_outside_the_repository() {
+    let dir = repo();
+    let absolute = dir.path().join("tracked.txt");
+    let absolute = absolute.to_str().expect("utf-8 temp path");
+    assert!(diff_path(dir.path(), absolute, MAX_DIFF_BYTES).is_none());
+    assert!(diff_path(dir.path(), "../escape.txt", MAX_DIFF_BYTES).is_none());
+    assert!(diff_path(dir.path(), "", MAX_DIFF_BYTES).is_none());
 }

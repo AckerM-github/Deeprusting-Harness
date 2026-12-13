@@ -1,5 +1,6 @@
 /** 消息流容器：把线性的 blocks 切成“轮”再渲染，末尾挂正在生成的一轮。
  * 滚动容器与自动滚底由外层 App 负责（stick 阈值 120px），本组件只产出 DOM。
+ * 最后一轮要挂「工作区改动」卡片，所以把 last 传给 Turn。
  */
 import { splitTurns } from "../../lib/transcript";
 import type { Block, RunState } from "../../types";
@@ -34,6 +35,7 @@ export function Flow({ blocks, run }: { blocks: Block[]; run: RunState | null })
             user={item.user}
             blocks={item.blocks}
             live={item.live}
+            last={index === items.length - 1}
           />
         );
       })}

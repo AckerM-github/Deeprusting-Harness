@@ -466,6 +466,7 @@ impl AgentLoop {
                 tool: call.name.as_str(),
                 call_id,
                 arguments: call.arguments.as_str(),
+                session: writer.session_id(),
             };
             match self.event_bus.veto(&event) {
                 None => runnable.push(entry),
@@ -939,6 +940,7 @@ impl AgentLoop {
                     tool: call.name.as_str(),
                     call_id,
                     arguments: call.arguments.as_str(),
+                    session: writer.session_id(),
                 };
                 match self.event_bus.veto(&event) {
                     Some(denial) => {

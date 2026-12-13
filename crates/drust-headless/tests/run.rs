@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
-use drust_agent::{AgentError, BudgetLimits};
+use drust_agent::{AgentError, BudgetLimits, EventBus, PolicyHook};
 use drust_headless::{
     list_sessions, resume_turn, run_turn, run_turn_streaming, CancelToken, HeadlessConfig,
     HeadlessError, OutputMode, TurnEvent,
@@ -49,15 +49,24 @@ struct FakeServer {
 impl FakeServer {
     /// 对每个请求都回同一段 SSE 响应，同时把收到的请求原文记录下来供断言。
     async fn start(body: &'static str) -> Self {
+        Self::start_sequence(vec![body]).await
+    }
+
+    /// 按顺序回放多段 SSE 响应（用完重复最后一段），用来模拟多步 turn。
+    async fn start_sequence(bodies: Vec<&'static str>) -> Self {
+        assert!(!bodies.is_empty(), "a fake server needs at least one body");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("addr");
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = requests.clone();
         tokio::spawn(async move {
+            let mut served = 0usize;
             while let Ok((mut socket, _)) = listener.accept().await {
                 if let Some(request) = read_request(&mut socket).await {
                     recorded.lock().await.push(request);
                 }
+                let body = bodies[served.min(bodies.len() - 1)];
+                served += 1;
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -134,6 +143,7 @@ fn config(root: &Path, base_url: &str) -> HeadlessConfig {
         sandbox: drust_headless::SandboxMode::DangerFullAccess,
         workspace_diff: false,
         ptc: false,
+        event_bus: None,
     }
 }
 
@@ -603,4 +613,67 @@ async fn ptc_mode_offers_only_run_code_to_the_model() {
         .map(|tool| tool["function"]["name"].as_str().expect("tool name"))
         .collect();
     assert_eq!(names, vec!["run_code"], "ptc hides every other tool");
+}
+
+/// 一次请求 `write_file` 的流式回复（OpenAI 兼容），用来被策略钩子否决。
+const WRITE_TOOL_BODY: &str = concat!(
+    r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_write_1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"vetoed.txt\",\"content\":\"nope\"}"}}]},"finish_reason":null}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}"#,
+    "\n\n",
+    "data: [DONE]\n\n"
+);
+
+// 策略钩子接进 headless：被否决的调用绝不执行，结果照旧配对，本轮仍能收尾；
+// 否决理由进日志（hook.denied），模型拿到配对的错误结果后继续。
+#[tokio::test]
+async fn a_policy_hook_vetoes_a_tool_and_the_turn_still_finishes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = FakeServer::start_sequence(vec![WRITE_TOOL_BODY, HELLO_BODY]).await;
+    let mut config = config(dir.path(), &server.base_url);
+    config.event_bus = Some(Arc::new(
+        EventBus::new().with_tool_call(Arc::new(PolicyHook::deny_tools("policy", ["write_file"]))),
+    ));
+
+    let outcome = run_turn(&config, "write the file", None)
+        .await
+        .expect("turn");
+    assert_eq!(outcome.status, drust_headless::RunStatus::Completed);
+    assert_eq!(
+        outcome.text, "hello world",
+        "the turn continues after the veto"
+    );
+    assert_eq!(
+        outcome.tool_calls, 1,
+        "the vetoed call is still accounted for"
+    );
+    assert!(
+        !dir.path().join("vetoed.txt").exists(),
+        "a vetoed call never runs"
+    );
+
+    let lines = read_lines(Path::new(&outcome.session_path));
+    let denied: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("\"type\":\"hook.denied\""))
+        .collect();
+    assert_eq!(denied.len(), 1, "the veto is in the log: {lines:#?}");
+    assert!(
+        denied[0].contains("\"tool\":\"write_file\""),
+        "{}",
+        denied[0]
+    );
+    assert!(denied[0].contains("\"hook\":\"policy\""), "{}", denied[0]);
+
+    let bodies = server.request_bodies().await;
+    assert_eq!(
+        bodies.len(),
+        2,
+        "the model is asked again after the denial: {bodies:#?}"
+    );
+    assert!(
+        bodies[1].to_ascii_lowercase().contains("denied by hook"),
+        "the model is told about the veto: {}",
+        bodies[1]
+    );
 }

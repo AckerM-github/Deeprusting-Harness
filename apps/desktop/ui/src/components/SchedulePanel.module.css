@@ -164,6 +164,23 @@
   color: var(--dr-faint);
 }
 
+/* 行内编辑表单：占用整行，纵向排列，与新建表单保持一致的间距 */
+.editForm {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* 运行中徽标：强调色细描边，和普通 meta 文案区分开 */
+.badge {
+  padding: 1px 8px;
+  border: 1px solid var(--dr-accent);
+  border-radius: 999px;
+  color: var(--dr-accent);
+  font-size: 11px;
+}
+
 /* 窄窗口：两列都塌成一列 */
 @media (max-width: 720px) {
   .inputs {
