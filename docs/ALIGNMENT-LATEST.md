@@ -102,6 +102,7 @@ OpenAI/DeepSeek 的 prefix cache 每轮都 miss（DSH 专门把 cwd 做成 per-r
 - **profile / .env 分层 / HMR**：都是为「一个安装跑很多配置」付的账，我们一个用户一个桌面。
 - **SQLite 持久化 / 投影缓存 / FTS**：先测量再优化；加入第二后端前不抽象。
 - **workflow / PTC / Office / exec-host**：要么重复，要么形态不符。
+- **客户端插件 slot 市场 / 多前端（SDK/TUI/Web）**：单桌面形态不需要；预留 slot 注册即可，做 Web 端时另立入口。
 
 ## 4. 建议的下一步（按收益/成本排序）
 
@@ -144,3 +145,21 @@ OpenAI/DeepSeek 的 prefix cache 每轮都 miss（DSH 专门把 cwd 做成 per-r
 - 提示词：`crates/drust-prompt/src/lib.rs`（稳定段 + `render_runtime_context`）+ `crates/drust-runtime/src/prompt.rs`
 - DSH 侧证据（本次侦察）：`dsh-agent-loop/lib/index.js`、`dsh-tool-registry-ptc`、`dsh-compaction-tool-result-pruner`、
   `dsh-session-projection/README.md`、`cordis/src/fiber.ts`、`dsh-app-boot/README.md`（构建时已从 `app.asar` 解出，未入库）
+
+## 6. 对齐验收标准（2026-12-13 新增）
+
+清单会过时，口径不会。任何「对齐 DSH」的改动按下面四条验收；对应待办见
+[`TODOS.md`](../TODOS.md) 的 B1–B10。
+
+> 可直接交给执行 agent 的详细工作单：[`docs/ALIGNMENT-WORKORDER.md`](ALIGNMENT-WORKORDER.md)
+> （含每个任务的现状证据、设计、验收标准、测试清单、风险与提交拆分）。
+
+1. **插件化**：`build_config` 只读 TOML，`Runtime::build(config)` 是唯一装配入口；
+   删掉任意一个插件行不改代码，程序仍能降级运行（session 消失 → 只读；sandbox 消失 → fail-closed）。
+2. **契约**：第三方注册一个 hook，能 **veto 一次工具调用**，日志出现 `hook.denied` 事件。
+3. **能力**：换模型只改 `presets/standard.toml`；新增 MCP server 不重启进程。
+4. **观测**：桌面「插件」页能看到每个插件行的状态（active/failed/停用）；
+   `Kernel::plugin_schemas()` 有消费者。
+
+完成顺序建议：B1（多 provider）→ B2（插件化收尾）→ B3（契约）→ B4（事件总线）→
+B5（MCP 管理）→ B6（子代理进度）→ B7（fork/revert）。

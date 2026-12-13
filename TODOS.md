@@ -53,7 +53,64 @@ N12 桌面设置里的沙箱与异步开关也已补上：`settings.json` 的 `s
 
 ### 明确不抄（详见 docs/ALIGNMENT-LATEST.md 第 3 节）
 cordis 隐式 fiber 树 · 整行覆盖 patch · 65 事件/surfaceOp · Typert/API gateway · profile/.env/HMR ·
-SQLite/投影缓存/FTS · workflow · PTC `run_code` · Office 工具 · exec-host · 跨会话 query/control 工具。
+SQLite/投影缓存/FTS · workflow · PTC `run_code` · Office 工具 · exec-host · 跨会话 query/control 工具 ·
+客户端插件市场 · 多前端（SDK/TUI/Web）。
+
+## 对齐 DSH 下一批（A1–A8 之后，2026-12-13 复盘）
+
+> 验收口径见 [`docs/ALIGNMENT-LATEST.md`](docs/ALIGNMENT-LATEST.md) §6；B1–B10 与 N2–N10 去重，交叉引用已标注。
+>
+> **详细工作单（可直接交给执行 agent）：[`docs/ALIGNMENT-WORKORDER.md`](docs/ALIGNMENT-WORKORDER.md)** ——
+> 每个任务的目标、现状证据（file:line）、设计、验收、测试清单、风险与提交拆分都在那里；本节只保留索引与一句话需求。
+
+### B1 多模型 provider · 待做（P0）
+`drust-llm-openai` 是目前唯一实现；DSH 是 provider registry + 多家 adapter。加
+`ProviderRegistry`（按名称 + 配置构造 `Arc<dyn LlmProvider>`）与 `drust-llm-deepseek` /
+`drust-llm-anthropic` 两个 adapter；`presets/standard.toml` 的 `provider` 字段即可换模型。
+验收：不重编译即可从 openai 切到 deepseek。约 2–3 天。
+
+### B2 插件化收尾 · 待做（P0）
+`crates/drust-runtime/src/plugin.rs` 只有 provider/tools/policy/prompt 四行；session /
+projections / compaction / approval / sandbox / mcp / telemetry 仍在
+`crates/drust-headless/src/run.rs` 手写装配（headless 仍直接依赖
+session/projection/sandbox/telemetry/llm-openai）。做法同 A5：每个能力一个 `Plugin` 行 +
+服务 trait（`SessionStore` / `Projector` / `HookSink` / `Approver` / `SandboxFactory` /
+`McpHost` / `TelemetrySink`），`presets/standard.toml` 写全。
+验收：headless 只依赖 core+agent+runtime；删任一插件行仍可降级启动。约 3–4 天。
+
+### B3 插件契约补全 · 待做（P0）
+- 可选依赖：`requires` 区分「缺失则跳过」与「缺失即硬失败」两种语义；
+- `schema()` 用 schemars 出 JSON Schema，并在 apply 前真正校验 config；
+- `provide` 除工具外可提供任意服务；`Services` 查询要能区分「未提供」与「提供者失败」；
+- 失败可恢复：单插件 apply 失败不应炸掉整个 build（DSH 有 failed/overridden 状态）。
+约 1–2 天。
+
+### B4 事件总线 + hook veto · 待做（P1）
+现在 `RunHooks` 直调，插件无法「观察/否决」工具调用。最小实现：`EventBus` 的
+`emit` + `waterfall('tool.call')`（返回可拦下调用，日志记 `hook.denied`），
+先只接 `tool.call` 与 `assistant.message` 两个点。约 1–2 天。
+
+### B5 MCP 管理面 · 待做（P1）
+静态 `mcp.toml` → 动态增删 + `resources` + 账户级配置；每个 server 走「进程句柄」：
+spawn → READY 握手 → 运行 → 带诊断退出（状态码 + stderr 尾部 + 超时）。
+约 2–3 天。
+
+### B6 子代理进行中进度 · 待做（P1，关联 N10）
+目前只有 `AgentHandle` 快照（running 时父轮看不到子轮在调哪个工具）。需把子 loop 的
+`tool_call_started` / `text_delta` 转发到父轮 `TurnEvent`；改 schema 前先拍板。约 2–3 天。
+
+### B7 会话 fork / revert · 待做（P1）
+只有 resume/rename/delete；DSH 支持从某条消息 fork 与回滚。事件日志天然支持切点，
+需补投影、分支元数据与桌面入口。约 2–3 天。
+
+### B8 web_fetch · 待做（P2）
+HTTP→markdown 的最小 seam；`web_search` 等有 provider 再说。约 1 天。
+
+### B9 workspace 变更卡 / diff · 待做（P2）
+turn 前后 git 快照 + 文件捕获，事件推 UI。约 2 天。
+
+### B10 schedule 宿主 · 待定（P2，关联 N8）
+与 N8 同一条：先拍板「桌面常驻 ticker」，否则不做。
 
 ## 运行时
 
