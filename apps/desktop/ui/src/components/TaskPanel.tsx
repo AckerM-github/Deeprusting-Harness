@@ -47,7 +47,8 @@ function goalOf(projections: Record<string, unknown>): GoalRow | null {
 
 /* 输入框上方只放两样东西：agent 的待办清单和当前目标。其余（交付物、子代理）
  * 都在右侧检查器里，避免把输入区挤成仪表盘。 */
-/** 任务面板；两项都没有时整体 hidden，不占输入区高度。 */
+/** 任务面板；两项都没有时用 hidden 收起（元素仍在，e2e 靠 #taskPanel 判断开合），
+ * 有内容才占位，输入区在空会话里不多占一像素。 */
 export function TaskPanel({ projections, open, onToggle }: TaskPanelProps) {
   const todos = projectionTodos(projections);
   const goal = goalOf(projections);
@@ -59,7 +60,13 @@ export function TaskPanel({ projections, open, onToggle }: TaskPanelProps) {
   if (goal) countParts.push("目标 " + (GOAL_STATUS_LABEL[goal.status] || "进行中"));
 
   return (
-    <div className="task-panel" id="taskPanel" data-open={open ? "true" : "false"} hidden={!visible}>
+    <div
+      className="task-panel"
+      id="taskPanel"
+      data-open={open ? "true" : "false"}
+      hidden={!visible}
+      aria-hidden={!visible}
+    >
       <button
         className="task-panel-head"
         id="taskPanelToggle"
@@ -73,6 +80,8 @@ export function TaskPanel({ projections, open, onToggle }: TaskPanelProps) {
         <span className="task-panel-count" id="taskPanelCount">{countParts.join(" · ")}</span>
       </button>
       <div className="task-panel-body" id="taskPanelBody">
+        {/* inner 参与折叠动画：外层用 grid-template-rows 0fr/1fr 过渡，内层负责滚动。 */}
+        <div className="task-panel-inner">
         {todos.length ? (
           <section className="task-section" id="todosSection">
             <h3 className="task-section-title">
@@ -101,6 +110,7 @@ export function TaskPanel({ projections, open, onToggle }: TaskPanelProps) {
             <p className="task-goal" id="goalObjective">{goal.objective || "（目标还没有写清）"}</p>
           </section>
         ) : null}
+        </div>
       </div>
     </div>
   );

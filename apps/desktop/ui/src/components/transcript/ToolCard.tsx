@@ -13,7 +13,7 @@ function Icon({ name }: { name: string }) {
   );
 }
 
-/** token 缩写：1.2k；不足 1000 原样显示。多处共用，注意与 Statusbar 的实现保持一致。 */
+/** token 缩写：1.2k；不足 1000 原样显示。多处共用，口径与 App 的 formatTokens 一致。 */
 export function formatTokens(value: number): string {
   return value < 1000 ? String(value) : (value / 1000).toFixed(1).replace(/\.0$/, "") + "k";
 }

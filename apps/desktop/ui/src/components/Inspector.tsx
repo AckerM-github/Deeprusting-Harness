@@ -40,6 +40,8 @@ export interface InspectorProps {
   runs: RunInfo[];
   /** 工具调用总次数。 */
   tools: number;
+  /** 累计 token 总数（消息数 · 工具数 · token 三件套，状态栏退役后并入“环境”）。 */
+  tokens: number;
   /** 累计输入 token（本轮上下文）。 */
   inputTokens: number;
   /** 累计输出 token。 */
@@ -54,6 +56,8 @@ export interface InspectorProps {
   runningTools: ToolState[];
   /** 最近结束的工具（后台任务小节下半部分，数量由 App 截断）。 */
   recentTools: ToolState[];
+  /** 由 App 注入的右栏拖拽柄（放在 aside 最前面，贴右栏左缘）。 */
+  handle?: ReactNode;
   onClose(): void;
   /** 回抛“是否真的画出来了”，让消息流据此留出右边距，不被浮层遮住。 */
   onVisibleChange?: (visible: boolean) => void;
@@ -70,6 +74,13 @@ const STATUS_TEXT: Record<TurnStatus, string> = {
 
 /** 可折叠小节的 id，与 sections 状态一一对应。 */
 type SectionId = "env" | "session" | "subagents" | "files" | "runs" | "jobs";
+
+/** 千分位缩写：1234 → 1.2k、1234567 → 1.2m；与 App 的 token 展示口径一致。 */
+function formatTokens(value: number): string {
+  if (value >= 1_000_000) return (value / 1_000_000).toFixed(1).replace(/\.0$/, "") + "m";
+  if (value >= 1000) return (value / 1000).toFixed(1).replace(/\.0$/, "") + "k";
+  return String(value);
+}
 
 /** git 文件状态 → 中文；未知状态原样展示。 */
 const FILE_STATUS_LABEL: Record<string, string> = {
@@ -206,6 +217,7 @@ export function Inspector({
   messages,
   runs,
   tools,
+  tokens,
   inputTokens,
   outputTokens,
   todosDone,
@@ -213,6 +225,7 @@ export function Inspector({
   projections,
   runningTools,
   recentTools,
+  handle,
   onClose,
   onVisibleChange,
 }: InspectorProps) {
@@ -245,6 +258,7 @@ export function Inspector({
 
   return (
     <aside className="inspector" id="inspector" data-open={visible ? "true" : "false"} aria-label="检查器" aria-hidden={!visible}>
+      {handle}
       <div className="inspector-head">
         <span className="inspector-title">检查器</span>
         <button className="icon-btn inspector-close" id="inspectorClose" type="button" aria-label="收起检查器" title="收起检查器 (Ctrl+J)" onClick={onClose}>
@@ -263,7 +277,14 @@ export function Inspector({
               <Row label="数据目录" value={dataDir} mono copy />
               <Row label="执行" value={askShell ? "shell 调用需确认" : "shell 直接执行"} />
               <Row label="界面" value={modeLabel} />
+              <div className="inspector-row" id="inspectEnvCounts">
+                <dt className="inspector-label">统计</dt>
+                <dd className="inspector-value inspector-mono" title={`${messages} 条消息 · ${tools} 次工具 · ${tokens} tokens`}>
+                  {`${messages} 条消息 · ${tools} 次工具 · ${formatTokens(tokens)} tokens`}
+                </dd>
+              </div>
             </dl>
+            <p className="inspector-note" id="inspectEnvNote">日志即事实 · append-only · 单写者</p>
           </Section>
         ) : null}
 

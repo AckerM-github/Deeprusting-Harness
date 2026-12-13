@@ -1,6 +1,7 @@
-/** 左侧会话栏：新会话按钮、会话列表（含行内重命名/删除）、搜索（最近 + 全文命中）、底部设置入口。
+/** 左侧会话栏：品牌行、新会话按钮、会话列表（含行内重命名/删除）、搜索（最近 + 全文命中）、
+ * 底部设置入口；收起后换成 56px 图标轨道（rail），只留新会话/搜索/设置三个图标。
  * 所有动作都是回调，状态由 App 持有；搜索输入每次按键都上抛，防抖/丢弃过期结果在 App/store 侧。
- * 折叠时用 aria-hidden 隐藏内容（宽度动画在 CSS），DOM 保留以避免列表重建。
+ * 收起时内容用 aria-hidden 隐藏（display 在 CSS），DOM 保留以避免列表重建。
  */
 import { useEffect, useRef } from "react";
 import type { ReactNode } from "react";
@@ -19,6 +20,8 @@ export interface SidebarProps {
   runTitles: Record<string, string>;
   /** 侧栏是否折叠。 */
   collapsed: boolean;
+  /** 是否窄屏抽屉形态（<768px）：收起按钮语义变成“关闭抽屉”。 */
+  narrow: boolean;
   /** 正在行内重命名的会话 id；null 表示没有。 */
   renamingId: string | null;
   /** 搜索框的值（受控）。 */
@@ -41,6 +44,8 @@ export interface SidebarProps {
   onDelete(id: string, title: string | null): void;
   onSearch(query: string): void;
   onCollapse(): void;
+  /** 从图标轨道展开侧栏（轨道里点“搜索”时先展开再聚焦）。 */
+  onExpand(): void;
   onSettings(): void;
 }
 
@@ -153,6 +158,7 @@ export function Sidebar({
   runningIds,
   runTitles,
   collapsed,
+  narrow,
   renamingId,
   searchQuery,
   searchLoading,
@@ -168,6 +174,7 @@ export function Sidebar({
   onDelete,
   onSearch,
   onCollapse,
+  onExpand,
   onSettings,
 }: SidebarProps) {
   const query = searchQuery.trim();
@@ -183,21 +190,48 @@ export function Sidebar({
     else searchEmptyText = "共 " + hits.length + " 条匹配";
   }
 
+  /* 轨道里的“搜索”：先展开侧栏，等 DOM 从 display:none 回来后再聚焦搜索框。 */
+  const focusSearch = () => {
+    onExpand();
+    window.setTimeout(() => {
+      const input = document.getElementById("searchInput") as HTMLInputElement | null;
+      input?.focus();
+    }, 0);
+  };
+
   return (
-    <aside className="sidebar" id="sidebar" aria-label="会话侧栏" aria-hidden={collapsed || undefined}>
+    <aside
+      className="sidebar"
+      id="sidebar"
+      aria-label="会话侧栏"
+      data-collapsed={collapsed ? "true" : "false"}
+    >
       <div className="sidebar-head">
-        <span className="workspace-label">WORKSPACE</span>
+        <div className="sidebar-brand">
+          <span className="brand-mark" aria-hidden="true">
+            <svg className="brand-logo" viewBox="0 0 100 100">
+              <use href="#i-mark" />
+            </svg>
+          </span>
+          <span className="sidebar-brand-name">DeepRusting</span>
+          <span className="sidebar-brand-version" title={"版本 " + version}>
+            {version}
+          </span>
+        </div>
         <button
           className="icon-btn sidebar-collapse"
           id="sidebarCollapse"
           type="button"
-          aria-label="收起侧栏"
-          title="收起侧栏"
+          aria-label={narrow ? "关闭侧栏" : "收起侧栏"}
+          title={narrow ? "关闭侧栏" : "收起侧栏"}
           onClick={onCollapse}
         >
-          <Icon name="panel" />
+          <Icon name={narrow ? "x" : "panel"} />
         </button>
       </div>
+
+      <div className="sidebar-content" aria-hidden={collapsed || undefined}>
+        {/* 收起时整块内容留在 DOM 但被 CSS 隐藏：列表、搜索框、设置按钮的 id 都不失效。 */}
 
       <div className="sidebar-new">
         <button className="new-session" id="newSessionBtn" type="button" onClick={onNew}>
@@ -354,6 +388,41 @@ export function Sidebar({
             </span>
           </span>
         </p>
+      </div>
+      </div>
+
+      {/* 收起轨道：只留图标，内容区的可见 id 都不在这里重复。 */}
+      <div className="sidebar-rail" aria-hidden={collapsed ? undefined : true}>
+        <button
+          className="rail-btn"
+          id="railNewBtn"
+          type="button"
+          aria-label="新会话"
+          title="新会话"
+          onClick={onNew}
+        >
+          <Icon name="plus" />
+        </button>
+        <button
+          className="rail-btn"
+          id="railSearchBtn"
+          type="button"
+          aria-label="搜索会话"
+          title="搜索会话"
+          onClick={focusSearch}
+        >
+          <Icon name="search" />
+        </button>
+        <button
+          className="rail-btn"
+          id="railSettingsBtn"
+          type="button"
+          aria-label="打开设置"
+          title="打开设置"
+          onClick={onSettings}
+        >
+          <Icon name="gear" />
+        </button>
       </div>
     </aside>
   );
