@@ -321,8 +321,12 @@ mod tests {
         assert_eq!(view.title.as_deref(), Some("Recorded title"));
         assert_eq!(view.last_seq, 7);
         assert_eq!(view.messages.len(), 1);
-        assert_eq!(view.projections.len(), 8);
+        assert_eq!(view.projections.len(), 9);
         assert_eq!(view.projections["tasks"]["tasks"], serde_json::json!([]));
+        assert_eq!(
+            view.projections["questions"]["pending"],
+            serde_json::json!([])
+        );
 
         let todos = &view.projections["todos"];
         assert_eq!(todos["total"], serde_json::json!(2));

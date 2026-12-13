@@ -19,7 +19,8 @@
 //
 // With --tools the tool is chosen from the prompt: 「任务清单」 asks for
 // todo_write, 「命令」/「审批」 asks for shell (which the window gates behind a
-// confirmation), anything else asks for list_dir.
+// confirmation), 「提问」/「问题」 asks for ask_user_question (the window shows a
+// question dialog), anything else asks for list_dir.
 //
 // Every request is logged on stdout as one JSON line so a test can inspect it.
 
@@ -53,6 +54,12 @@ const TEAM_ARGS = {
   ],
 };
 
+const QUESTION_ARGS = {
+  question: '请在下面输入一个词回答 zeta-question',
+  options: ['选项甲', '选项乙'],
+  allow_custom: true,
+};
+
 /* The prompt picks the tool so one server can drive every scenario. Only tools
  * the client actually offered are eligible; list_dir is the safe fallback. */
 function chooseTool(messages, tools) {
@@ -70,9 +77,11 @@ function chooseTool(messages, tools) {
     ? { name: 'team', args: TEAM_ARGS }
     : /任务清单|todo/i.test(text)
       ? { name: 'todo_write', args: TODO_ARGS }
-      : /审批|命令|shell/i.test(text)
-        ? { name: 'shell', args: SHELL_ARGS }
-        : { name: 'list_dir', args: { path: '.' } };
+      : /提问|问题|question/i.test(text)
+        ? { name: 'ask_user_question', args: QUESTION_ARGS }
+        : /审批|命令|shell/i.test(text)
+          ? { name: 'shell', args: SHELL_ARGS }
+          : { name: 'list_dir', args: { path: '.' } };
   if (offered.has(pick.name)) return pick;
   return { name: 'list_dir', args: { path: '.' } };
 }

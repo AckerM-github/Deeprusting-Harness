@@ -14,19 +14,21 @@ mod error;
 mod executor;
 mod hooks;
 mod idempotency;
+mod question;
 mod runner;
 mod title;
 
 pub use approval::{approval_id_for, AllowAll, ApprovalPolicy, ApprovalRequest, Approver, DenyAll};
 pub use budget::{BudgetLimits, BudgetStop, BudgetUsage};
 pub use compact::{
-    compaction_id, select_range, select_range_by_budget, Compaction, CompactionPolicy,
-    SUMMARY_RESERVE_TOKENS,
+    compaction_id, prune_tool_results, select_range, select_range_by_budget, Compaction,
+    CompactionPolicy, PrunePolicy, SUMMARY_RESERVE_TOKENS,
 };
 pub use context::{estimate_tokens, plan, ContextPlan};
 pub use error::{AgentError, Result};
 pub use executor::{NativeExecutor, ToolExecutor, ToolRun};
 pub use hooks::{NoopHooks, RunHooks};
 pub use idempotency::idempotency_key;
+pub use question::{NoUser, QuestionAnswer, QuestionAsker, QuestionRequest, SharedQuestionAsker};
 pub use runner::{AgentLoop, RunResult};
 pub use title::{normalize_title, TitlePolicy};

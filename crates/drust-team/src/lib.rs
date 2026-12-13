@@ -9,9 +9,14 @@
 //! tool set, and the directory session logs live in. [`SubagentHost::tool`]
 //! exposes the same capability to a model as the `subagent` tool, and
 //! [`run_all`] fans several specs out concurrently.
+//!
+//! [`TeamRuntime`] is the background counterpart: spawning returns at once with
+//! a name, and later calls list, wait for, message, or interrupt the children
+//! by name.
 
 mod error;
 mod host;
+mod runtime;
 mod team_tool;
 mod tool;
 
@@ -25,6 +30,7 @@ use drust_session::RunStatus;
 
 pub use error::{Result, TeamError};
 pub use host::SubagentHost;
+pub use runtime::{AgentHandle, SpawnedAgent, TeamRuntime, ToolKind};
 pub use team_tool::TeamTool;
 pub use tool::SubagentTool;
 

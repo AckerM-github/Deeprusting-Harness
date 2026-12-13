@@ -177,6 +177,11 @@ headless 的 `ApprovalMode` 也是三档（Allow / Deny / Ask）：`Ask` 必须�
 - headless 只在调用方**没有**给 `config.system` 时才装配默认提示——显式给的提示永远优先，
   所以既有测试与会话不受影响。
 
+**易变的东西不进系统提示。** 工作目录与本地时间每轮都在变，写进系统提示会让 prefix cache
+每轮失效。`runtime_context()` 把它们渲染成两行（`Current working directory: …` /
+`Local time: … (周六)`），由 `ContextPlan::plan` 追加到**最新一条 user 消息的第一个文本段前面**；
+它只出现在请求里，**不落盘**，resume 时没有 user 消息就整段丢弃。系统提示因此逐字节稳定。
+
 ### 2.12 投影：界面读到的是注册表算出来的
 
 `drust-projection` 把"日志 → 某个界面要的形状"做成可注册的纯函数：
@@ -186,8 +191,8 @@ pub trait Projection { fn key(&self) -> &'static str; fn version(&self) -> u32 {
 ```
 
 - 注册表按 key 排序（BTreeMap），同 key 后注册覆盖先注册——宿主想改界面的字段，不用改内核。
-- 内置七个：`transcript`（camelCase 的 parts）、`todos`、`approvals`、`deliverables`、`session`、
-  `goal`、`planMode`。`planMode` 的 key 是驼峰，因为它是前端的变量名，不是 Rust 的标识符。
+- 内置九个：`transcript`（camelCase 的 parts）、`todos`、`approvals`、`deliverables`、`session`、
+  `goal`、`planMode`、`tasks`、`questions`。`planMode` 的 key 是驼峰，因为它是前端的变量名。
 - `session_load` 一次返回 `projections` 对象（全部 key），桌面端直接渲染，不再自己解析事件。
 - 投影**不落盘**：它跟 `derive_title` 一样是 fold 之后的一次计算，日志里没有它的副本。
 
@@ -239,6 +244,68 @@ async fn execute(&self, calls: &[(CallId, ToolCall)], ctx: &ToolContext, cancel:
 打开，`workspace-write` 的根取进程当前目录。实测（Windows 11，release 级代码路径）：
 `--sandbox workspace-write` 下 shell 往 `%USERPROFILE%` 写文件得到
 `Access to the path 'C:\Users\...' is denied.` + `exit code: 1`，往 cwd 写得到 `exit code: 0`。
+
+### 2.16 提问：工具不执行，循环代它问
+
+`ask_user_question` 的 `asks_user()` 是 `true`，所以它**永远不会被 executor 执行**。循环在审批门
+之前先认领它：写 `question.requested` → 等 `QuestionAsker` → 写 `question.answered` → 再写配对的
+`tool.result`。四条事件顺序固定，所以问过什么、谁答的、答了什么都可重放。
+
+```rust
+pub trait QuestionAsker: Send + Sync { async fn ask(&self, request: &QuestionRequest) -> QuestionAnswer; }
+pub enum QuestionAnswer { Answered(String), Dismissed, TimedOut, Unavailable }
+```
+
+`question_id` 用 `qst_` + `sha256(call_id)[..8]` 确定性派生，同一调用重放得到同一 id。
+没有 asker 时一律 `Unavailable`，工具结果是失败（`question_unavailable`）——**绝不假装有人回答**。
+桌面端把 `question-asked` 事件发给窗口，窗口用 `question_answer` 命令回话；CLI 没有 UI，
+所以 CLI 里提问总是失败关闭。子代理同样没有 asker：要问人必须由父轮代问。
+
+### 2.17 工具结果剪枝：只改请求，不改日志
+
+上下文计划的第二步是「先剪枝、再压缩」：一旦估算超阈值，先把已经读过去的工具结果截短为
+头 4096 字符 + 尾 1024 字符（中间留 `…[pruned N chars of tool output; the full text is in the session log]…`），
+**不调用模型**；只有剪完仍然超阈值才走摘要式压缩。
+
+`PrunePolicy` 可配（默认 8192/4096/1024），阈值 0 关闭。剪枝发生在 `plan.messages` 这份**请求副本**上，
+日志里的原文一个字都不少——所以它不改变事实，只改变这一轮送给模型的内容。
+
+### 2.18 运行时装配：能力全是插件
+
+headless 不再自己决定工具集、MCP、委派、沙箱、提示词。`drust-runtime` 把装配拆成四个插件，
+挂在一个 `drust-kernel` 内核上：
+
+| 插件 | id | 依赖 | 提供 |
+|---|---|---|---|
+| ProviderPlugin | `runtime-provider` | — | `LlmService` |
+| ToolsPlugin | `runtime-tools` | provider | `ToolsService`（preset/内置 → MCP → 委派） |
+| PolicyPlugin | `runtime-policy` | tools | `PolicyService`（审批/沙箱/提问/压缩/裁剪/标题） |
+| PromptPlugin | `runtime-prompt` | — | `PromptService`（系统提示 + 每轮上下文） |
+
+`assemble(&RuntimeConfig)` 只做「provider 兜底 → 三个工厂 → `Kernel::builder().mount×4.build()` →
+从服务表读回 `Runtime`」。装配顺序由 `requires()` 拓扑排序保证，写错顺序会被 kernel 直接拒绝；
+`Runtime` 不持有 `Kernel`，调用方（headless / 桌面）只拿十个值去构造 `AgentLoop`。
+
+调用方仍保留三件事，这是边界不是遗漏：provider 怎么造（环境变量/密钥是入口约定）、hooks 怎么接
+（终端/窗口观测是入口职责）、`AgentLoop` 怎么建（循环不是插件）。
+
+### 2.19 权限默认：窗口收紧到工作区
+
+`--sandbox` 仍是显式可选（read-only / workspace-write / danger-full-access），CLI 默认不变。
+桌面窗口把默认改成 `workspace-write{cwd}`：提示注入即使骗模型跑命令，也写不出当前工作区。
+审批另有一档：窗口底部设置里的「执行命令前需要确认」映射到 `ApprovalMode::Ask` + `TauriApprover`。
+
+### 2.20 异步委派：spawn 立刻返回
+
+同步 `subagent` 会阻塞一整轮，长任务只能干等。开 `async_agents` 后换成 DSH 同款工具：
+
+- `spawn_agent{prompt,system?,model?}` → 立刻返回 `spawned agent-1 (session …)`，后台跑；
+- `wait_agent{names?,timeout_ms?}` / `list_agents{}` 读快照；`send_message` 给运行中的子代理投递下一条
+  用户消息；`interrupt_agent` 置取消位（沿用 100ms 轮询）。
+- 运行时按父会话缓存（进程级 `OnceLock<Mutex<HashMap>>`）：装配是每轮重来的，而子代理活过多轮，
+  不缓存的话第二轮 `list_agents` 就是空的。
+- 终态**不伪造事件**：工具只在自己调用期间能写 effect，`spawn_agent` 只记 `running`；完成状态在
+  `list_agents`/`wait_agent` 的文本快照里，子会话 JSONL 仍是持久记录。
 
 ## 3. 事件与关联
 
@@ -303,8 +370,14 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
 ## 5. 工具
 
 - `drust-tools` 只有 trait + registry：名字、描述、JSON Schema、`parallel_safe`、`requires_approval`。
-- 具体工具在 `drust-tools-builtin`，共十个：read_file / write_file / list_dir / shell /
-  working_directory / skill / memory / jobs，加上任务清单两件套 `todo_write` / `present`。
+- 具体工具在 `drust-tools-builtin`，共十四个：read_file / write_file / edit_file / list_dir / shell /
+  shell_persistent / working_directory / skill / memory / jobs，加上任务清单两件套 `todo_write` /
+  `present`，以及 `ask_user_question`（由循环代答，见 2.16）与委派工具（`subagent`/`team`，或异步的
+  `spawn_agent`/`wait_agent`/`list_agents`/`send_message`/`interrupt_agent`，见 2.20）。
+  - `shell_persistent`：同一个命令解释器跨多次调用保持状态（`$x`、`cd`）。哨兵行读退出码，
+    超时/进程死亡后自愈重建；**挂 OS 沙箱时直接拒绝**（持久 session 无法安全套沙箱），引导改用 `shell`。
+  - `edit_file {path, old, new, replace_all?}`：只替换命中字节区间，所以 CRLF 原样保留；
+    0 次命中、多次命中（未给 replace_all）都明确报错并回显行号上下文，绝不猜。
   - `skill` 读 `<cwd>/.drust/skills/<name>/SKILL.md`（回退 `<cwd>/skills/...`），只读不执行；
     `memory` 读写 `<cwd>/.drust/MEMORY.md`（append-only 追加，`parallel_safe = false`）。
   - `jobs` 是**进程级**后台命令表（`OnceLock<Mutex<BTreeMap>>`）：start 立即返回 job id，
@@ -319,7 +392,7 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
 
 `drust-headless::build_tools` 是唯一的装配点，顺序固定：
 
-1. **内置**：`drust-tools-builtin` 的十个工具（shell 与 jobs start 声明需要确认）；走 preset 时由
+1. **内置**：`drust-tools-builtin` 的十四个工具（shell/shell_persistent 与 jobs start 声明需要确认）；走 preset 时由
    `tool-fs` / `tool-shell` / `tool-agent` 三个插件组分别注册，组可单独禁用。
 2. **MCP**（`config.mcp` 且 `<data_dir>/mcp.toml` 存在）：`drust-mcp` 拉起 stdio 服务器、
    握手、`tools/list`，每个上游工具适配成 `mcp__<server>__<tool>`（名字超 64 字符截断）。
@@ -341,7 +414,7 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
 | M0 ✅ | core + session + tools + llm + agent + cli(headless)、run/resume | 真实模型两轮对话落盘（loopback llama.cpp），fold 一致，事件序与关联合规，`resume` 不重写历史 |
 | M1 完成 | 续跑 ✅、trace/usage ✅、compaction ✅、自动标题 ✅、审批策略 ✅、用量汇总 ✅、会话搜索 ✅、MCP ✅、子代理 ✅、bundle 装配 ✅ | 长会话自动压缩；traces 只存 hash/计数；崩溃后 `drust run --resume` 续跑；`drust usage` / `drust search` 可查 |
 | M2 完成 | Tauri 桌面 + 复用 dsh-ui-reference 组件 | 桌面端能流式显示、能取消（文本流也即时停）、能回放、能改名/删除/搜索会话、能看累计用量、能审批、能看任务面板 |
-| M3 进行中 | 架构对齐（投影注册表 ✅、执行器 seam ✅、离线评测 ✅、提示词装配 ✅、生命周期 ✅、task.* 事件链 ✅、skill/memory/jobs 工具 ✅、团队并行 ✅）、Windows 沙箱 ✅ | `drust eval` 可离线回放；沙箱拒绝时工具 fail-closed |
+| M3 进行中 | 架构对齐（投影注册表 ✅、执行器 seam ✅、离线评测 ✅、提示词装配 ✅、生命周期 ✅、task.* 事件链 ✅、skill/memory/jobs 工具 ✅、团队并行 ✅、稳定系统提示 ✅、工具结果剪枝 ✅、提问事件 ✅、edit_file ✅）、Windows 沙箱 ✅ | `drust eval` 可离线回放；沙箱拒绝时工具 fail-closed |
 
 ## 7. 数据目录
 

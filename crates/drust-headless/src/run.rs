@@ -18,11 +18,6 @@ use crate::session_store;
 use crate::stream::{StreamHooks, TurnEvent};
 use crate::telemetry::TelemetryHooks;
 
-/// The persona the loop gets when the caller did not supply a system prompt.
-const DEFAULT_PERSONA: &str = "你是 DeepRusting，一个用 Rust 写的编码 agent。\
-你可以读文件、改文件、列目录、跑命令。\
-先看清事实再动手；改完要验证；不确定就说不确定。";
-
 /// What one headless turn produced.
 #[derive(Debug, Clone)]
 pub struct TurnOutcome {
@@ -233,39 +228,29 @@ fn open_writer(config: &HeadlessConfig, session: Option<&str>) -> Result<Session
     }
 }
 
-/// Assemble the fallback system prompt: persona, local time, working directory,
-/// then every `AGENTS.md` found from the working directory upwards.
-fn default_system() -> String {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let now = drust_core::now_ms();
-    let tz = crate::tz::local_offset_minutes();
-    let context = drust_prompt::PromptContext {
-        cwd: &cwd,
-        now: drust_prompt::TimeParts::from_unix_ms(now, tz),
-        persona: Some(DEFAULT_PERSONA),
-        extra: &[],
-    };
-    drust_prompt::PromptBuilder::new()
-        .with_context(&context)
-        .discover_instructions(&cwd)
-        .render()
-}
-
+/// 装配一次 turn 需要的整套 agent。
+///
+/// 除 provider 的构造与 `AgentLoop` 的 `with_*` 落位之外，工具集合、MCP、
+/// 子 agent、沙箱、审批与提示词全部由 `drust_runtime::assemble` 的插件装配；
+/// 这里只负责把运行时结果按 `AgentLoop` 要求的顺序摆好，不再做任何能力决策。
 async fn build_agent(
     config: &HeadlessConfig,
     session_id: &str,
     observer: Option<Arc<dyn RunHooks>>,
 ) -> Result<AgentLoop> {
-    let mut tools = base_tools(config)?;
     let provider = Arc::new(config.provider()?);
     let model = config.default_model().to_string();
+    let provider_name = provider.name().to_string();
     let provider_dyn: Arc<dyn LlmProvider> = provider.clone();
-    extend_tools(config, session_id, &provider_dyn, &model, &mut tools).await?;
+    let runtime_config = config.runtime_config(provider_dyn, session_id);
+    let runtime = drust_runtime::assemble(&runtime_config)
+        .await
+        .map_err(runtime_error)?;
     let telemetry: Arc<dyn RunHooks> = Arc::new(TelemetryHooks::new(
         OutputHooks::new(config.mode),
         &config.data_dir,
         session_id,
-        provider.name().to_string(),
+        provider_name,
         model.clone(),
     ));
     let mut sinks: Vec<Arc<dyn RunHooks>> = vec![telemetry];
@@ -273,101 +258,40 @@ async fn build_agent(
         sinks.push(observer);
     }
     let hooks: Arc<dyn RunHooks> = Arc::new(FanoutHooks::new(sinks));
-    let system = config.system.clone().or_else(|| Some(default_system()));
-    let mut agent = AgentLoop::new(provider, model, tools)
-        .with_system(system)
+    let mut agent = AgentLoop::new(runtime.provider, model, runtime.tools)
+        .with_system(runtime.system)
         .with_limits(config.limits)
-        .with_hooks(hooks);
-    if let Some(policy) = config.compaction {
+        .with_hooks(hooks)
+        .with_turn_context(runtime.turn_context.unwrap_or_default())
+        .with_approval(runtime.approval)
+        .with_prune_policy(runtime.prune);
+    if let Some(policy) = runtime.compaction {
         agent = agent.with_compaction(policy);
     }
-    if config.auto_title {
-        agent = agent.with_auto_title(drust_agent::TitlePolicy::default());
+    if let Some(title) = runtime.auto_title {
+        agent = agent.with_auto_title(title);
     }
-    agent = agent.with_approval(config.approval_policy());
-    if let Some(sandbox) = build_sandbox(&config.sandbox)? {
+    if let Some(sandbox) = runtime.sandbox {
         agent = agent.with_sandbox(sandbox);
+    }
+    if let Some(asker) = runtime.asker {
+        agent = agent.with_question_asker(asker);
     }
     Ok(agent)
 }
 
-/// Build the OS sandbox, unless the mode is fully permissive.
-///
-/// Full access keeps the unconfined spawn path, so the default behaves exactly
-/// as it did before sandboxing existed.
-fn build_sandbox(
-    mode: &drust_sandbox::SandboxMode,
-) -> Result<Option<Arc<dyn drust_sandbox::Sandbox>>> {
-    if matches!(mode, drust_sandbox::SandboxMode::DangerFullAccess) {
-        return Ok(None);
+/// 把运行时错误映射回 headless 的错误分类，让调用方看到的错误类别保持不变。
+fn runtime_error(error: drust_runtime::RuntimeError) -> HeadlessError {
+    use drust_runtime::RuntimeError;
+    match error {
+        RuntimeError::Preset(message) => HeadlessError::Preset(message),
+        RuntimeError::Mcp(message) => HeadlessError::Mcp(message),
+        RuntimeError::Tools(error) => HeadlessError::Tools(error),
+        RuntimeError::Io(error) => HeadlessError::Io(error),
+        RuntimeError::Sandbox(message) => HeadlessError::BadUsage(format!("sandbox: {message}")),
+        RuntimeError::InvalidSessionId(id) => HeadlessError::InvalidSessionId(id),
+        other => HeadlessError::BadUsage(format!("runtime: {other}")),
     }
-    let sandbox = drust_sandbox_windows::WindowsSandbox::new(mode.clone())
-        .map_err(|err| HeadlessError::BadUsage(format!("sandbox: {err}")))?;
-    Ok(Some(Arc::new(sandbox)))
-}
-
-/// The base registry: a preset's tools, or the built-in four.
-///
-/// Loading the preset is the first thing a run does that can fail, so a typo in
-/// `--preset` is reported as a preset error rather than as a missing API key.
-fn base_tools(config: &HeadlessConfig) -> Result<drust_tools::Registry> {
-    match &config.preset {
-        Some(name) => Ok(drust_presets::load(Some(&config.data_dir), name)
-            .map_err(|err| HeadlessError::Preset(err.to_string()))?
-            .tools()),
-        None => Ok(drust_tools_builtin::builtin_registry()?),
-    }
-}
-
-/// Add MCP servers and the subagent tool on top of a base registry.
-///
-/// The subagent tool is registered last and receives a snapshot of the registry
-/// taken before it existed, so a subagent can use every ordinary tool but can
-/// never spawn another subagent.
-async fn extend_tools(
-    config: &HeadlessConfig,
-    session_id: &str,
-    provider: &Arc<dyn LlmProvider>,
-    model: &str,
-    tools: &mut drust_tools::Registry,
-) -> Result<()> {
-    if config.mcp {
-        let path = config.data_dir.join("mcp.toml");
-        if path.exists() {
-            let text = std::fs::read_to_string(&path)?;
-            let settings = drust_mcp::McpSettings::parse(&text)
-                .map_err(|err| HeadlessError::Mcp(format!("{}: {err}", path.display())))?;
-            drust_mcp::connect_all(&settings, tools)
-                .await
-                .map_err(|err| HeadlessError::Mcp(format!("{}: {err}", path.display())))?;
-        }
-    }
-    if config.subagents {
-        let parent = SessionId::parse(session_id)
-            .map_err(|_| HeadlessError::InvalidSessionId(session_id.to_string()))?;
-        let mut host = drust_team::SubagentHost::new(
-            provider.clone(),
-            model.to_string(),
-            tools.clone(),
-            config.sessions_dir(),
-        )
-        .with_max_depth(2)
-        // A child must be confined and gated exactly like its parent;
-        // otherwise a sandboxed turn could escape through delegation.
-        .with_approval(config.approval_policy());
-        if let Some(sandbox) = build_sandbox(&config.sandbox)? {
-            host = host.with_sandbox(sandbox);
-        }
-        let host = Arc::new(host);
-        let info = drust_team::ParentInfo {
-            session_id: parent,
-            depth: 0,
-            cwd: std::env::current_dir()?,
-        };
-        tools.register(host.tool(info.clone()))?;
-        tools.register(host.team_tool(info))?;
-    }
-    Ok(())
 }
 
 fn outcome(writer: &SessionWriter, result: drust_agent::RunResult) -> TurnOutcome {

@@ -1,6 +1,7 @@
 //! The event payloads. `type` is the tag, `data` the payload object.
 
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 
 use drust_core::{CallId, Message, MessageId};
 
@@ -99,6 +100,18 @@ pub enum ApprovalOutcome {
     /// Nobody answered.
     Cancelled,
     /// No approver is configured.
+    Unavailable,
+}
+
+/// Who a question's answer came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionAnsweredBy {
+    /// A human answered.
+    User,
+    /// The question timed out before anyone answered.
+    Timeout,
+    /// No answerer was available at all.
     Unavailable,
 }
 
@@ -288,6 +301,88 @@ pub struct ApprovalDecidedData {
     pub approval_id: String,
     /// What was decided.
     pub outcome: ApprovalOutcome,
+}
+
+/// Payload of `question.requested`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionRequestedData {
+    /// Question id an answer will reference.
+    pub question_id: String,
+    /// The question shown to the user; must not be empty.
+    #[serde(deserialize_with = "deserialize_question")]
+    pub question: String,
+    /// Options a user may pick from; empty means free-form only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    /// Whether a free-form answer is accepted in addition to the options.
+    #[serde(default = "allow_custom_by_default")]
+    pub allow_custom: bool,
+    /// Call that asked the question, when a tool asked it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<CallId>,
+}
+
+/// Payload of `question.answered`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionAnsweredData {
+    /// Question id from the request.
+    pub question_id: String,
+    /// The chosen option or free-form answer; absent when nobody answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    /// Who produced the answer, or why there is none.
+    pub by: QuestionAnsweredBy,
+}
+
+/// Reject an empty question at the deserialization boundary.
+fn deserialize_question<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let question = String::deserialize(deserializer)?;
+    if question.is_empty() {
+        return Err(serde::de::Error::custom("question must not be empty"));
+    }
+    Ok(question)
+}
+
+/// `allow_custom` defaults to true: an option list is a hint, not a cage.
+fn allow_custom_by_default() -> bool {
+    true
+}
+
+/// Prefix shared by every question id.
+const QUESTION_ID_PREFIX: &str = "qst_";
+
+/// Generate a fresh `qst_<16hex>` question id.
+pub fn new_question_id() -> String {
+    // Hash a random uuid instead of using it raw so the id has the same
+    // 8-byte shape as every other hex id in the session schema.
+    let digest = sha2::Sha256::digest(uuid::Uuid::new_v4().as_bytes());
+    format!("{}{}", QUESTION_ID_PREFIX, hex::encode(&digest[..8]))
+}
+
+/// The deterministic question id for one tool call.
+///
+/// Derived, not random, for the same reason `approval_id_for` is: replaying the
+/// same log twice must produce the same ids, so a retried or replayed call
+/// deduplicates against its own earlier question.
+pub fn question_id_for(call: &CallId) -> String {
+    let digest = sha2::Sha256::digest(call.as_str().as_bytes());
+    format!("{}{}", QUESTION_ID_PREFIX, hex::encode(&digest[..8]))
+}
+
+/// True when `value` is `qst_` followed by exactly 16 lowercase hex digits.
+pub fn is_question_id(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix(QUESTION_ID_PREFIX) else {
+        return false;
+    };
+    rest.len() == 16
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Payload of `message.replaced`.
@@ -527,6 +622,12 @@ pub enum EventKind {
     /// Approval was decided.
     #[serde(rename = "approval.decided")]
     ApprovalDecided(ApprovalDecidedData),
+    /// A question was asked of the user.
+    #[serde(rename = "question.requested")]
+    QuestionRequested(QuestionRequestedData),
+    /// A question was answered, or nobody could answer it.
+    #[serde(rename = "question.answered")]
+    QuestionAnswered(QuestionAnsweredData),
     /// The active model changed.
     #[serde(rename = "model.selected")]
     ModelSelected(ModelSelectedData),
@@ -593,6 +694,8 @@ impl EventKind {
             EventKind::ToolResult(_) => "tool.result",
             EventKind::ApprovalRequested(_) => "approval.requested",
             EventKind::ApprovalDecided(_) => "approval.decided",
+            EventKind::QuestionRequested(_) => "question.requested",
+            EventKind::QuestionAnswered(_) => "question.answered",
             EventKind::ModelSelected(_) => "model.selected",
             EventKind::CwdChanged(_) => "workspace.cwd_changed",
             EventKind::MessageReplaced(_) => "message.replaced",
@@ -642,7 +745,9 @@ impl EventKind {
             | EventKind::DeliverablePresented(_)
             | EventKind::TaskState(_)
             | EventKind::TaskHandoff(_)
-            | EventKind::TaskHandoffResult(_) => Correlation::Free,
+            | EventKind::TaskHandoffResult(_)
+            | EventKind::QuestionRequested(_)
+            | EventKind::QuestionAnswered(_) => Correlation::Free,
         }
     }
 
@@ -795,5 +900,108 @@ mod tests {
             .correlation(),
             Correlation::Free
         );
+    }
+
+    #[test]
+    fn question_events_round_trip_through_the_wire() {
+        let call = CallId::new();
+        let requested = EventKind::QuestionRequested(QuestionRequestedData {
+            question_id: "qst_0123456789abcdef".to_string(),
+            question: "Which branch should I use?".to_string(),
+            options: vec!["main".to_string(), "release".to_string()],
+            allow_custom: false,
+            tool_call_id: Some(call),
+        });
+        let json = serde_json::to_string(&requested).unwrap();
+        assert!(json.contains(r#""type":"question.requested""#), "{json}");
+        let back: EventKind = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, requested);
+        assert_eq!(requested.name(), "question.requested");
+        assert_eq!(requested.correlation(), Correlation::Free);
+
+        let answered = EventKind::QuestionAnswered(QuestionAnsweredData {
+            question_id: "qst_0123456789abcdef".to_string(),
+            answer: Some("main".to_string()),
+            by: QuestionAnsweredBy::User,
+        });
+        let json = serde_json::to_string(&answered).unwrap();
+        assert!(json.contains(r#""type":"question.answered""#), "{json}");
+        assert!(json.contains(r#""by":"user""#), "{json}");
+        let back: EventKind = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, answered);
+        assert_eq!(answered.name(), "question.answered");
+        assert_eq!(answered.correlation(), Correlation::Free);
+
+        for (by, wire) in [
+            (QuestionAnsweredBy::Timeout, "timeout"),
+            (QuestionAnsweredBy::Unavailable, "unavailable"),
+        ] {
+            let event = EventKind::QuestionAnswered(QuestionAnsweredData {
+                question_id: "qst_0123456789abcdef".to_string(),
+                answer: None,
+                by,
+            });
+            let json = serde_json::to_string(&event).unwrap();
+            assert!(json.contains(&format!(r#""by":"{wire}""#)), "{json}");
+            // An absent answer is omitted rather than written as null.
+            assert!(!json.contains(r#""answer""#), "{json}");
+        }
+    }
+
+    #[test]
+    fn question_request_defaults_options_and_allow_custom() {
+        let json = r#"{"type":"question.requested","data":{"question_id":"qst_0123456789abcdef","question":"Deploy?"}}"#;
+        let EventKind::QuestionRequested(data) = serde_json::from_str::<EventKind>(json).unwrap()
+        else {
+            panic!("expected question.requested");
+        };
+        assert!(data.options.is_empty());
+        assert!(data.allow_custom);
+        assert_eq!(data.tool_call_id, None);
+    }
+
+    #[test]
+    fn empty_question_is_rejected() {
+        let json = r#"{"type":"question.requested","data":{"question_id":"qst_0123456789abcdef","question":""}}"#;
+        assert!(serde_json::from_str::<EventKind>(json).is_err());
+    }
+
+    #[test]
+    fn question_request_omits_empty_options() {
+        let event = EventKind::QuestionRequested(QuestionRequestedData {
+            question_id: "qst_0123456789abcdef".to_string(),
+            question: "Deploy?".to_string(),
+            options: Vec::new(),
+            allow_custom: true,
+            tool_call_id: None,
+        });
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(!json.contains("options"), "{json}");
+        assert!(!json.contains("tool_call_id"), "{json}");
+        assert!(json.contains(r#""allow_custom":true"#), "{json}");
+    }
+
+    #[test]
+    fn question_answer_rejects_unknown_by() {
+        let json = r#"{"type":"question.answered","data":{"question_id":"qst_0123456789abcdef","answer":"yes","by":"robot"}}"#;
+        assert!(serde_json::from_str::<EventKind>(json).is_err());
+    }
+
+    #[test]
+    fn question_ids_are_well_formed_and_stable() {
+        let generated = new_question_id();
+        assert!(is_question_id(&generated), "{generated}");
+        assert_eq!(generated.len(), "qst_".len() + 16);
+        assert_ne!(generated, new_question_id());
+
+        let call = CallId::new();
+        let derived = question_id_for(&call);
+        assert!(is_question_id(&derived), "{derived}");
+        assert_eq!(derived, question_id_for(&call));
+
+        assert!(!is_question_id("qst_0123456789ABCDEF"));
+        assert!(!is_question_id("apv_0123456789abcdef"));
+        assert!(!is_question_id("qst_0123456789abcde"));
+        assert!(!is_question_id(""));
     }
 }

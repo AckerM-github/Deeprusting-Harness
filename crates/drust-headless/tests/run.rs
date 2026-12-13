@@ -102,9 +102,11 @@ fn config(root: &Path, base_url: &str) -> HeadlessConfig {
         auto_title: false,
         approval: drust_headless::ApprovalMode::Allow,
         subagents: true,
+        async_agents: false,
         mcp: true,
         preset: None,
         approver: None,
+        asker: None,
         sandbox: drust_headless::SandboxMode::DangerFullAccess,
     }
 }

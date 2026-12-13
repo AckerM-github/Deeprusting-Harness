@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
-use drust_core::{now_ms, Message, MessageId, MessageSource, Role};
+use drust_core::{now_ms, Message, MessageId, MessageSource, Part, Role};
 use drust_llm::{LlmError, LlmProvider, ModelRequest};
 
 use crate::error::{AgentError, Result};
@@ -61,6 +61,90 @@ impl CompactionPolicy {
     pub fn is_disabled(&self) -> bool {
         self.threshold_tokens == 0
     }
+}
+
+/// 何时、以及如何裁剪过长的工具结果。
+///
+/// 工具输出往往一次就是几万字符，而一次请求真正用到的通常只是开头（错误、
+/// 文件头）和结尾（汇总、退出码）。裁剪保留这两头、把中间替换成一段标记，
+/// 在不做任何模型调用、不丢关键事实的前提下省下大量 token；原文仍留在会话
+/// 日志里，模型需要时可以按标记里的提示去查。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // 接线由 runner 侧完成；在本文件单独交付时先豁免，接线后可删除。
+pub struct PrunePolicy {
+    /// 正文超过这个字符数（按 Unicode 字符计，不是字节）的工具结果才会被裁剪。
+    /// 置零表示关闭裁剪。
+    pub threshold_chars: usize,
+    /// 裁剪后保留的原文头部字符数。
+    pub head_chars: usize,
+    /// 裁剪后保留的原文尾部字符数。
+    pub tail_chars: usize,
+}
+
+impl Default for PrunePolicy {
+    fn default() -> Self {
+        // 与 DSH 的 tool-result-pruner 一致的保守取值：只有真正超长的输出才剪。
+        Self {
+            threshold_chars: 8192,
+            head_chars: 4096,
+            tail_chars: 1024,
+        }
+    }
+}
+
+/// 裁剪处插入的固定标记，`removed` 是被剪掉的字符数。
+#[allow(dead_code)] // 见 `PrunePolicy` 上的说明：随 `prune_tool_results` 一起接线后即被使用。
+fn prune_marker(removed: usize) -> String {
+    format!(
+        "\n\n…[pruned {removed} chars of tool output; the full text is in the session log]…\n\n"
+    )
+}
+
+/// 就地裁剪过长的工具结果，返回被裁剪的消息数。
+///
+/// 只处理 `role == Role::Tool` 的消息，且正文（所有 [`Part::Text`] 按顺序拼接）
+/// 的字符数必须超过 `policy.threshold_chars`；字符按 Unicode 标量值计数，
+/// 所以中文不会被当成三个字节。裁剪后消息保留正文开头 `head_chars` 个字符、
+/// 一段固定标记、以及结尾 `tail_chars` 个字符；原本分散的多个文本 part 先
+/// 拼成一整段再裁，写回为单个 [`Part::Text`]。消息的其它字段（id、角色、
+/// 时间、`tool_call_id`、`is_error`、`source`）原样保留。
+///
+/// 含有 [`Part::Image`] 的工具结果整条跳过，避免多模态附件失去引用；正文总长
+/// 不超过 `head_chars + tail_chars` 时同样跳过，因为此时没有任何字符真的会被
+/// 剪掉。`threshold_chars == 0` 表示关闭，函数直接返回 0。整个过程只动内存里
+/// 的字符串，确定性、不读时钟、不做 I/O。
+#[allow(clippy::ptr_arg, dead_code)] // 调用方直接把会话消息表递进来就地改；保持 `&mut Vec<Message>` 便于接线，接线后本行可删。
+pub fn prune_tool_results(messages: &mut Vec<Message>, policy: &PrunePolicy) -> usize {
+    if policy.threshold_chars == 0 {
+        return 0;
+    }
+    let keep = policy.head_chars.saturating_add(policy.tail_chars);
+    let mut pruned = 0;
+    for message in messages.iter_mut() {
+        if message.role != Role::Tool {
+            continue;
+        }
+        // 多模态结果整条跳过：写回单个 Text part 会把图片一起丢掉。
+        if message
+            .content
+            .iter()
+            .any(|part| matches!(part, Part::Image { .. }))
+        {
+            continue;
+        }
+        let text = message.text();
+        let total = text.chars().count();
+        if total <= policy.threshold_chars || total <= keep {
+            continue;
+        }
+        let removed = total - keep;
+        let head: String = text.chars().take(policy.head_chars).collect();
+        let tail: String = text.chars().skip(total - policy.tail_chars).collect();
+        let marker = prune_marker(removed);
+        message.content = vec![Part::text(format!("{head}{marker}{tail}"))];
+        pruned += 1;
+    }
+    pruned
 }
 
 /// Rough token estimate for a message list: four characters per token, 256
@@ -592,5 +676,164 @@ mod tests {
         assert_eq!(select_range_by_budget(&[], &budget), None);
         assert_eq!(select_range_by_budget(&users(1), &budget), None);
         assert_eq!(select_range_by_budget(&users(1), &policy()), None);
+    }
+
+    fn tool_message(text: &str) -> Message {
+        let call = drust_core::CallId::new();
+        Message::tool_result(call.as_str(), text, false, 1_700_000_000_000)
+    }
+
+    fn prune_policy(threshold_chars: usize, head_chars: usize, tail_chars: usize) -> PrunePolicy {
+        PrunePolicy {
+            threshold_chars,
+            head_chars,
+            tail_chars,
+        }
+    }
+
+    #[test]
+    fn default_prune_policy_keeps_generous_sizes() {
+        let policy = PrunePolicy::default();
+        assert_eq!(policy.threshold_chars, 8192);
+        assert_eq!(policy.head_chars, 4096);
+        assert_eq!(policy.tail_chars, 1024);
+    }
+
+    #[test]
+    fn a_short_tool_result_is_left_alone() {
+        // "hello" 恰好 5 个字符：没有超过阈值，不剪。
+        let policy = prune_policy(5, 2, 2);
+        let mut messages = vec![tool_message("hello")];
+        let before = messages.clone();
+        assert_eq!(prune_tool_results(&mut messages, &policy), 0);
+        assert_eq!(messages, before);
+    }
+
+    #[test]
+    fn an_oversized_tool_result_keeps_its_head_and_tail() {
+        let policy = prune_policy(100, 40, 10);
+        // 200 个 ASCII 字符：留头 40、留尾 10，中间 150 个被剪掉。
+        let original = "abcdefghij".repeat(20);
+        let mut messages = vec![tool_message(&original)];
+        let before = messages[0].clone();
+        assert_eq!(prune_tool_results(&mut messages, &policy), 1);
+
+        let message = &messages[0];
+        assert_eq!(message.content.len(), 1);
+        let text = message.text();
+        let marker =
+            "\n\n…[pruned 150 chars of tool output; the full text is in the session log]…\n\n";
+        assert_eq!(
+            text,
+            format!("{}{marker}{}", &original[..40], &original[190..])
+        );
+        assert_eq!(text.chars().count(), 40 + 10 + marker.chars().count());
+        assert!(text.contains("…[pruned 150 chars of tool output"));
+
+        // 除正文外的字段都不动。
+        assert_eq!(message.id, before.id);
+        assert_eq!(message.role, Role::Tool);
+        assert_eq!(message.created_at, before.created_at);
+        assert_eq!(message.tool_call_id, before.tool_call_id);
+        assert_eq!(message.is_error, before.is_error);
+        assert_eq!(message.source, before.source);
+    }
+
+    #[test]
+    fn multiple_text_parts_are_merged_and_pruned_as_one() {
+        let policy = prune_policy(10, 4, 4);
+        let call = drust_core::CallId::new();
+        let mut message = Message::tool_result(call.as_str(), "x", true, 42);
+        message.content = vec![
+            Part::text("aaaaa"),
+            Part::text("bbbbb"),
+            Part::text("ccccc"),
+        ];
+        let mut messages = vec![message];
+        assert_eq!(prune_tool_results(&mut messages, &policy), 1);
+
+        let message = &messages[0];
+        assert_eq!(message.content.len(), 1);
+        assert!(matches!(message.content[0], Part::Text { .. }));
+        // 15 个字符拼成一体：留头 4 个 "aaaa"、尾 4 个 "cccc"，剪掉 7 个。
+        assert_eq!(
+            message.text(),
+            "aaaa\n\n…[pruned 7 chars of tool output; the full text is in the session log]…\n\ncccc"
+        );
+        // 非正文字段保持不变。
+        assert!(message.is_error);
+        assert_eq!(message.tool_call_id.as_deref(), Some(call.as_str()));
+        assert_eq!(message.source, MessageSource::tool(call.as_str()));
+    }
+
+    #[test]
+    fn a_tool_result_with_an_image_is_never_pruned() {
+        let policy = prune_policy(10, 4, 4);
+        let call = drust_core::CallId::new();
+        let mut message = Message::tool_result(call.as_str(), "x".repeat(100), false, 0);
+        message.content.push(Part::Image {
+            attachment: "sha256:00".to_string(),
+            media_type: drust_core::MediaType::Png,
+        });
+        let before = message.clone();
+        let mut messages = vec![message];
+        assert_eq!(prune_tool_results(&mut messages, &policy), 0);
+        assert_eq!(messages[0], before);
+    }
+
+    #[test]
+    fn a_zero_threshold_disables_pruning() {
+        let mut messages = vec![tool_message(&"x".repeat(1_000))];
+        let before = messages.clone();
+        let policy = PrunePolicy {
+            threshold_chars: 0,
+            ..PrunePolicy::default()
+        };
+        assert_eq!(prune_tool_results(&mut messages, &policy), 0);
+        assert_eq!(messages, before);
+    }
+
+    #[test]
+    fn pruning_counts_unicode_characters_not_bytes() {
+        let policy = prune_policy(100, 10, 5);
+        // 100 个汉字 = 100 字符 / 300 字节：按字符计恰好等于阈值，不剪。
+        let at_threshold = "中".repeat(100);
+        let mut messages = vec![tool_message(&at_threshold)];
+        assert_eq!(prune_tool_results(&mut messages, &policy), 0);
+        assert_eq!(messages[0].text(), at_threshold);
+
+        // 200 个汉字超过阈值：剪掉 200 - 10 - 5 = 185 个字符。
+        let mut messages = vec![tool_message(&"中".repeat(200))];
+        assert_eq!(prune_tool_results(&mut messages, &policy), 1);
+        let text = messages[0].text();
+        let marker =
+            "\n\n…[pruned 185 chars of tool output; the full text is in the session log]…\n\n";
+        assert_eq!(
+            text,
+            format!("{}{marker}{}", "中".repeat(10), "中".repeat(5))
+        );
+        assert_eq!(text.chars().count(), 10 + 5 + marker.chars().count());
+        // 剪枝后正文只剩 15 个汉字（每字 3 字节），字节数远大于字符数：按字符计数。
+        assert_eq!(text.len(), marker.len() + 15 * "中".len());
+    }
+
+    #[test]
+    fn the_return_value_counts_pruned_messages() {
+        let policy = prune_policy(8, 2, 2);
+        let mut messages = vec![
+            tool_message("short"),                                  // 5 字符：不动
+            tool_message(&"x".repeat(30)),                          // 剪掉 26 个字符
+            Message::user("y".repeat(300), 0, MessageSource::User), // 非 tool：不动
+            tool_message(&"z".repeat(30)),                          // 剪掉 26 个字符
+        ];
+        assert_eq!(prune_tool_results(&mut messages, &policy), 2);
+        assert_eq!(messages[0].text(), "short");
+        assert_eq!(messages[2].text(), "y".repeat(300));
+        assert!(messages[1]
+            .text()
+            .contains("…[pruned 26 chars of tool output"));
+        assert!(messages[3]
+            .text()
+            .contains("…[pruned 26 chars of tool output"));
     }
 }

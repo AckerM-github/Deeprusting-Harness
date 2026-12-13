@@ -161,6 +161,21 @@ export interface ApprovalRequestPayload {
   reason?: string | null;
 }
 
+/** agent 通过 ask_user_question 提的一个问题。 */
+export interface QuestionAsked {
+  questionId: string;
+  question: string;
+  options: string[];
+  allowCustom: boolean;
+}
+
+/** 窗口对问题的回答；dismissed 表示用户跳过。 */
+export interface QuestionAnswerPayload {
+  questionId: string;
+  answer?: string;
+  dismissed?: boolean;
+}
+
 export type TurnReason =
   | { kind: "completed" }
   | { kind: "aborted"; by?: string; message?: string }
@@ -220,6 +235,8 @@ export interface Bridge {
   sessionSearch(query: string, limit?: number): Promise<SearchResults>;
   decideApproval(approvalId: string, allowed: boolean): Promise<boolean>;
   onApprovalRequested(handler: (payload: ApprovalRequestPayload) => void): Promise<() => void>;
+  questionAnswer(payload: QuestionAnswerPayload): Promise<boolean>;
+  onQuestionAsked(handler: (question: QuestionAsked) => void): Promise<() => void>;
   windowControl(action: "minimize" | "toggle-maximize" | "close"): Promise<boolean>;
   windowIsMaximized(): Promise<boolean>;
   windowStartDrag(): Promise<void>;

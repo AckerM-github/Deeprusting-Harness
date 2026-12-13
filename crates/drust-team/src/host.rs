@@ -5,12 +5,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use drust_agent::{AgentLoop, ApprovalPolicy, RunHooks};
+use drust_agent::{AgentLoop, ApprovalPolicy, RunHooks, RunResult};
 use drust_core::{now_ms, SessionId};
 use drust_llm::LlmProvider;
 use drust_sandbox::Sandbox;
-use drust_session::{Origin, SessionHeader, SessionWriter};
+use drust_session::{Origin, RunStatus, SessionHeader, SessionWriter};
 use drust_tools::{Registry, Tool};
+use tokio::sync::mpsc;
 
 use crate::{ParentInfo, Result, SubagentOutcome, SubagentSpec, SubagentTool, TeamError};
 
@@ -19,6 +20,14 @@ const SUBAGENT_PRESET: &str = "standard";
 
 /// Maximum delegation depth used when the caller does not override it.
 const DEFAULT_MAX_DEPTH: u32 = 2;
+
+/// How long a child that was handed an inbox keeps waiting for a follow-up
+/// message after a completed turn.
+///
+/// The grace period is short on purpose: a child that nobody talks to must
+/// still reach its terminal state promptly, while a caller that sends a
+/// message right after spawning still lands in the child's next turn.
+const FOLLOW_UP_GRACE: Duration = Duration::from_millis(50);
 
 /// Everything children share: a provider, a default model, a tool set, and the
 /// directory their session logs are created in.
@@ -116,6 +125,20 @@ impl SubagentHost {
         self.spawn_inner(parent, spec, cancel).await.1
     }
 
+    /// Refuse a child before it touches the filesystem when the delegation
+    /// tree is already at its configured maximum depth.
+    ///
+    /// The asynchronous runtime calls this before allocating a session id, so
+    /// a refused spawn cannot leave an empty log or a registry row behind.
+    pub(crate) fn ensure_depth(&self, parent: &ParentInfo) -> Result<()> {
+        if parent.depth >= self.max_depth {
+            return Err(TeamError::DepthExceeded {
+                max: self.max_depth,
+            });
+        }
+        Ok(())
+    }
+
     /// Like [`SubagentHost::spawn`], but stop the child once `cancel` flips.
     pub(crate) async fn spawn_cancellable(
         &self,
@@ -138,6 +161,29 @@ impl SubagentHost {
         self.spawn_inner(parent, spec, None).await
     }
 
+    /// Launch a child the caller already named and registered.
+    ///
+    /// The asynchronous runtime owns the session id, the cancel flag, and the
+    /// message inbox, so it can list and address the child before this future
+    /// even starts. The log is created here; a flag that flipped before the
+    /// first turn refuses the launch with [`TeamError::Cancelled`].
+    pub(crate) async fn spawn_interactive(
+        &self,
+        session_id: SessionId,
+        parent: &ParentInfo,
+        spec: SubagentSpec,
+        cancel: Arc<AtomicBool>,
+        inbox: mpsc::Receiver<String>,
+    ) -> Result<SubagentOutcome> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(TeamError::Cancelled);
+        }
+        self.prepare_sessions_dir()?;
+        let writer = self.open_session(session_id, parent)?;
+        self.run_turns(writer, spec, Some(cancel), Some(inbox))
+            .await
+    }
+
     /// The shared body of `run` and `spawn`, with an optional cancel flag.
     async fn spawn_inner(
         &self,
@@ -147,13 +193,8 @@ impl SubagentHost {
     ) -> (Option<SessionId>, Result<SubagentOutcome>) {
         // Refuse before touching the filesystem: exceeding the depth limit
         // must not leave a session behind.
-        if parent.depth >= self.max_depth {
-            return (
-                None,
-                Err(TeamError::DepthExceeded {
-                    max: self.max_depth,
-                }),
-            );
+        if let Err(err) = self.ensure_depth(parent) {
+            return (None, Err(err));
         }
         // A cancelled parent must not create a child session either.
         if let Some(flag) = &cancel {
@@ -161,17 +202,28 @@ impl SubagentHost {
                 return (None, Err(TeamError::Cancelled));
             }
         }
-        if let Err(err) = std::fs::create_dir_all(&self.sessions_dir) {
-            return (None, Err(TeamError::Io(err)));
+        if let Err(err) = self.prepare_sessions_dir() {
+            return (None, Err(err));
         }
 
-        let SubagentSpec {
-            prompt,
-            system,
-            model,
-            limits,
-        } = spec;
         let session_id = SessionId::new();
+        let writer = match self.open_session(session_id.clone(), parent) {
+            Ok(writer) => writer,
+            Err(err) => return (None, Err(err)),
+        };
+        match self.run_turns(writer, spec, cancel, None).await {
+            Ok(outcome) => (Some(outcome.session_id.clone()), Ok(outcome)),
+            Err(err) => (Some(session_id), Err(err)),
+        }
+    }
+
+    /// Make sure the shared sessions directory exists.
+    fn prepare_sessions_dir(&self) -> Result<()> {
+        std::fs::create_dir_all(&self.sessions_dir).map_err(TeamError::Io)
+    }
+
+    /// Create the child session log for a session id the caller picked.
+    fn open_session(&self, session_id: SessionId, parent: &ParentInfo) -> Result<SessionWriter> {
         let header = SessionHeader::child(
             session_id.clone(),
             now_ms(),
@@ -181,17 +233,37 @@ impl SubagentHost {
             Origin::Subagent,
             parent.depth + 1,
         );
-        let mut writer = match SessionWriter::create(&self.sessions_dir, header) {
-            Ok(writer) => writer,
-            Err(err) => return (None, Err(TeamError::Session(err))),
-        };
+        let writer =
+            SessionWriter::create(&self.sessions_dir, header).map_err(TeamError::Session)?;
         tracing::debug!(
             session = %session_id,
             parent = %parent.session_id,
             depth = parent.depth + 1,
             "spawned subagent session"
         );
+        Ok(writer)
+    }
 
+    /// Drive one child session through its turns.
+    ///
+    /// A child with an inbox keeps running while messages arrive; each message
+    /// becomes a new user turn in the same log. A child without one stops
+    /// after the first turn, which is exactly the blocking behaviour the
+    /// `subagent` and `team` tools rely on.
+    async fn run_turns(
+        &self,
+        mut writer: SessionWriter,
+        spec: SubagentSpec,
+        cancel: Option<Arc<AtomicBool>>,
+        mut inbox: Option<mpsc::Receiver<String>>,
+    ) -> Result<SubagentOutcome> {
+        let session_id = writer.session_id().clone();
+        let SubagentSpec {
+            prompt,
+            system,
+            model,
+            limits,
+        } = spec;
         let model = model.unwrap_or_else(|| self.model.clone());
         let mut agent = AgentLoop::new(self.provider.clone(), model, self.tools.clone())
             .with_system(system)
@@ -207,39 +279,116 @@ impl SubagentHost {
         }
 
         let child_cancel = agent.cancel_handle();
-        let run = match &cancel {
-            None => agent.run(&mut writer, &prompt).await,
-            Some(flag) => {
-                let future = agent.run(&mut writer, &prompt);
-                tokio::pin!(future);
-                loop {
-                    tokio::select! {
-                        result = &mut future => break result,
-                        () = tokio::time::sleep(Duration::from_millis(100)) => {
-                            if flag.load(Ordering::SeqCst) {
-                                child_cancel.store(true, Ordering::SeqCst);
-                            }
-                        }
+        let mut prompt = prompt;
+        let mut steps = 0u32;
+        let mut tool_calls = 0u32;
+        let mut input_tokens = 0u64;
+        let mut output_tokens = 0u64;
+        let mut last: Option<RunResult> = None;
+        loop {
+            // Never start another turn for a child that was already stopped.
+            if let Some(flag) = &cancel {
+                if flag.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+            let run =
+                Self::run_child_turn(&agent, &mut writer, &prompt, &child_cancel, cancel.as_ref())
+                    .await?;
+            steps = steps.saturating_add(run.steps);
+            tool_calls = tool_calls.saturating_add(run.tool_calls);
+            input_tokens = input_tokens.saturating_add(run.usage.input_tokens);
+            output_tokens = output_tokens.saturating_add(run.usage.output_tokens);
+            let completed = run.status == RunStatus::Completed;
+            last = Some(run);
+            if !completed {
+                break;
+            }
+            let Some(receiver) = inbox.as_mut() else {
+                break;
+            };
+            match Self::next_message(receiver, cancel.as_ref()).await {
+                Some(message) => prompt = message,
+                None => break,
+            }
+        }
+
+        let Some(last) = last else {
+            // Cancelled before the first turn started: no run happened at all.
+            return Err(TeamError::Cancelled);
+        };
+        // A completed last turn still reads as cancelled when the caller
+        // stopped the child while it was waiting for the next message.
+        let stopped = cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst));
+        let status = if stopped && last.status == RunStatus::Completed {
+            RunStatus::Cancelled
+        } else {
+            last.status
+        };
+        Ok(SubagentOutcome {
+            session_id,
+            run_id: last.run_id,
+            status,
+            text: last.final_text,
+            steps,
+            tool_calls,
+            input_tokens,
+            output_tokens,
+        })
+    }
+
+    /// Run one turn of `agent`, stopping it once the parent turn is cancelled.
+    ///
+    /// The child gets its own cancel handle, so it stops the same way a user
+    /// stop does; the caller's flag is polled every 100 ms.
+    async fn run_child_turn(
+        agent: &AgentLoop,
+        writer: &mut SessionWriter,
+        prompt: &str,
+        child_cancel: &Arc<AtomicBool>,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> drust_agent::Result<RunResult> {
+        let Some(flag) = cancel else {
+            return agent.run(writer, prompt).await;
+        };
+        let future = agent.run(writer, prompt);
+        tokio::pin!(future);
+        loop {
+            tokio::select! {
+                result = &mut future => return result,
+                () = tokio::time::sleep(Duration::from_millis(100)) => {
+                    if flag.load(Ordering::SeqCst) {
+                        child_cancel.store(true, Ordering::SeqCst);
                     }
                 }
             }
-        };
+        }
+    }
 
-        match run {
-            Ok(result) => (
-                Some(session_id.clone()),
-                Ok(SubagentOutcome {
-                    session_id,
-                    run_id: result.run_id,
-                    status: result.status,
-                    text: result.final_text,
-                    steps: result.steps,
-                    tool_calls: result.tool_calls,
-                    input_tokens: result.usage.input_tokens,
-                    output_tokens: result.usage.output_tokens,
-                }),
-            ),
-            Err(err) => (Some(session_id), Err(TeamError::Agent(err))),
+    /// Wait briefly for a follow-up message, returning `None` when none
+    /// arrives or the child is asked to stop.
+    async fn next_message(
+        receiver: &mut mpsc::Receiver<String>,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Option<String> {
+        let deadline = tokio::time::Instant::now() + FOLLOW_UP_GRACE;
+        loop {
+            if let Some(flag) = cancel {
+                if flag.load(Ordering::SeqCst) {
+                    return None;
+                }
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let wait = (deadline - now).min(Duration::from_millis(20));
+            tokio::select! {
+                message = receiver.recv() => return message,
+                () = tokio::time::sleep(wait) => {}
+            }
         }
     }
 }

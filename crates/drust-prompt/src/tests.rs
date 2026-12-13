@@ -256,7 +256,7 @@ fn civil_from_days_matches_epoch_and_weekday() {
 }
 
 #[test]
-fn with_context_builds_persona_environment_and_extra() {
+fn with_context_builds_only_stable_sections() {
     let extra = vec![
         "补充一".to_string(),
         "   ".to_string(),
@@ -272,17 +272,102 @@ fn with_context_builds_persona_environment_and_extra() {
     let rendered = PromptBuilder::new().with_context(&ctx).render();
     assert!(rendered.contains("## 角色定位"));
     assert!(rendered.contains("你是 Drust"));
-    assert!(rendered.contains("## 工作环境"));
-    assert!(rendered.contains("现在是 2026-12-02 22:30（周三）"));
-    assert!(rendered.contains("工作目录 C:\\work\\demo"));
     assert!(rendered.contains("## 补充说明"));
     assert!(rendered.contains("补充一\n\n补充二"));
+    // 工作目录与本地时间属于易变上下文，不能再进系统提示。
+    assert!(!rendered.contains("工作环境"), "不应有环境段: {rendered}");
+    assert!(!rendered.contains("2026-12-02"), "不应含时间: {rendered}");
+    assert!(
+        !rendered.contains("C:\\work\\demo"),
+        "不应含工作目录: {rendered}"
+    );
 
     let persona = rendered.find("角色定位").expect("persona");
-    let environment = rendered.find("工作环境").expect("environment");
     let extra_at = rendered.find("补充说明").expect("extra");
+    assert!(persona < extra_at, "unexpected order: {rendered}");
+}
+
+#[test]
+fn with_context_without_persona_or_extra_renders_empty() {
+    let ctx = PromptContext {
+        cwd: Path::new("C:\\work\\demo"),
+        now: TimeParts::from_unix_ms(0, 0),
+        persona: None,
+        extra: &[],
+    };
+    assert_eq!(PromptBuilder::new().with_context(&ctx).render(), "");
+}
+
+#[test]
+fn render_is_byte_stable_and_excludes_volatile_context() {
+    let extra = vec!["请用中文回答".to_string()];
+    let ctx = PromptContext {
+        cwd: Path::new("C:\\work\\demo"),
+        now: TimeParts::from_unix_ms(1_796_221_800_000, 480),
+        persona: Some("你是 Drust"),
+        extra: &extra,
+    };
+    let builder = PromptBuilder::new().with_context(&ctx);
+    let first = builder.render();
+    let second = builder.render();
+    assert_eq!(
+        first, second,
+        "render 必须逐字节稳定: {first:?} vs {second:?}"
+    );
+    assert!(!first.contains("2026"), "渲染结果不应包含年份: {first}");
     assert!(
-        persona < environment && environment < extra_at,
-        "unexpected order: {rendered}"
+        !first.contains("C:\\work\\demo"),
+        "渲染结果不应包含工作目录: {first}"
+    );
+    assert!(!first.contains("现在"), "渲染结果不应包含时间: {first}");
+}
+
+#[test]
+fn runtime_context_renders_fixed_format() {
+    let extra = vec!["第一条".to_string(), "  ".to_string(), "第二条".to_string()];
+    let ctx = RuntimeContext {
+        cwd: "D:\\Code\\deeprusting",
+        now: TimeParts::from_unix_ms(1_796_221_800_000, 480),
+        extra: &extra,
+    };
+    assert_eq!(
+        render_runtime_context(&ctx),
+        concat!(
+            "Current working directory: D:\\Code\\deeprusting\n",
+            "Local time: 2026-12-02 22:30 (周三)\n",
+            "- 第一条\n",
+            "- 第二条",
+        )
+    );
+}
+
+#[test]
+fn runtime_context_without_extra_has_no_list_lines() {
+    let ctx = RuntimeContext {
+        cwd: "C:\\work\\demo",
+        now: TimeParts::from_unix_ms(0, 0),
+        extra: &[],
+    };
+    assert_eq!(
+        render_runtime_context(&ctx),
+        "Current working directory: C:\\work\\demo\nLocal time: 1970-01-01 00:00 (周四)"
+    );
+}
+
+#[test]
+fn runtime_context_reflects_different_times() {
+    let early = RuntimeContext {
+        cwd: "C:\\work\\demo",
+        now: TimeParts::from_unix_ms(0, 0),
+        extra: &[],
+    };
+    let late = RuntimeContext {
+        cwd: "C:\\work\\demo",
+        now: TimeParts::from_unix_ms(3_600_000, 0),
+        extra: &[],
+    };
+    assert_ne!(
+        render_runtime_context(&early),
+        render_runtime_context(&late)
     );
 }

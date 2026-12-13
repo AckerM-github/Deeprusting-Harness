@@ -25,6 +25,13 @@ pub enum TeamError {
     /// The parent turn was cancelled, so the child was stopped too.
     #[error("the subagent was cancelled together with its parent turn")]
     Cancelled,
+    /// The runtime was asked about a name it does not know, or about a
+    /// child that already reached a terminal state.
+    #[error("no running subagent named {name}")]
+    UnknownAgent {
+        /// The name the caller used.
+        name: String,
+    },
 }
 
 /// Shorthand for delegation results.

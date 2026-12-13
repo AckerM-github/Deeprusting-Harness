@@ -21,7 +21,8 @@ pub(crate) fn register(registry: &mut Registry) {
         .register(Deliverables)
         .register(Session)
         .register(Goal)
-        .register(PlanMode);
+        .register(PlanMode)
+        .register(Questions);
 }
 
 /// The rendered message transcript.
@@ -304,6 +305,48 @@ impl Projection for PlanMode {
         to_json(&Document {
             mode,
             planning: mode == Some("plan"),
+        })
+    }
+}
+
+/// The questions still waiting for an answer.
+pub(crate) struct Questions;
+
+impl Projection for Questions {
+    fn key(&self) -> &'static str {
+        "questions"
+    }
+
+    fn project(&self, view: &SessionView) -> Value {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Question<'a> {
+            question_id: &'a str,
+            question: &'a str,
+            options: &'a [String],
+            allow_custom: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            tool_call_id: Option<&'a str>,
+        }
+
+        #[derive(Serialize)]
+        struct Document<'a> {
+            pending: Vec<Question<'a>>,
+        }
+
+        to_json(&Document {
+            pending: view
+                .state
+                .pending_questions
+                .iter()
+                .map(|question| Question {
+                    question_id: question.question_id.as_str(),
+                    question: question.question.as_str(),
+                    options: question.options.as_slice(),
+                    allow_custom: question.allow_custom,
+                    tool_call_id: question.tool_call_id.as_deref(),
+                })
+                .collect(),
         })
     }
 }

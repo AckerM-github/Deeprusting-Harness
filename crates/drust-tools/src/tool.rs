@@ -157,6 +157,16 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// Whether this call is a question to the user rather than an action.
+    ///
+    /// The loop resolves these itself: it writes `question.requested`, waits for
+    /// an answer, and writes `question.answered` before recording the tool
+    /// result. A tool that returns true here is never executed, so it must not
+    /// have side effects.
+    fn asks_user(&self) -> bool {
+        false
+    }
+
     /// Run the call. The loop records whatever comes back as a tool result.
     async fn call(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome>;
 }

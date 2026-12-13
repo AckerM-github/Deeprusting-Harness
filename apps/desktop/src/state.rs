@@ -5,10 +5,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use drust_agent::Approver;
+use drust_agent::{Approver, QuestionAsker};
 use drust_headless::{CancelToken, CompactionPolicy, HeadlessConfig, OutputMode};
 
 use crate::approval::TauriApprover;
+use crate::question::{Reply, TauriAsker};
 use crate::settings::Settings;
 
 /// Everything a command needs, held for the life of the window.
@@ -19,6 +20,7 @@ pub struct AppState {
     cancel: Mutex<CancelToken>,
     running: AtomicBool,
     approver: Mutex<Option<Arc<TauriApprover>>>,
+    asker: Mutex<Option<Arc<TauriAsker>>>,
 }
 
 impl AppState {
@@ -26,7 +28,7 @@ impl AppState {
     pub fn new() -> Result<Self, String> {
         let data_dir = drust_headless::data_dir().map_err(|err| err.to_string())?;
         let settings = Settings::load(&data_dir);
-        let config = build_config(&data_dir, &settings, None);
+        let config = build_config(&data_dir, &settings, None, None);
         Ok(Self {
             data_dir,
             settings: Mutex::new(settings),
@@ -34,6 +36,7 @@ impl AppState {
             cancel: Mutex::new(CancelToken::new()),
             running: AtomicBool::new(false),
             approver: Mutex::new(None),
+            asker: Mutex::new(None),
         })
     }
 
@@ -65,7 +68,7 @@ impl AppState {
     /// Replace the settings, persist them, and rebuild the configuration.
     pub fn update_settings(&self, settings: Settings) -> Result<(), String> {
         settings.save(&self.data_dir)?;
-        let config = build_config(&self.data_dir, &settings, self.approver());
+        let config = build_config(&self.data_dir, &settings, self.approver(), self.asker());
         if let Ok(mut slot) = self.config.lock() {
             *slot = config;
         }
@@ -86,7 +89,7 @@ impl AppState {
             *slot = Some(approver);
         }
         let settings = self.settings();
-        let config = build_config(&self.data_dir, &settings, Some(attached));
+        let config = build_config(&self.data_dir, &settings, Some(attached), self.asker());
         if let Ok(mut slot) = self.config.lock() {
             *slot = config;
         }
@@ -100,6 +103,29 @@ impl AppState {
             .and_then(|slot| slot.as_ref().map(|approver| approver.clone() as Arc<dyn Approver>))
     }
 
+    /// 挂上窗口提问器，并按它重建配置。
+    ///
+    /// 与 set_approver 同理：只在 Tauri setup 里调用一次，配置和真实能力必须同步。
+    pub fn set_asker(&self, asker: Arc<TauriAsker>) {
+        let attached: Arc<dyn QuestionAsker> = asker.clone();
+        if let Ok(mut slot) = self.asker.lock() {
+            *slot = Some(asker);
+        }
+        let settings = self.settings();
+        let config = build_config(&self.data_dir, &settings, self.approver(), Some(attached));
+        if let Ok(mut slot) = self.config.lock() {
+            *slot = config;
+        }
+    }
+
+    /// 窗口提问器，挂上之后才有。
+    fn asker(&self) -> Option<Arc<dyn QuestionAsker>> {
+        self.asker
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|asker| asker.clone() as Arc<dyn QuestionAsker>))
+    }
+
     /// Resolve one pending confirmation. Returns whether the id was waiting.
     pub fn decide_approval(&self, approval_id: &str, allowed: bool) -> bool {
         let approver = self
@@ -109,6 +135,15 @@ impl AppState {
             .and_then(|slot| slot.as_ref().cloned());
         match approver {
             Some(approver) => approver.resolve(approval_id, allowed),
+            None => false,
+        }
+    }
+
+    /// 回答一个待处理的提问。返回该 id 是否还在等待。
+    pub fn resolve_question(&self, question_id: &str, reply: Reply) -> bool {
+        let asker = self.asker.lock().ok().and_then(|slot| slot.as_ref().cloned());
+        match asker {
+            Some(asker) => asker.resolve(question_id, reply),
             None => false,
         }
     }
@@ -148,6 +183,7 @@ fn build_config(
     data_dir: &std::path::Path,
     settings: &Settings,
     approver: Option<Arc<dyn Approver>>,
+    asker: Option<Arc<dyn QuestionAsker>>,
 ) -> HeadlessConfig {
     HeadlessConfig {
         data_dir: data_dir.to_path_buf(),
@@ -183,11 +219,18 @@ fn build_config(
             drust_headless::ApprovalMode::Allow
         },
         subagents: true,
+        // The window keeps a process alive across turns, so async delegation is
+        // actually usable here: spawn in one turn, wait/list in the next.
+        async_agents: true,
         mcp: true,
         preset: None,
         approver: if settings.ask_shell { approver } else { None },
-        // The window runs with the user's own permissions, exactly like the
-        // headless default; OS-level confinement is not selectable from the UI.
-        sandbox: drust_headless::SandboxMode::DangerFullAccess,
+        asker,
+        // The window confines tool calls to the workspace by default, so a
+        // prompt-injected command cannot reach the rest of the disk. Reading and
+        // writing inside the current directory keeps working as before.
+        sandbox: drust_headless::SandboxMode::WorkspaceWrite {
+            root: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        },
     }
 }

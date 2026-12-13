@@ -57,9 +57,13 @@ struct Cli {
     /// How tools that want confirmation are treated.
     #[arg(long, global = true, value_enum, default_value_t = Approval::Allow)]
     approval: Approval,
-    /// Do not register the subagent tool.
+    /// Do not register the delegation tools.
     #[arg(long, global = true)]
     no_subagents: bool,
+    /// Delegate asynchronously: spawn_agent / wait_agent / list_agents /
+    /// send_message / interrupt_agent instead of the blocking subagent tool.
+    #[arg(long, global = true)]
+    async_agents: bool,
     /// Do not load <data-dir>/mcp.toml.
     #[arg(long, global = true)]
     no_mcp: bool,
@@ -218,6 +222,7 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
         Approval::Deny => ApprovalMode::Deny,
     };
     config.subagents = !cli.no_subagents;
+    config.async_agents = cli.async_agents;
     config.mcp = !cli.no_mcp;
     config.preset = cli.preset.clone();
     config.sandbox = match cli.sandbox {

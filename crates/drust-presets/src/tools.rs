@@ -5,7 +5,8 @@ use std::sync::Arc;
 use drust_kernel::{Ctx, KernelError, Plugin, Registry as FactoryRegistry, Result as KernelResult};
 use drust_tools::{Result as ToolResult, Tool, ToolContext, ToolOutcome};
 use drust_tools_builtin::{
-    Jobs, ListDir, Memory, Present, ReadFile, Shell, Skill, TodoWrite, WorkingDirectory, WriteFile,
+    AskUserQuestion, EditFile, Jobs, ListDir, Memory, PersistentShell, Present, ReadFile, Shell,
+    Skill, TodoWrite, WorkingDirectory, WriteFile,
 };
 use serde_json::{json, Value};
 
@@ -156,13 +157,18 @@ impl Plugin for ShellTools {
             return Ok(());
         }
         let host = ctx.require::<ToolHost>()?;
-        let tool: Arc<dyn Tool> = Arc::new(Gated::new(Shell, self.require_approval));
-        register(&host, SHELL_PLUGIN_ID, vec![tool])
+        let tools: Vec<Arc<dyn Tool>> = vec![
+            Arc::new(Gated::new(Shell, self.require_approval)),
+            // A persistent interpreter keeps shell state (`$x`, `cd`) across calls;
+            // it declares the same approval requirement because it can run anything.
+            Arc::new(Gated::new(PersistentShell, self.require_approval)),
+        ];
+        register(&host, SHELL_PLUGIN_ID, tools)
     }
 }
 
 /// The agent bookkeeping tool group (`tool-agent`): `todo_write`, `present`,
-/// `working_directory`, `skill`, `memory`.
+/// `working_directory`, `skill`, `memory`, `edit_file`.
 ///
 /// These tools never touch the session log themselves: they return
 /// `ToolEffect` values, and the agent loop turns those into
@@ -213,6 +219,8 @@ impl Plugin for AgentTools {
         }
         let host = ctx.require::<ToolHost>()?;
         let tools = vec![
+            Arc::new(AskUserQuestion) as Arc<dyn Tool>,
+            Arc::new(EditFile) as Arc<dyn Tool>,
             Arc::new(TodoWrite) as Arc<dyn Tool>,
             Arc::new(Present) as Arc<dyn Tool>,
             Arc::new(WorkingDirectory) as Arc<dyn Tool>,

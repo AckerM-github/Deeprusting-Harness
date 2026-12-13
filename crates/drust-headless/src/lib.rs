@@ -14,7 +14,6 @@ mod search;
 mod session_store;
 mod stream;
 mod telemetry;
-mod tz;
 mod view;
 
 pub use config::{ApprovalMode, HeadlessConfig, OutputMode};

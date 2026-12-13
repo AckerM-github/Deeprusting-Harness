@@ -65,14 +65,21 @@ pub struct HeadlessConfig {
     pub auto_title: bool,
     /// How tools that want confirmation are treated.
     pub approval: ApprovalMode,
-    /// Whether the `subagent` tool is registered.
+    /// Whether the delegation tools are registered.
     pub subagents: bool,
+    /// Whether delegation is asynchronous: `spawn_agent` / `wait_agent` /
+    /// `list_agents` / `send_message` / `interrupt_agent` instead of the
+    /// blocking `subagent` tool (needs `subagents`).
+    pub async_agents: bool,
     /// Whether `<data_dir>/mcp.toml` is loaded and its servers connected.
     pub mcp: bool,
     /// Preset to assemble the tool set from; none uses the built-in registry.
     pub preset: Option<String>,
     /// Who answers `ApprovalMode::Ask`. `None` means nobody, which refuses.
     pub approver: Option<Arc<dyn Approver>>,
+    /// Who answers `ask_user_question`. `None` means nobody, so the tool
+    /// fails closed with `question_unavailable`.
+    pub asker: Option<Arc<dyn drust_agent::QuestionAsker>>,
     /// OS-level confinement for every tool call.
     ///
     /// `danger-full-access` (the default) runs exactly as before; the other
@@ -93,9 +100,11 @@ impl std::fmt::Debug for HeadlessConfig {
             .field("auto_title", &self.auto_title)
             .field("approval", &self.approval)
             .field("subagents", &self.subagents)
+            .field("async_agents", &self.async_agents)
             .field("mcp", &self.mcp)
             .field("preset", &self.preset)
             .field("approver", &self.approver.as_ref().map(|_| "<approver>"))
+            .field("asker", &self.asker.as_ref().map(|_| "<asker>"))
             .field("sandbox", &self.sandbox)
             .finish()
     }
@@ -117,9 +126,11 @@ impl HeadlessConfig {
             auto_title: false,
             approval: ApprovalMode::Allow,
             subagents: true,
+            async_agents: false,
             mcp: true,
             preset: None,
             approver: None,
+            asker: None,
             sandbox: SandboxMode::DangerFullAccess,
         })
     }
@@ -173,6 +184,50 @@ impl HeadlessConfig {
                 approver: self.approver.clone().unwrap_or_else(|| Arc::new(DenyAll)),
                 timeout: Some(APPROVAL_TIMEOUT),
             },
+        }
+    }
+
+    /// Who answers questions, when the embedder provides a UI for them.
+    pub fn question_asker(&self) -> Option<Arc<dyn drust_agent::QuestionAsker>> {
+        self.asker.clone()
+    }
+
+    /// 把 headless 配置映射成运行时配置，交给 `drust_runtime::assemble` 装配。
+    ///
+    /// 这里只做字段搬运与命名空间转换；工具集合、MCP、子 agent、沙箱与提示词
+    /// 全部由 drust-runtime 的插件决定，headless 不再重复这些决策。
+    pub fn runtime_config(
+        &self,
+        provider: Arc<dyn drust_llm::LlmProvider>,
+        session_id: &str,
+    ) -> drust_runtime::RuntimeConfig {
+        drust_runtime::RuntimeConfig {
+            data_dir: self.data_dir.clone(),
+            sessions_dir: Some(self.sessions_dir()),
+            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            model: self.model.clone(),
+            base_url: self.base_url.clone(),
+            api_key: self.api_key.clone(),
+            system: self.system.clone(),
+            preset: self.preset.clone(),
+            sandbox: self.sandbox.clone(),
+            approval: match self.approval {
+                ApprovalMode::Allow => drust_runtime::ApprovalMode::Allow,
+                ApprovalMode::Deny => drust_runtime::ApprovalMode::Deny,
+                ApprovalMode::Ask => drust_runtime::ApprovalMode::Ask,
+            },
+            approver: self.approver.clone(),
+            approval_timeout: Some(APPROVAL_TIMEOUT),
+            asker: self.asker.clone(),
+            subagents: self.subagents,
+            async_agents: self.async_agents,
+            mcp: self.mcp,
+            compaction: self.compaction,
+            prune: drust_agent::PrunePolicy::default(),
+            auto_title: self.auto_title.then(drust_agent::TitlePolicy::default),
+            turn_context: None,
+            provider: Some(provider),
+            session_id: Some(session_id.to_string()),
         }
     }
 

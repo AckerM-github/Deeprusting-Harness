@@ -786,6 +786,15 @@ export function createMockBridge(): Bridge {
       return Promise.resolve(() => {});
     },
 
+    /* 浏览器预览没有 agent 提问：回答永远报「没有待处理问题」。 */
+    questionAnswer(): Promise<boolean> {
+      return Promise.resolve(true);
+    },
+
+    onQuestionAsked(): Promise<() => void> {
+      return Promise.resolve(() => {});
+    },
+
     sessionDelete(sessionId: string): Promise<boolean> {
       const index = store.sessions.findIndex((session) => session.id === sessionId);
       if (index < 0) return Promise.reject(new Error("unknown session"));

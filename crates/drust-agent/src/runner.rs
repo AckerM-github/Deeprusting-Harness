@@ -24,9 +24,10 @@ use drust_session::event::{
 use drust_session::{
     fold, read_session, AbortBy, ApprovalDecidedData, ApprovalOutcome, ApprovalRecord,
     ApprovalRequestedData, AssistantMessageData, Budgets, Empty, Event, EventIds, EventKind,
-    FinishReason, MessageData, RunCheckpointData, RunFinishedData, RunStartedData, RunStatus,
-    SessionHeader, SessionView, SessionWriter, ToolCallData, ToolCallRecord, ToolCallStatus,
-    ToolResultData, TurnEndedData, TurnReason,
+    FinishReason, MessageData, QuestionAnsweredBy, QuestionAnsweredData, QuestionRequestedData,
+    RunCheckpointData, RunFinishedData, RunStartedData, RunStatus, SessionHeader, SessionView,
+    SessionWriter, ToolCallData, ToolCallRecord, ToolCallStatus, ToolResultData, TurnEndedData,
+    TurnReason,
 };
 use drust_tools::{Registry, ToolContext, ToolEffect, ToolOutcome};
 
@@ -38,6 +39,7 @@ use crate::error::{AgentError, Result};
 use crate::executor::{NativeExecutor, ToolExecutor, ToolRun};
 use crate::hooks::{notify, NoopHooks, RunHooks};
 use crate::idempotency::idempotency_key;
+use crate::question::{QuestionAnswer, QuestionAsker, QuestionRequest};
 use crate::title::{normalize_title, TitlePolicy};
 
 /// What one run produced.
@@ -79,12 +81,18 @@ pub struct AgentLoop {
     temperature: Option<f32>,
     max_tokens_per_call: Option<u32>,
     compaction: CompactionPolicy,
+    /// How oversized tool results are shortened before a model call.
+    prune: compact::PrunePolicy,
     auto_title: Option<TitlePolicy>,
     cancel: Arc<AtomicBool>,
     /// How this loop runs tool calls; None means the built-in executor.
     executor: Option<Arc<dyn ToolExecutor>>,
     /// OS-level confinement handed to every tool call.
     sandbox: Option<Arc<dyn drust_sandbox::Sandbox>>,
+    /// Volatile per-turn environment, sent with the newest user message only.
+    turn_context: Option<String>,
+    /// Who can answer `ask_user_question`; None means nobody can.
+    question_asker: Option<Arc<dyn QuestionAsker>>,
 }
 
 impl AgentLoop {
@@ -101,10 +109,13 @@ impl AgentLoop {
             temperature: None,
             max_tokens_per_call: None,
             compaction: CompactionPolicy::default(),
+            prune: compact::PrunePolicy::default(),
             auto_title: None,
             cancel: Arc::new(AtomicBool::new(false)),
             executor: None,
             sandbox: None,
+            turn_context: None,
+            question_asker: None,
         }
     }
 
@@ -184,6 +195,15 @@ impl AgentLoop {
         self
     }
 
+    /// Set how oversized tool results are shortened before a call.
+    ///
+    /// Pruning is a request-only rewrite: the log keeps the full text, and the
+    /// model sees the head and tail of a result that no longer fits.
+    pub fn with_prune_policy(mut self, policy: compact::PrunePolicy) -> Self {
+        self.prune = policy;
+        self
+    }
+
     /// Name a new session automatically once its first run finishes.
     ///
     /// The title costs one extra model call on that run and lands as a
@@ -197,6 +217,23 @@ impl AgentLoop {
     /// A handle another task can flip to stop the run.
     pub fn cancel_handle(&self) -> Arc<AtomicBool> {
         self.cancel.clone()
+    }
+
+    /// Attach volatile environment (cwd, local time) to the next run.
+    ///
+    /// The text is sent with the newest user message of every step and is never
+    /// written to the log, so the system prompt stays cacheable.
+    pub fn with_turn_context(mut self, context: impl Into<String>) -> Self {
+        self.turn_context = Some(context.into());
+        self
+    }
+
+    /// Set who answers questions asked through `ask_user_question`.
+    ///
+    /// Without an asker every question fails closed with `question_unavailable`.
+    pub fn with_question_asker(mut self, asker: Arc<dyn QuestionAsker>) -> Self {
+        self.question_asker = Some(asker);
+        self
     }
 
     /// Ask the run to stop at the next safe boundary.
@@ -508,9 +545,28 @@ impl AgentLoop {
                 )),
             )?);
 
-            let mut plan = context::plan(&view, &self.tools, self.system.as_deref());
+            let mut plan = context::plan(
+                &view,
+                &self.tools,
+                self.system.as_deref(),
+                self.turn_context.as_deref(),
+            );
             // Once the request would be too large, replace the oldest stretch of
             // the transcript with a summary and rebuild the plan from the log.
+            if !compaction_suspended && plan.estimated_tokens > self.compaction.threshold_tokens {
+                // Cheap first: shorten the tool results the model has already
+                // read past. The log keeps them whole, so nothing is lost and
+                // this costs no model call. Only if the request is still too
+                // large does a summarising compaction run.
+                let pruned = compact::prune_tool_results(&mut plan.messages, &self.prune);
+                if pruned > 0 {
+                    plan.estimated_tokens = context::estimate_tokens(
+                        &plan.messages,
+                        &self.tools.specs(),
+                        self.system.as_deref(),
+                    );
+                }
+            }
             if !compaction_suspended
                 && plan.estimated_tokens > self.compaction.threshold_tokens
                 && compact::select_range_by_budget(&plan.messages, &self.compaction).is_some()
@@ -519,7 +575,12 @@ impl AgentLoop {
                 match self.compact(writer, &mut state, &view, ids).await {
                     Ok(Some(_)) => {
                         view = fold(header, &state.events);
-                        plan = context::plan(&view, &self.tools, self.system.as_deref());
+                        plan = context::plan(
+                            &view,
+                            &self.tools,
+                            self.system.as_deref(),
+                            self.turn_context.as_deref(),
+                        );
                     }
                     Ok(None) => compaction_suspended = true,
                     Err(err) => break failure(err),
@@ -665,6 +726,24 @@ impl AgentLoop {
             let mut outcomes: Vec<Option<ToolRun>> = vec![None; calls.len()];
             let mut runnable: Vec<usize> = Vec::new();
             for (index, (call_id, call)) in calls.iter().enumerate() {
+                // Questions are answered before the approval gate: asking a
+                // human is not a side effect. The wait happens here, while the
+                // call is still pending, so the log records both halves of it.
+                if self.tools.asks_user(&call.name) {
+                    let ids = state.step_ids(&step_id);
+                    outcomes[index] = Some(
+                        resolve_question(
+                            writer,
+                            &mut state,
+                            ids,
+                            self.question_asker.as_ref(),
+                            call_id,
+                            call,
+                        )
+                        .await?,
+                    );
+                    continue;
+                }
                 let parsed: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
                 if !self.tools.requires_approval(&call.name, &parsed) {
                     runnable.push(index);
@@ -1135,6 +1214,106 @@ fn approval_failure(message: &str, code: &str) -> ToolRun {
         error_code: Some(code.to_string()),
         duration_ms: 0,
     }
+}
+
+/// Resolve one `ask_user_question` call: request, wait, answer, result.
+///
+/// The tool is never executed. Both question events land before the tool result
+/// so a crash between them leaves a question the fold still reports as pending,
+/// and a resumed run sees the missing result through the usual repair path.
+async fn resolve_question(
+    writer: &mut SessionWriter,
+    state: &mut TurnState,
+    ids: EventIds,
+    asker: Option<&Arc<dyn QuestionAsker>>,
+    call_id: &CallId,
+    call: &ToolCall,
+) -> Result<ToolRun> {
+    let started = Instant::now();
+    let parsed: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+    let question = parsed
+        .get("question")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if question.is_empty() {
+        return Ok(ToolRun {
+            outcome: ToolOutcome::error("ask_user_question needs a non-empty question"),
+            error_code: Some("invalid_arguments".to_string()),
+            duration_ms: 0,
+        });
+    }
+    let options: Vec<String> = parsed
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let allow_custom = parsed
+        .get("allow_custom")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let question_id = drust_session::question_id_for(call_id);
+    state.events.push(writer.append(
+        ids.clone(),
+        EventKind::QuestionRequested(QuestionRequestedData {
+            question_id: question_id.clone(),
+            question: question.clone(),
+            options: options.clone(),
+            allow_custom,
+            tool_call_id: Some(call_id.clone()),
+        }),
+    )?);
+    let request = QuestionRequest {
+        question_id: question_id.clone(),
+        question,
+        options,
+        allow_custom,
+    };
+    let answer = match asker {
+        Some(asker) => asker.ask(&request).await,
+        None => QuestionAnswer::Unavailable,
+    };
+    let by = match &answer {
+        QuestionAnswer::Answered(_) | QuestionAnswer::Dismissed => QuestionAnsweredBy::User,
+        QuestionAnswer::TimedOut => QuestionAnsweredBy::Timeout,
+        QuestionAnswer::Unavailable => QuestionAnsweredBy::Unavailable,
+    };
+    state.events.push(writer.append(
+        ids,
+        EventKind::QuestionAnswered(QuestionAnsweredData {
+            question_id,
+            answer: answer.text(),
+            by,
+        }),
+    )?);
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let (outcome, error_code) = match answer {
+        QuestionAnswer::Answered(text) => (ToolOutcome::ok(text), None),
+        QuestionAnswer::Dismissed => (
+            ToolOutcome::error("the user dismissed the question without answering"),
+            Some("question_dismissed"),
+        ),
+        QuestionAnswer::TimedOut => (
+            ToolOutcome::error("the question timed out before anyone answered"),
+            Some("question_timeout"),
+        ),
+        QuestionAnswer::Unavailable => (
+            ToolOutcome::error("no user is available to answer this question"),
+            Some("question_unavailable"),
+        ),
+    };
+    Ok(ToolRun {
+        outcome,
+        error_code: error_code.map(str::to_string),
+        duration_ms,
+    })
 }
 
 /// Everything one turn accumulates while it runs.

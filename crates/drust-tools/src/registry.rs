@@ -97,6 +97,14 @@ impl Registry {
             .unwrap_or(false)
     }
 
+    /// Whether this tool only asks the user a question.
+    pub fn asks_user(&self, name: &str) -> bool {
+        self.tools
+            .get(name)
+            .map(|tool| tool.asks_user())
+            .unwrap_or(false)
+    }
+
     /// Run one call.
     pub async fn call(&self, name: &str, args: Value, ctx: &ToolContext) -> Result<ToolOutcome> {
         let tool = self

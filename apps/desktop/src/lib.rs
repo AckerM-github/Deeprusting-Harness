@@ -6,6 +6,7 @@
 
 mod approval;
 mod commands;
+mod question;
 mod settings;
 mod state;
 
@@ -30,10 +31,14 @@ pub fn run() {
             // Attaching it rebuilds the config so Ask mode has its authority.
             let approver = std::sync::Arc::new(approval::TauriApprover::new(app.handle().clone()));
             app.state::<AppState>().set_approver(approver);
+            // 提问器同样需要窗口句柄；挂上之后 ask_user_question 才有回答的人。
+            let asker = std::sync::Arc::new(question::TauriAsker::new(app.handle().clone()));
+            app.state::<AppState>().set_asker(asker);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::approval_decide,
+            commands::question_answer,
             commands::settings_get,
             commands::settings_set,
             commands::session_list,

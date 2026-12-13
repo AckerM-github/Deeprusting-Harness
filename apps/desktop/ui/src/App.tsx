@@ -4,6 +4,8 @@ import { estimateTokens, initialState, reduce } from "./store";
 import type {
   ApprovalRequestPayload,
   ErrorBar,
+  QuestionAnswerPayload,
+  QuestionAsked,
   SessionLoad,
   SessionSummary,
   SettingsPatch,
@@ -19,6 +21,7 @@ import { ErrorBar as ErrorBarView } from "./components/ErrorBar";
 import { Flow } from "./components/transcript/Flow";
 import { Hero } from "./components/Hero";
 import { Inspector } from "./components/Inspector";
+import { QuestionDialog } from "./components/QuestionDialog";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { Sidebar } from "./components/Sidebar";
 import { Statusbar } from "./components/Statusbar";
@@ -94,6 +97,7 @@ export default function App() {
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorVisible, setInspectorVisible] = useState(false);
   const [approval, setApproval] = useState<ApprovalRequestPayload | null>(null);
+  const [question, setQuestion] = useState<QuestionAsked | null>(null);
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -102,6 +106,7 @@ export default function App() {
   const searchTimerRef = useRef<number>(0);
   const approvalQueueRef = useRef<ApprovalRequestPayload[]>([]);
   const approvalRef = useRef<ApprovalRequestPayload | null>(null);
+  const questionRef = useRef<QuestionAsked | null>(null);
   const bootedRef = useRef(false);
 
   const showToast = useCallback((message: string, tone: "info" | "warn" | "error" = "info") => {
@@ -324,6 +329,35 @@ export default function App() {
     [bridge, showNextApproval, showToast],
   );
 
+  /* ----------------------------------------------------------- question -- */
+
+  const handleQuestionAsked = useCallback((payload: QuestionAsked) => {
+    if (!payload || !payload.questionId) return;
+    /* agent 一次只提问一个，新问题直接替换掉还没回答的旧问题。 */
+    questionRef.current = payload;
+    setQuestion(payload);
+  }, []);
+
+  const resolveQuestion = useCallback(
+    (answer: string | null) => {
+      const request = questionRef.current;
+      questionRef.current = null;
+      setQuestion(null);
+      if (!request) return;
+      const payload: QuestionAnswerPayload =
+        answer === null
+          ? { questionId: request.questionId, dismissed: true }
+          : { questionId: request.questionId, answer };
+      bridge
+        .questionAnswer(payload)
+        .then((found) => {
+          if (!found) showToast("提问已超时，已按跳过处理", "warn");
+        })
+        .catch((err: unknown) => showToast("回答失败：" + messageOf(err), "error"));
+    },
+    [bridge, showToast],
+  );
+
   /* ------------------------------------------------------------ actions -- */
 
   const confirmDelete = useCallback((sessionId: string, title: string | null) => {
@@ -517,7 +551,7 @@ export default function App() {
         }
       }
       if (event.key !== "Escape") return;
-      if (settingsOpen || confirm.open || approval) return;
+      if (settingsOpen || confirm.open || approval || question) return;
       if (stateRef.current.renaming) {
         event.preventDefault();
         dispatch({ type: "ui/rename", id: null });
@@ -537,7 +571,7 @@ export default function App() {
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [abortTurn, approval, clearSearch, confirm.open, newSession, settingsOpen, toggleInspector, toggleSidebar]);
+  }, [abortTurn, approval, clearSearch, confirm.open, newSession, question, settingsOpen, toggleInspector, toggleSidebar]);
 
   /* --------------------------------------------------------------- boot -- */
 
@@ -561,14 +595,20 @@ export default function App() {
       window.addEventListener("resize", onResize);
     }
 
-    let unlisten: (() => void) | null = null;
+    let unlistenApproval: (() => void) | null = null;
+    let unlistenQuestion: (() => void) | null = null;
     let disposed = false;
 
     const boot = async () => {
       try {
-        unlisten = await bridge.onApprovalRequested(handleApprovalRequest);
+        unlistenApproval = await bridge.onApprovalRequested(handleApprovalRequest);
       } catch {
-        unlisten = null;
+        unlistenApproval = null;
+      }
+      try {
+        unlistenQuestion = await bridge.onQuestionAsked(handleQuestionAsked);
+      } catch {
+        unlistenQuestion = null;
       }
       if (disposed) return;
       try {
@@ -598,7 +638,8 @@ export default function App() {
       disposed = true;
       window.clearTimeout(resizeTimer);
       if (bridge.kind !== "mock") window.removeEventListener("resize", onResize);
-      if (unlisten) unlisten();
+      if (unlistenApproval) unlistenApproval();
+      if (unlistenQuestion) unlistenQuestion();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -841,6 +882,12 @@ export default function App() {
           setConfirm((current) => ({ ...current, open: false, onConfirm: null }));
           if (action) action();
         }}
+      />
+
+      <QuestionDialog
+        request={question}
+        onSubmit={(answer) => resolveQuestion(answer)}
+        onDismiss={() => resolveQuestion(null)}
       />
 
       <ApprovalDialog request={approval} onDecide={resolveApproval} />

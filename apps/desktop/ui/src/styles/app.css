@@ -2317,6 +2317,63 @@ html.window-maximized .app {
   color: var(--dr-muted);
 }
 
+/* ------------------------------------------------------------ question -- */
+
+.question-dialog {
+  width: min(520px, calc(100vw - 48px));
+}
+
+.question-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.question-option {
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--dr-border-strong);
+  border-radius: var(--dr-radius-md);
+  background: var(--dr-surface-2);
+  font-size: var(--dr-fs-sm);
+  color: var(--dr-fg);
+  cursor: pointer;
+}
+
+.question-option:hover {
+  background: var(--dr-surface-3);
+}
+
+.question-option:focus-visible {
+  outline: 2px solid var(--dr-accent);
+  outline-offset: 1px;
+}
+
+.question-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 72px;
+  resize: vertical;
+  padding: 8px 10px;
+  border: 1px solid var(--dr-border-strong);
+  border-radius: var(--dr-radius-md);
+  background: var(--dr-bg);
+  font-family: inherit;
+  font-size: var(--dr-fs-sm);
+  line-height: 1.6;
+  color: var(--dr-fg);
+}
+
+.question-input:focus {
+  outline: none;
+  border-color: var(--dr-accent);
+}
+
+.question-hint {
+  font-size: var(--dr-fs-xs);
+  color: var(--dr-muted);
+}
+
 /* ---------------------------------------------------------- task panel -- */
 
 .task-panel {

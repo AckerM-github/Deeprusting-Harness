@@ -1,7 +1,8 @@
 //! 本地时区偏移：让系统提示里的时间是人看到的时间，而不是 UTC。
 //!
 //! Windows 上问 `GetTimeZoneInformation`；其它平台返回 0（UTC），不引入
-//! 额外的时区数据库依赖。
+//! 额外的时区数据库依赖。这段逻辑原先在 `drust-headless` 里，运行时也需要
+//! 它渲染默认提示，因此复制过来（headless 依赖 runtime，不能反向引用）。
 
 /// 本地时间相对 UTC 的偏移，单位为分钟（东八区是 `480`）。
 pub fn local_offset_minutes() -> i32 {

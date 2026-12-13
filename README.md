@@ -49,7 +49,8 @@ drust --mode json run ...           # 每行一个 JSON 事件，便于管道处
 | `--compact-threshold` / `--compact-keep-recent` / `--compact-min-messages` / `--compact-target` | 6000 / 6 / 4 / 0（按阈值一半） | 上下文压缩；阈值 0 关闭 |
 | `--auto-title` | 关 | 第一轮结束后让模型给会话起标题，写成 `session.title` 事件 |
 | `--approval allow` / `deny` | allow | 声明要确认的工具（`shell`）放行还是直接拒 |
-| `--no-subagents` | 开 | 不注册 `subagent` / `team` 工具（委派整体关闭） |
+| `--no-subagents` | 开 | 不注册委派工具（`subagent` / `team` / 异步那组，整体关闭） |
+| `--async-agents` | 关 | 委派改成异步：`spawn_agent` / `wait_agent` / `list_agents` / `send_message` / `interrupt_agent`，`team` 仍保留 |
 | `--no-mcp` | 开 | 不加载 `<data-dir>/mcp.toml` |
 | `--preset standard` / `minimal` | 无（用内置工具表） | 用 bundle 预设决定工具来源；`drust presets` 可列出 |
 | `--sandbox read-only` / `workspace-write` / `danger-full-access` | danger-full-access | 用 OS 级沙箱约束每个工具调用；workspace-write 的根是当前目录 |
@@ -145,13 +146,16 @@ cargo build --offline          # 独立 workspace，不参与根 workspace 的�
 
 - **会话**：JSONL 追加、单写者锁、`fold` 投影、续跑（`--resume`）、标题投影与模型起标题、关键词搜索。
 - **循环**：预算（步数/时长/token/成本）、上下文计划、压缩、并行工具批次、取消。
-- **工具**：十个内置工具——`read_file` / `write_file` / `list_dir` / `shell` /
-  `working_directory` / `skill` / `memory` / `jobs` / `todo_write` / `present`，外加 MCP 服务器与委派工具（`subagent` 单个、`team` 并行多任务）。
+- **工具**：十四个内置工具——`read_file` / `write_file` / `edit_file` / `list_dir` / `shell` /
+  `shell_persistent` / `working_directory` / `skill` / `memory` / `jobs` / `todo_write` / `present` /
+  `ask_user_question`。`shell_persistent` 让同一个解释器跨调用保留 `$x`/`cd`，挂 OS 沙箱时拒绝执行。
+  外加 MCP 服务器与委派工具（`subagent` 单个、`team` 并行多任务）。`ask_user_question` 由循环代答：
+  桌面端弹框问人，没有 UI 的一方一律失败关闭；`edit_file` 只替换命中字节，CRLF 原样保留。
   工具想改状态时返回 `ToolEffect`，由 loop 写成 `todo.written` / `deliverable.presented` / `task.state`
   事件（工具从不自己写日志）。`jobs` 是进程级后台命令表（start/list/output/kill），`skill` 读
   `<cwd>/.drust/skills/*/SKILL.md`，`memory` 读写 `<cwd>/.drust/MEMORY.md`。
 - **界面投影**：`drust-projection` 的注册表把 fold 结果算成
-  `transcript/todos/approvals/deliverables/session/goal/planMode/tasks` 八份文档，
+  `transcript/todos/approvals/deliverables/session/goal/planMode/tasks/questions` 九份文档，
   桌面端直接渲染（输入框上方消费 `todos`/`goal`，检查器消费 `tasks`）。
 - **沙箱**：`--sandbox workspace-write` 用 Windows 受限 token + 合成 workspace SID 真的挡住越界写入，
   `read-only` 连读也按策略拒绝。
@@ -183,9 +187,10 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "D:/work"]
 | `drust-session` | JSONL 读写、事件 schema、`fold` 投影 |
 | `drust-telemetry` | trace 与 usage 落盘（只存 hash/计数） |
 | `drust-llm` / `drust-llm-openai` | provider seam 与 OpenAI 兼容实现（SSE 增量解析） |
-| `drust-tools` / `drust-tools-builtin` | 工具 seam 与十个内置工具（fs / shell / 工作目录 / skill / memory / jobs / todo / present） |
+| `drust-tools` / `drust-tools-builtin` | 工具 seam 与十四个内置工具（fs / shell / 持久 shell / 工作目录 / skill / memory / jobs / todo / present / 提问） |
 | `drust-agent` | turn 循环、预算、上下文计划、续跑、压缩、审批、起标题 |
 | `drust-kernel` | 类型化 DI 与插件装配（bundle / patch） |
+| `drust-runtime` | 运行时装配：provider / tools / policy / prompt 四个插件 + `assemble`，headless 与桌面共用 |
 | `drust-presets` | bundle 预设：内置 TOML + 两层用户补丁 → 工具注册表 |
 | `drust-mcp` | MCP 子进程客户端与工具适配 |
 | `drust-team` | 子代理与团队宿主（独立会话、深度上限、并发上限、继承沙箱/审批、取消传导） |

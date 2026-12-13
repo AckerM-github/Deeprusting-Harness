@@ -325,6 +325,7 @@ dependencies = [
  "drust-presets",
  "drust-projection",
  "drust-prompt",
+ "drust-runtime",
  "drust-sandbox",
  "drust-sandbox-windows",
  "drust-session",
@@ -435,6 +436,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "drust-runtime"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "drust-agent",
+ "drust-core",
+ "drust-kernel",
+ "drust-llm",
+ "drust-mcp",
+ "drust-presets",
+ "drust-prompt",
+ "drust-sandbox",
+ "drust-sandbox-windows",
+ "drust-team",
+ "drust-tools",
+ "drust-tools-builtin",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "drust-sandbox"
 version = "0.1.0"
 dependencies = [
@@ -457,8 +484,10 @@ name = "drust-session"
 version = "0.1.0"
 dependencies = [
  "drust-core",
+ "hex",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "uuid",
 ]

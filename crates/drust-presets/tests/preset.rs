@@ -29,12 +29,15 @@ fn standard_registers_every_builtin_tool() {
     assert_eq!(
         names(&preset.tools()),
         [
+            "ask_user_question",
+            "edit_file",
             "jobs",
             "list_dir",
             "memory",
             "present",
             "read_file",
             "shell",
+            "shell_persistent",
             "skill",
             "todo_write",
             "working_directory",
@@ -55,12 +58,15 @@ fn standard_tool_specs_have_schemas_and_a_stable_order() {
             .map(|spec| spec.name.as_str())
             .collect::<Vec<_>>(),
         [
+            "ask_user_question",
+            "edit_file",
             "jobs",
             "list_dir",
             "memory",
             "present",
             "read_file",
             "shell",
+            "shell_persistent",
             "skill",
             "todo_write",
             "working_directory",
@@ -256,7 +262,13 @@ before = ["tool-fs"]
     assert_eq!(ids, ["tool-shell", "tool-fs"]);
     assert_eq!(
         names(&preset.tools()),
-        ["list_dir", "read_file", "shell", "write_file"]
+        [
+            "list_dir",
+            "read_file",
+            "shell",
+            "shell_persistent",
+            "write_file"
+        ]
     );
 }
 

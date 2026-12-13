@@ -21,6 +21,7 @@ drust-prompt = { path = "../drust-prompt" }
 drust-projection = { path = "../drust-projection" }
 drust-sandbox = { path = "../drust-sandbox" }
 drust-sandbox-windows = { path = "../drust-sandbox-windows" }
+drust-runtime = { path = "../drust-runtime" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

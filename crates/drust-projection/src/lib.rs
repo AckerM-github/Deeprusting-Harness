@@ -82,7 +82,7 @@ impl Registry {
 }
 
 /// A registry with every projection this crate ships: approvals, deliverables,
-/// goal, planMode, session, tasks, todos, and transcript.
+/// goal, planMode, questions, session, tasks, todos, and transcript.
 pub fn builtin() -> Registry {
     let mut registry = Registry::new();
     builtin::register(&mut registry);
@@ -103,7 +103,8 @@ mod tests {
     use super::*;
     use drust_core::{MediaType, Message, MessageSource, Part};
     use drust_session::fold::{
-        Deliverable, PendingApproval, SessionState, TaskHandoff, TaskView, TodoItem,
+        Deliverable, PendingApproval, PendingQuestion, SessionState, TaskHandoff, TaskView,
+        TodoItem,
     };
     use serde_json::json;
 
@@ -195,6 +196,22 @@ mod tests {
                         handoffs: Vec::new(),
                     },
                 ],
+                pending_questions: vec![
+                    PendingQuestion {
+                        question_id: "qst_0123456789abcdef".to_string(),
+                        question: "Which branch should I use?".to_string(),
+                        options: vec!["main".to_string(), "release".to_string()],
+                        allow_custom: false,
+                        tool_call_id: Some(CALL_ID.to_string()),
+                    },
+                    PendingQuestion {
+                        question_id: "qst_fedcba9876543210".to_string(),
+                        question: "Which note should I keep?".to_string(),
+                        options: Vec::new(),
+                        allow_custom: true,
+                        tool_call_id: None,
+                    },
+                ],
                 ..SessionState::default()
             },
             pending_approvals: vec![
@@ -227,6 +244,7 @@ mod tests {
                 "deliverables",
                 "goal",
                 "planMode",
+                "questions",
                 "session",
                 "tasks",
                 "todos",
@@ -261,6 +279,7 @@ mod tests {
                 "deliverables",
                 "goal",
                 "planMode",
+                "questions",
                 "session",
                 "tasks",
                 "todos",
@@ -447,6 +466,31 @@ mod tests {
     }
 
     #[test]
+    fn questions_project_pending_ones_with_camel_case_ids() {
+        let projected = builtin().project("questions", &view()).expect("questions");
+        assert_eq!(
+            projected,
+            json!({
+                "pending": [
+                    {
+                        "questionId": "qst_0123456789abcdef",
+                        "question": "Which branch should I use?",
+                        "options": ["main", "release"],
+                        "allowCustom": false,
+                        "toolCallId": CALL_ID,
+                    },
+                    {
+                        "questionId": "qst_fedcba9876543210",
+                        "question": "Which note should I keep?",
+                        "options": [],
+                        "allowCustom": true,
+                    },
+                ],
+            })
+        );
+    }
+
+    #[test]
     fn deliverables_project_presented_files() {
         let projected = builtin()
             .project("deliverables", &view())
@@ -488,6 +532,7 @@ mod tests {
         assert_eq!(all["approvals"], json!({ "approvals": [] }));
         assert_eq!(all["deliverables"], json!({ "files": [] }));
         assert_eq!(all["tasks"], json!({ "tasks": [] }));
+        assert_eq!(all["questions"], json!({ "pending": [] }));
         assert_eq!(
             all["session"],
             json!({ "title": null, "model": null, "provider": null, "cwd": null, "lastSeq": 0 })
@@ -531,7 +576,7 @@ mod tests {
 
         registry.register(Marker);
 
-        assert_eq!(registry.keys().len(), 8);
+        assert_eq!(registry.keys().len(), 9);
         assert_eq!(
             registry.get("todos").map(|projection| projection.version()),
             Some(2)

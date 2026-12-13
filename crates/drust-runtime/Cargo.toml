@@ -1,0 +1,34 @@
+[package]
+name = "drust-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "把 headless 手写装配改写成「一切皆插件」的 kernel 运行时"
+
+[dependencies]
+drust-agent = { path = "../drust-agent" }
+drust-core = { path = "../drust-core" }
+drust-kernel = { path = "../drust-kernel" }
+drust-llm = { path = "../drust-llm" }
+drust-mcp = { path = "../drust-mcp" }
+drust-presets = { path = "../drust-presets" }
+drust-prompt = { path = "../drust-prompt" }
+drust-sandbox = { path = "../drust-sandbox" }
+drust-sandbox-windows = { path = "../drust-sandbox-windows" }
+drust-team = { path = "../drust-team" }
+drust-tools = { path = "../drust-tools" }
+drust-tools-builtin = { path = "../drust-tools-builtin" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Time"] }
+
+[dev-dependencies]
+async-trait.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

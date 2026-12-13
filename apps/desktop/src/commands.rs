@@ -16,6 +16,7 @@ use tauri::State;
 
 use crate::settings::SettingsView;
 use crate::state::AppState;
+use crate::question::Reply;
 
 /// Longest title a rename accepts, in characters.
 const MAX_TITLE_CHARS: usize = 60;
@@ -83,6 +84,29 @@ pub fn approval_decide(
     let found = state.decide_approval(&approval_id, allowed);
     eprintln!(
         "[drust-desktop] approval_decide {approval_id} allowed={allowed} found={found}"
+    );
+    Ok(found)
+}
+
+/// 回答一个待处理的用户提问。id 不在等待中时返回 false。
+///
+/// 窗口收到 `question-asked` 后必须回答或跳过；超时、重复点击或过期的
+/// 对话框都只是 false，不会凭空产生一个答案。
+#[tauri::command]
+pub fn question_answer(
+    state: State<'_, AppState>,
+    question_id: String,
+    answer: Option<String>,
+    dismissed: bool,
+) -> Result<bool, String> {
+    let reply = if dismissed {
+        Reply::Dismissed
+    } else {
+        Reply::Answered(answer.unwrap_or_default())
+    };
+    let found = state.resolve_question(&question_id, reply);
+    eprintln!(
+        "[drust-desktop] question_answer {question_id} dismissed={dismissed} found={found}"
     );
     Ok(found)
 }

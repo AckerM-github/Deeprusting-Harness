@@ -25,47 +25,21 @@ L1 子代理、L2 MCP、L3 会话搜索——全部落地，实现说明见 `ARC
 `list_sessions` 不再把它们列进侧栏；桌面端检查器与任务面板都有「子代理」一节，点一行
 用 `session_load` 打开那个子会话（`e2e-team.png` / `e2e-team-child.png`）。
 
-## 对齐 DSH 最新版（拍板后按序做）
+## 对齐 DSH 最新版（A1–A8 已清空）
 
-详见 [`docs/ALIGNMENT-LATEST.md`](docs/ALIGNMENT-LATEST.md)。结论是「主干已对齐，只有一条架构欠账 + 五个功能缺口」。
+详见 [`docs/ALIGNMENT-LATEST.md`](docs/ALIGNMENT-LATEST.md)。A1–A8 全部落地，说明见
+`ARCHITECTURE.md` 的 §2.16（提问）、§2.17（剪枝）、§2.18（运行时装配）、§2.19（权限默认）、
+§2.20（异步委派）：
 
-### A1 `edit_file`：精确编辑 · 待做（P0）
-现在只有 `write_file` 整文件覆盖。编码 agent 改一行要重写整篇，费 token 也容易改坏。
-先做 `str_replace` 语义：`{path, old, new, replace_all?}`，`old` 必须唯一（0 次报 not found、多次报 ambiguous 并回显命中上下文），
-成功后返回改动行与附近 3 行。够用后再考虑 Codex 式 patch。
-
-### A2 `ask_user_question`：让 agent 问人 · 待做（P0）
-DSH/Codex 都有；我们只有审批弹框，需求含糊时 agent 只能猜。
-要加 `question.requested` / `question.answered` 事件（`fold` 出 pending questions）、桌面弹框、超时 fail-closed；
-子代理不能直接问人，必须由父轮转问（与 DSH 一致）。
-
-### A3 system prompt 去易变内容 · 待做（P0，性能）
-`run.rs::default_system` 把 cwd 与「现在是 …」拼进系统提示，**每轮都变**，prefix cache 每轮全 miss。
-改成：系统提示只留 persona / 工具约定 / AGENTS.md；cwd、时间、待办摘要作为每轮 user 消息前的 context 块注入。
-
-### A4 工具结果剪枝 · 待做（P0，性能）
-DSH 的 `tool-result-pruner`：阈值 8192 字符，head 4096 / tail 1024，只在压缩触发后、选区间前跑，原文留日志。
-纯本地字符串操作，约 100 行，省 token 不丢事实。
-
-### A5 运行时插件化 · 待做（P0，架构）
-`drust-kernel` 的插件契约 / bundle / effect 都已就绪，但生产路径只有 presets 用它；
-llm / session / tools / hooks / approval / sandbox / prompt / projections 全在 `run.rs::build_agent` 手写。
-做法：新增 `drust-runtime` 装配层，把上面每样能力做成一个插件行（`LlmFactory`/`SessionStore`/`ToolHost`/
-`HookSink`/`Approver`/`SandboxFactory`/`PromptAssembler`/projection 注册），headless 与桌面共用；
-`presets/standard.toml` 变成真正的产品定义。硬边界不变（agent 不依赖 kernel）。
-
-### A6 持久 shell · 待做（P1）
-每次 `pwsh -Command` 都是新进程，`cd`/环境变量/venv 不保留。改成每会话一个长驻 pwsh + 哨兵行协议，
-超时/取消重开；失败回退现有 one-shot。Windows 编码场景刚需。
-
-### A7 子代理异步 + 控制 · 待做（P1）
-现在 `subagent`/`team` 是同步 fork-join，父轮要等子代理跑完。DSH 是 spawn 立即返回名字，
-父轮继续，用 `wait_agent`/`list_agents`/`send_message`/`interrupt_agent` 交互；这也是 N10 实时进度的前置。
-
-### A8 权限预设 + 桌面默认沙箱 · 待做（P1，安全）
-DSH 默认 `read-only`，我们桌面与 CLI 都默认 `danger-full-access`。
-桌面设置里加「只读 / 可写 / 完全」三个预设（映射到已有 sandbox + approval 两旋钮），默认改为 `workspace-write`；
-危险模式要显式选。
+- A1 `edit_file`（唯一匹配，0/多次明确报错，保留 CRLF）
+- A2 `ask_user_question`（`question.requested` / `question.answered` 事件 + `questions` 投影 +
+  桌面弹框；无 UI 时 fail-closed 为 unavailable；子代理不能问人）
+- A3 系统提示去易变内容（cwd/时间走每轮 context，注入最新 user 消息，不落盘）
+- A4 工具结果剪枝（8192 / head 4096 / tail 1024，只在压缩触发后跑）
+- A5 运行时插件化（`drust-runtime` 四插件 + `assemble`，headless 只留入口职责）
+- A6 `shell_persistent`（长驻解释器 + 哨兵行；挂 OS 沙箱时明确拒绝）
+- A7 异步委派（`spawn_agent`/`wait_agent`/`list_agents`/`send_message`/`interrupt_agent`，`--async-agents`）
+- A8 桌面默认 `workspace-write`（CLI 默认仍是显式 danger-full-access）
 
 ### 明确不抄（详见 docs/ALIGNMENT-LATEST.md 第 3 节）
 cordis 隐式 fiber 树 · 整行覆盖 patch · 65 事件/surfaceOp · Typert/API gateway · profile/.env/HMR ·
@@ -125,11 +99,29 @@ CLI 模式下只能是"下次启动时补跑最近一次错过"，与 DSH 的 mi
 （需要 `usage.jsonl` 能区分 parent/child），要么在 `team` 的 tool.result 里附上
 每个子任务的 usage 并让 UI 标出「不含子代理」——不能继续沉默地少算。
 
-### N10 team 没有逐任务进度流 · 待做
-父轮在 `team` 工具里并行跑子任务，UI 要等 tool.result 落盘后才会一次看到全部
-子代理行；运行中的子代理不显示各自进度（只有父轮整体 running）。要做就得从
-子 loop 的 hooks 里把 `text_delta` / `tool_call_started` 转发到父轮的 TurnEvent，
-并给检查器行加实时状态；这会改 `TurnEvent` 的 schema，先拍板再做。
+### N10 子代理只有快照，没有逐 token 进度 · 待做
+同步 `team` 仍要等 tool.result；异步那组（`spawn_agent`/`wait_agent`/`list_agents`）能给
+到 `AgentHandle` 快照（status/steps/tokens/最终文本），但**运行中没有逐任务事件流**：
+会话日志里父轮只有 `task.state{running}`，完成状态在 `list_agents` 的文本里。
+要实时进度就得从子 loop hooks 把 `text_delta`/`tool_call_started` 转发到父轮 TurnEvent，
+并给检查器行加实时状态；这会改 `TurnEvent` schema，先拍板再做。
+
+### N11 异步委派的终态不写进父日志 · 待定
+`spawn_agent` 只能在它自己的调用期间写 effect，所以父会话日志里只有
+`task.state{status:"running"}`；子代理完成/失败/取消后的状态只存在于
+`list_agents`/`wait_agent` 的文本和子会话 JSONL 里。fold 出来的任务板会一直显示 running。
+两个选项：让 `wait_agent` 在拿到终态时补写 `task.state`（写入时刻是「父轮问的时候」，
+不是「真的完成时」），或引入宿主级回调把终态写回父日志（需要 AgentLoop 暴露事件写入口）。
+
+### N12 桌面设置里没有沙箱与异步开关 · 待做
+窗口默认已经是 `workspace-write`、异步委派默认开，但设置弹窗只有 baseUrl/model/key/system/审批。
+`--sandbox` 三档与 `--async-agents` 在桌面端不可见也不可改（改 `apps/desktop/src/state.rs` 写死）。
+要做就在设置里加两个下拉，写进 `settings.json` 再重建 config。
+
+### N13 headless 的传递依赖没清 · 待做
+`crates/drust-headless/Cargo.toml` 里 tools-builtin / team / mcp / presets / prompt / sandbox-windows
+在 A5 之后已经只经 `drust-runtime` 传递使用，但直接依赖还在。清掉能证明「装配只有一条路」，
+代价是 headless 自己的测试若直接用这些类型就要改 import。
 
 ## 已定的技术债（不是待办，是纪律）
 

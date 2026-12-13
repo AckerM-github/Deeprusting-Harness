@@ -3,8 +3,11 @@
 //! 调用方用 [`PromptBuilder`] 逐段登记内容，[`PromptBuilder::render`] 按
 //! `priority` 升序把它们拼成 Markdown。项目指令由
 //! [`PromptBuilder::instruction_file`] / [`PromptBuilder::discover_instructions`]
-//! 从 `AGENTS.md` 读取；时间描述由 [`time_context`] 生成。本 crate 不做
-//! provider、工具或会话相关的决策，只负责「把提示装配成文本」。
+//! 从 `AGENTS.md` 读取。系统提示必须逐字节稳定才能命中 provider 的前缀缓存，
+//! 因此工作目录、本地时间这类易变内容不再进入系统提示：它们由
+//! [`render_runtime_context`] 单独渲染，[`time_context`] 仅为兼容既有调用方
+//! 保留。本 crate 不做 provider、工具或会话相关的决策，只负责「把提示装配成
+//! 文本」。
 
 mod chrono_free;
 #[cfg(test)]
@@ -24,7 +27,10 @@ pub const MAX_INSTRUCTION_DEPTH: usize = 8;
 /// 角色/人格段落的默认优先级。
 pub const PRIORITY_PERSONA: u32 = 10;
 
-/// 工作环境（时间、工作目录）段落的默认优先级。
+/// 环境段落的默认优先级；保留给调用方自定义的稳定环境说明。
+///
+/// [`PromptBuilder::with_context`] 不再生成环境段落：工作目录与本地时间属于
+/// 易变上下文，见 [`RuntimeContext`]。
 pub const PRIORITY_ENVIRONMENT: u32 = 20;
 
 /// 项目指令（AGENTS.md）段落的默认优先级。
@@ -35,18 +41,35 @@ pub const PRIORITY_EXTRA: u32 = 90;
 
 /// 组装系统提示所需的上下文。
 ///
-/// 这是装配系统提示时唯一需要的外部状态：工作目录、本地时间、可选的
-/// 人格设定以及调用方追加的说明。用 [`PromptBuilder::with_context`] 把
-/// 它们转成对应的段落。
+/// [`PromptBuilder::with_context`] 只使用其中的 `persona` 与 `extra`：系统
+/// 提示必须逐字节稳定，不能带上每轮都会变化的内容。`cwd` 与 `now` 字段为
+/// 兼容既有调用方保留，不再写入系统提示；需要渲染它们时请改用
+/// [`RuntimeContext`] 与 [`render_runtime_context`]。
 #[derive(Debug, Clone, Copy)]
 pub struct PromptContext<'a> {
-    /// 当前工作目录，写入「工作环境」段落。
+    /// 当前工作目录；`with_context` 已不再使用它，见 [`RuntimeContext`]。
     pub cwd: &'a Path,
-    /// 已换算到本地时区的当前时间。
+    /// 已换算到本地时区的当前时间；`with_context` 已不再使用它，见
+    /// [`RuntimeContext`]。
     pub now: TimeParts,
     /// 可选的人格/角色设定。
     pub persona: Option<&'a str>,
     /// 调用方追加的说明，每条一段。
+    pub extra: &'a [String],
+}
+
+/// 易变的运行时上下文：每轮都可能变化，因此不进入系统提示。
+///
+/// provider 按前缀缓存系统提示，系统提示每轮都变会让缓存整段失效。工作目录、
+/// 本地时间这类内容由 [`render_runtime_context`] 渲染成独立文本，调用方把它
+/// 放进用户消息（或紧随系统提示的易变段），不要塞进 [`PromptBuilder`]。
+#[derive(Debug, Clone, Copy)]
+pub struct RuntimeContext<'a> {
+    /// 当前工作目录。
+    pub cwd: &'a str,
+    /// 已换算到本地时区的当前时间。
+    pub now: TimeParts,
+    /// 调用方追加的易变说明，每条一行；空白条目会被跳过。
     pub extra: &'a [String],
 }
 
@@ -160,7 +183,12 @@ impl PromptBuilder {
         self
     }
 
-    /// 把 [`PromptContext`] 转成「角色定位」「工作环境」「补充说明」段落。
+    /// 把 [`PromptContext`] 转成「角色定位」「补充说明」段落。
+    ///
+    /// 只登记稳定内容：人格设定与调用方追加的说明。工作目录、本地时间每轮都
+    /// 可能变化，写进系统提示会打掉上游的前缀缓存，因此不再写入——改用
+    /// [`render_runtime_context`] 单独渲染。`persona` 与 `extra` 都为空时
+    /// 本方法不产生任何段落。
     #[must_use]
     pub fn with_context(mut self, ctx: &PromptContext<'_>) -> Self {
         if let Some(persona) = ctx.persona {
@@ -174,13 +202,6 @@ impl PromptBuilder {
                 });
             }
         }
-
-        self.sections.push(Section {
-            id: "environment",
-            title: title_for("environment"),
-            body: format!("现在是 {}，工作目录 {}", ctx.now, ctx.cwd.display()),
-            priority: PRIORITY_ENVIRONMENT,
-        });
 
         let extras: Vec<&str> = ctx
             .extra
@@ -228,11 +249,46 @@ impl PromptBuilder {
 
 /// 生成「现在是 2026-12-02 22:30（周三）」形式的时间描述。
 ///
-/// 调用方负责把工作目录拼在后面（见 [`PromptContext`] 的「工作环境」段落）。
+/// 这是易变内容，不再由 [`PromptBuilder::with_context`] 写入系统提示；本函数
+/// 仅为兼容既有调用方保留。新代码请优先使用 [`render_runtime_context`]，它
+/// 同时输出工作目录、本地时间与额外说明。
 #[must_use]
 pub fn time_context(now_ms: i64, tz_offset_minutes: i32) -> String {
     let now = TimeParts::from_unix_ms(now_ms, tz_offset_minutes);
     format!("现在是 {now}")
+}
+
+/// 渲染「易变运行时上下文」，固定格式（英文标签，值原样）：
+///
+/// ```text
+/// Current working directory: D:\Code\deeprusting
+/// Local time: 2026-12-13 16:25 (周六)
+/// - 额外说明一
+/// - 额外说明二
+/// ```
+///
+/// `extra` 中每条非空说明占一行，空白条目跳过；没有额外说明时不输出 `-` 行。
+/// 本函数不读取任何全局状态，相同输入产生逐字节相同的结果。
+#[must_use]
+pub fn render_runtime_context(ctx: &RuntimeContext<'_>) -> String {
+    let mut lines: Vec<String> = Vec::with_capacity(2 + ctx.extra.len());
+    lines.push(format!("Current working directory: {}", ctx.cwd));
+    lines.push(format!(
+        "Local time: {:04}-{:02}-{:02} {:02}:{:02} ({})",
+        ctx.now.year,
+        ctx.now.month,
+        ctx.now.day,
+        ctx.now.hour,
+        ctx.now.minute,
+        ctx.now.weekday.as_chinese()
+    ));
+    for item in ctx.extra {
+        let item = item.trim();
+        if !item.is_empty() {
+            lines.push(format!("- {item}"));
+        }
+    }
+    lines.join("\n")
 }
 
 /// 已知段落 id 的中文标题映射；未知 id 原样作为标题。

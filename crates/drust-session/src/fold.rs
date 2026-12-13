@@ -101,6 +101,8 @@ pub struct SessionState {
     pub plan_mode: Option<String>,
     /// Current run goal, when one was set.
     pub goal: Option<GoalState>,
+    /// Questions the log shows as asked but not answered, in ask order.
+    pub pending_questions: Vec<PendingQuestion>,
 }
 
 /// An approval the log shows as requested but not decided.
@@ -114,6 +116,21 @@ pub struct PendingApproval {
     pub tool_name: Option<String>,
     /// Why approval was requested.
     pub reason: Option<String>,
+}
+
+/// A question the log shows as asked but not answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingQuestion {
+    /// Question id an answer will reference.
+    pub question_id: String,
+    /// The question shown to the user.
+    pub question: String,
+    /// Options a user may pick from; empty means free-form only.
+    pub options: Vec<String>,
+    /// Whether a free-form answer is accepted in addition to the options.
+    pub allow_custom: bool,
+    /// Call that asked the question, when a tool asked it.
+    pub tool_call_id: Option<String>,
 }
 
 /// Something the fold noticed but could recover from.
@@ -223,6 +240,42 @@ pub fn fold(header: &SessionHeader, events: &[Event]) -> SessionView {
             }
             EventKind::ApprovalDecided(data) => {
                 pending.remove(&data.approval_id);
+            }
+            EventKind::QuestionRequested(data) => {
+                // The same question can be requested twice after a replay or a
+                // retried call; the first request wins.
+                let known = view
+                    .state
+                    .pending_questions
+                    .iter()
+                    .any(|question| question.question_id == data.question_id);
+                if !known {
+                    view.state.pending_questions.push(PendingQuestion {
+                        question_id: data.question_id.clone(),
+                        question: data.question.clone(),
+                        options: data.options.clone(),
+                        allow_custom: data.allow_custom,
+                        tool_call_id: data
+                            .tool_call_id
+                            .as_ref()
+                            .map(|call| call.as_str().to_string()),
+                    });
+                }
+            }
+            EventKind::QuestionAnswered(data) => {
+                let before = view.state.pending_questions.len();
+                view.state
+                    .pending_questions
+                    .retain(|question| question.question_id != data.question_id);
+                if view.state.pending_questions.len() == before {
+                    view.issues.push(FoldIssue {
+                        seq: event.seq,
+                        detail: format!(
+                            "question.answered references unknown question {}",
+                            data.question_id
+                        ),
+                    });
+                }
             }
             EventKind::MessageReplaced(data) => {
                 replace_message(&mut view, event, &data.message_id, &data.message);
@@ -557,7 +610,7 @@ mod tests {
     use crate::envelope::EventIds;
     use crate::event::{
         AssistantMessageData, FinishReason, GoalChangedData, GoalData, MessageData, PlanModeData,
-        TurnEndedData,
+        QuestionAnsweredBy, QuestionAnsweredData, QuestionRequestedData, TurnEndedData,
     };
     use crate::header::{Origin, SessionHeader};
     use drust_core::{CallId, MessageSource, RunId, StepId, TraceId};
@@ -1348,5 +1401,120 @@ mod tests {
         // The event is still applied verbatim instead of being dropped.
         assert_eq!(view.state.tasks.len(), 1);
         assert_eq!(view.state.tasks[0].status, "blocked");
+    }
+
+    #[test]
+    fn question_request_is_pending_once_until_answered() {
+        let header = header();
+        let call = CallId::new();
+        let request = |seq: u64, ts: i64, question: &str| {
+            Event::new(
+                seq,
+                ts,
+                EventIds::default(),
+                EventKind::QuestionRequested(QuestionRequestedData {
+                    question_id: "qst_0123456789abcdef".to_string(),
+                    question: question.to_string(),
+                    options: vec!["yes".to_string(), "no".to_string()],
+                    allow_custom: true,
+                    tool_call_id: Some(call.clone()),
+                }),
+            )
+        };
+
+        // A replayed request for the same id must not stack a second entry.
+        let view = fold(
+            &header,
+            &[request(1, 10, "Ship it?"), request(2, 11, "Again?")],
+        );
+        assert_eq!(view.state.pending_questions.len(), 1);
+        let pending = &view.state.pending_questions[0];
+        assert_eq!(pending.question, "Ship it?");
+        assert_eq!(pending.options, vec!["yes".to_string(), "no".to_string()]);
+        assert!(pending.allow_custom);
+        assert_eq!(pending.tool_call_id.as_deref(), Some(call.as_str()));
+        assert!(view.issues.is_empty());
+
+        let answered = Event::new(
+            3,
+            12,
+            EventIds::default(),
+            EventKind::QuestionAnswered(QuestionAnsweredData {
+                question_id: "qst_0123456789abcdef".to_string(),
+                answer: Some("yes".to_string()),
+                by: QuestionAnsweredBy::User,
+            }),
+        );
+        let view = fold(&header, &[request(1, 10, "Ship it?"), answered]);
+        assert!(view.state.pending_questions.is_empty());
+        assert!(view.issues.is_empty());
+    }
+
+    #[test]
+    fn answering_an_unknown_question_is_an_issue() {
+        let header = header();
+        let events = vec![Event::new(
+            1,
+            10,
+            EventIds::default(),
+            EventKind::QuestionAnswered(QuestionAnsweredData {
+                question_id: "qst_0123456789abcdef".to_string(),
+                answer: None,
+                by: QuestionAnsweredBy::Timeout,
+            }),
+        )];
+
+        let view = fold(&header, &events);
+        assert!(view.state.pending_questions.is_empty());
+        assert_eq!(view.issues.len(), 1);
+        assert!(
+            view.issues[0].detail.contains("unknown question"),
+            "{}",
+            view.issues[0].detail
+        );
+        assert_eq!(view.issues[0].seq, 1);
+    }
+
+    #[test]
+    fn question_replay_is_deterministic() {
+        let header = header();
+        let request = |seq: u64, ts: i64, id: &str| {
+            Event::new(
+                seq,
+                ts,
+                EventIds::default(),
+                EventKind::QuestionRequested(QuestionRequestedData {
+                    question_id: id.to_string(),
+                    question: "Which branch?".to_string(),
+                    options: Vec::new(),
+                    allow_custom: true,
+                    tool_call_id: None,
+                }),
+            )
+        };
+        let events = vec![
+            request(1, 10, "qst_0000000000000001"),
+            request(2, 11, "qst_0000000000000002"),
+            Event::new(
+                3,
+                12,
+                EventIds::default(),
+                EventKind::QuestionAnswered(QuestionAnsweredData {
+                    question_id: "qst_0000000000000001".to_string(),
+                    answer: Some("main".to_string()),
+                    by: QuestionAnsweredBy::User,
+                }),
+            ),
+        ];
+
+        let first = fold(&header, &events);
+        let second = fold(&header, &events);
+        assert_eq!(first.state, second.state);
+        assert_eq!(first.issues, second.issues);
+        assert_eq!(first.state.pending_questions.len(), 1);
+        assert_eq!(
+            first.state.pending_questions[0].question_id,
+            "qst_0000000000000002"
+        );
     }
 }

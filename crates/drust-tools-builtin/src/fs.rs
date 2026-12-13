@@ -21,6 +21,32 @@ fn truncation_note(lines: usize, total: usize) -> String {
     format!("\n\n[showing {lines} of {total} lines; pass offset and limit to read more]")
 }
 
+/// 字节偏移所在的行号（从 1 起算）。
+fn line_number(text: &str, offset: usize) -> usize {
+    let offset = offset.min(text.len());
+    text.as_bytes()[..offset]
+        .iter()
+        .filter(|byte| **byte == b'\n')
+        .count()
+        + 1
+}
+
+/// 把第 `start` 行到第 `end` 行（含端点，1 起）按行号排版。
+///
+/// 供模型在失败回显与成功回执里核对改动位置；越界的范围返回空串。
+fn numbered_lines(lines: &[&str], start: usize, end: usize) -> String {
+    let start = start.max(1);
+    let end = end.min(lines.len());
+    if start > end {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (index, line) in lines[start - 1..end].iter().enumerate() {
+        out.push_str(&format!("{:>6}\t{}\n", start + index, line));
+    }
+    out
+}
+
 /// Read a UTF-8 text file, optionally a line range.
 pub struct ReadFile;
 
@@ -159,6 +185,133 @@ impl Tool for WriteFile {
             "wrote {} bytes to {}",
             content.len(),
             path.display()
+        )))
+    }
+}
+
+/// 在 UTF-8 文本文件中替换一段精确文本。
+///
+/// 只有 `old` 恰好命中一次（或显式传入 `replace_all: true`）时才写回；
+/// 替换直接在原始字符串的字节上进行，未改动部分的换行风格（含 CRLF）原样保留。
+pub struct EditFile;
+
+#[async_trait::async_trait]
+impl Tool for EditFile {
+    fn name(&self) -> &str {
+        "edit_file"
+    }
+
+    fn description(&self) -> &str {
+        "Replace an exact string in a UTF-8 text file. The old text must appear \
+         exactly once unless replace_all is true; read the file first to copy it exactly."
+    }
+
+    fn schema(&self) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "File path, relative to the workspace or absolute."},
+                "old": {"type": "string", "minLength": 1, "description": "Exact text to replace. It must match exactly once unless replace_all is true."},
+                "new": {"type": "string", "description": "Replacement text. May be empty to delete the match."},
+                "replace_all": {"type": "boolean", "description": "Replace every occurrence instead of requiring a unique match."}
+            },
+            "required": ["path", "old", "new"],
+            "additionalProperties": false
+        })
+    }
+
+    fn parallel_safe(&self) -> bool {
+        // 同一个文件的读-改-写不能并发，否则会互相覆盖。
+        false
+    }
+
+    async fn call(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome> {
+        let path = ctx.resolve(&path_arg(&args)?);
+        let old = args
+            .get("old")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ToolError::InvalidArgs("old must be a string".into()))?;
+        if old.is_empty() {
+            return Err(ToolError::InvalidArgs("old text must not be empty".into()));
+        }
+        let new = args
+            .get("new")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ToolError::InvalidArgs("new must be a string".into()))?;
+        let replace_all = match args.get("replace_all") {
+            None => false,
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| ToolError::InvalidArgs("replace_all must be a boolean".into()))?,
+        };
+
+        guard(ctx, &path, drust_sandbox::PathAccess::Write)?;
+        let metadata = fs::metadata(&path)
+            .await
+            .map_err(|err| ToolError::NotFound(format!("{}: {err}", path.display())))?;
+        if metadata.is_dir() {
+            return Ok(ToolOutcome::error(format!(
+                "{} is a directory; use list_dir",
+                path.display()
+            )));
+        }
+        if metadata.len() > MAX_READ_BYTES {
+            return Ok(ToolOutcome::error(format!(
+                "file is {} bytes, larger than the {MAX_READ_BYTES} byte read limit",
+                metadata.len()
+            )));
+        }
+        let bytes = fs::read(&path)
+            .await
+            .map_err(|err| ToolError::Io(format!("{}: {err}", path.display())))?;
+        let text = String::from_utf8(bytes).map_err(|err| {
+            ToolError::Io(format!("{} is not valid UTF-8 text: {err}", path.display()))
+        })?;
+
+        // 普通子串匹配，非重叠统计；偏移量用于回显行号与写回定位。
+        let offsets: Vec<usize> = text.match_indices(old).map(|(at, _)| at).collect();
+        let count = offsets.len();
+        if count == 0 {
+            return Err(ToolError::InvalidArgs(format!(
+                "the old text was not found in {}\n\
+                 hint: use read_file to confirm the current contents",
+                path.display()
+            )));
+        }
+        if count > 1 && !replace_all {
+            let first = offsets[0];
+            let first_line = line_number(&text, first);
+            let last_line = line_number(&text, first + old.len() - 1);
+            let lines: Vec<&str> = text.lines().collect();
+            // 第一处命中前后各 1 行，最多 5 行。
+            let start = first_line.saturating_sub(1).max(1);
+            let end = (last_line + 1).min(lines.len()).min(start + 4);
+            return Err(ToolError::InvalidArgs(format!(
+                "the old text matches {count} places in {}; pass replace_all:true or include more surrounding lines\n\
+                 first match at line {first_line}:\n{}",
+                path.display(),
+                numbered_lines(&lines, start, end)
+            )));
+        }
+
+        let updated = if replace_all {
+            text.replace(old, new)
+        } else {
+            text.replacen(old, new, 1)
+        };
+        fs::write(&path, updated.as_bytes())
+            .await
+            .map_err(|err| ToolError::Io(format!("{}: {err}", path.display())))?;
+
+        // 改动处起始行附近的 2–3 行，方便模型确认落点。
+        let changed_line = line_number(&text, offsets[0]);
+        let lines: Vec<&str> = updated.lines().collect();
+        let start = changed_line.saturating_sub(1).max(1);
+        let end = (changed_line + 1).min(lines.len());
+        Ok(ToolOutcome::ok(format!(
+            "edited {}: replaced {count} occurrence(s)\n{}",
+            path.display(),
+            numbered_lines(&lines, start, end)
         )))
     }
 }
@@ -374,5 +527,210 @@ mod tests {
             .unwrap();
         assert!(out.content.contains("sub/"));
         assert!(out.content.contains("file.txt"));
+    }
+
+    #[tokio::test]
+    async fn edit_replaces_a_unique_occurrence() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "alpha\nbeta\ngamma\n").unwrap();
+        let out = registry()
+            .call(
+                "edit_file",
+                serde_json::json!({"path": "note.txt", "old": "beta", "new": "BETA"}),
+                &ToolContext::new(dir.path()),
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("replaced 1 occurrence(s)"),
+            "{}",
+            out.content
+        );
+        assert!(out.content.contains("2\tBETA"), "{}", out.content);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "alpha\nBETA\ngamma\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_reports_a_missing_old_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "alpha\n").unwrap();
+        let out = registry()
+            .call(
+                "edit_file",
+                serde_json::json!({"path": "note.txt", "old": "absent", "new": "x"}),
+                &ToolContext::new(dir.path()),
+            )
+            .await;
+        match out {
+            Err(ToolError::InvalidArgs(message)) => {
+                assert!(
+                    message.contains("the old text was not found in"),
+                    "{message}"
+                );
+                assert!(message.contains("read_file"), "{message}");
+            }
+            other => panic!("expected InvalidArgs, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "alpha\n");
+    }
+
+    #[tokio::test]
+    async fn edit_reports_ambiguity_with_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "one\ndup\ndup\nend\n").unwrap();
+        let out = registry()
+            .call(
+                "edit_file",
+                serde_json::json!({"path": "note.txt", "old": "dup", "new": "DUP"}),
+                &ToolContext::new(dir.path()),
+            )
+            .await;
+        match out {
+            Err(ToolError::InvalidArgs(message)) => {
+                assert!(message.contains("matches 2 places"), "{message}");
+                assert!(message.contains("replace_all:true"), "{message}");
+                assert!(message.contains("first match at line 2"), "{message}");
+                assert!(message.contains("1\tone"), "{message}");
+                assert!(message.contains("2\tdup"), "{message}");
+                assert!(message.contains("3\tdup"), "{message}");
+            }
+            other => panic!("expected InvalidArgs, got {other:?}"),
+        }
+        // 失败时不得改动文件。
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "one\ndup\ndup\nend\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_replaces_all_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "dup\nx\ndup\n").unwrap();
+        let out = registry()
+            .call(
+                "edit_file",
+                serde_json::json!({
+                    "path": "note.txt",
+                    "old": "dup",
+                    "new": "DUP",
+                    "replace_all": true
+                }),
+                &ToolContext::new(dir.path()),
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("replaced 2 occurrence(s)"),
+            "{}",
+            out.content
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "DUP\nx\nDUP\n");
+    }
+
+    #[tokio::test]
+    async fn edit_rejects_an_empty_old_text() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), "alpha\n").unwrap();
+        let out = registry()
+            .call(
+                "edit_file",
+                serde_json::json!({"path": "note.txt", "old": "", "new": "x"}),
+                &ToolContext::new(dir.path()),
+            )
+            .await;
+        match out {
+            Err(ToolError::InvalidArgs(message)) => {
+                assert_eq!(message, "old text must not be empty");
+            }
+            other => panic!("expected InvalidArgs, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_preserves_crlf_line_endings() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("win.txt");
+        std::fs::write(&file, b"alpha\r\nbeta\r\ngamma\r\n").unwrap();
+        let out = registry()
+            .call(
+                "edit_file",
+                serde_json::json!({"path": "win.txt", "old": "beta", "new": "BETA"}),
+                &ToolContext::new(dir.path()),
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        // 逐字节比较，未改动的行必须仍是 CRLF。
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"alpha\r\nBETA\r\ngamma\r\n".to_vec()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_denial_stops_an_edit_before_it_happens() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "alpha\n").unwrap();
+        let ctx = ToolContext::new(dir.path()).with_sandbox(std::sync::Arc::new(DenyAll));
+        let out = registry()
+            .call(
+                "edit_file",
+                serde_json::json!({"path": "note.txt", "old": "alpha", "new": "beta"}),
+                &ctx,
+            )
+            .await;
+        assert!(matches!(out, Err(ToolError::Denied(_))));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "alpha\n");
+    }
+
+    #[tokio::test]
+    async fn edit_rejects_a_non_utf8_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bin.dat"), [0xff_u8, 0xfe, 0x00]).unwrap();
+        let out = registry()
+            .call(
+                "edit_file",
+                serde_json::json!({"path": "bin.dat", "old": "x", "new": "y"}),
+                &ToolContext::new(dir.path()),
+            )
+            .await;
+        match out {
+            Err(ToolError::Io(message)) => assert!(message.contains("UTF-8"), "{message}"),
+            other => panic!("expected Io error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn edit_file_is_not_parallel_safe() {
+        assert!(!registry().parallel_safe("edit_file"));
+    }
+
+    #[test]
+    fn edit_file_schema_is_closed() {
+        let registry = registry();
+        let spec = registry
+            .specs()
+            .into_iter()
+            .find(|spec| spec.name == "edit_file")
+            .expect("edit_file is registered");
+        assert_eq!(
+            spec.schema["additionalProperties"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            spec.schema["required"],
+            serde_json::json!(["path", "old", "new"])
+        );
     }
 }

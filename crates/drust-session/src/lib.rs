@@ -17,10 +17,12 @@ pub mod writer;
 pub use envelope::{Event, EventIds};
 pub use error::{Result, SessionError};
 pub use event::{
-    AbortBy, ApprovalDecidedData, ApprovalOutcome, ApprovalRecord, ApprovalRequestedData,
-    AssistantMessageData, Budgets, Correlation, CwdChangedData, Empty, EventKind, FinishReason,
-    MessageData, ModelSelectedData, RunCheckpointData, RunFinishedData, RunStartedData, RunStatus,
-    ToolCallData, ToolCallRecord, ToolCallStatus, ToolResultData, TurnEndedData, TurnReason,
+    is_question_id, new_question_id, question_id_for, AbortBy, ApprovalDecidedData,
+    ApprovalOutcome, ApprovalRecord, ApprovalRequestedData, AssistantMessageData, Budgets,
+    Correlation, CwdChangedData, Empty, EventKind, FinishReason, MessageData, ModelSelectedData,
+    QuestionAnsweredBy, QuestionAnsweredData, QuestionRequestedData, RunCheckpointData,
+    RunFinishedData, RunStartedData, RunStatus, ToolCallData, ToolCallRecord, ToolCallStatus,
+    ToolResultData, TurnEndedData, TurnReason,
 };
 pub use fold::{fold, SessionView};
 pub use header::{Origin, SessionHeader, SCHEMA};

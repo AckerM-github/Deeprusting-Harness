@@ -4,6 +4,8 @@
 import type {
   ApprovalRequestPayload,
   Bridge,
+  QuestionAnswerPayload,
+  QuestionAsked,
   SearchResults,
   SessionLoad,
   SessionSummary,
@@ -63,6 +65,21 @@ function asApprovalPayload(payload: unknown): ApprovalRequestPayload | null {
   const candidate = payload as Partial<ApprovalRequestPayload>;
   if (typeof candidate.approvalId !== "string") return null;
   return candidate as ApprovalRequestPayload;
+}
+
+/* 事件负载来自 Rust：只信任 questionId，其余字段做最小收窄，坏数据直接丢弃。 */
+function asQuestionPayload(payload: unknown): QuestionAsked | null {
+  if (typeof payload !== "object" || payload === null) return null;
+  const candidate = payload as Partial<QuestionAsked>;
+  if (typeof candidate.questionId !== "string") return null;
+  return {
+    questionId: candidate.questionId,
+    question: typeof candidate.question === "string" ? candidate.question : "",
+    options: Array.isArray(candidate.options)
+      ? candidate.options.filter((option): option is string => typeof option === "string")
+      : [],
+    allowCustom: !!candidate.allowCustom,
+  };
 }
 
 export function createTauriBridge(invoke: TauriInvoke, Channel: ChannelCtor<unknown>): Bridge {
@@ -134,6 +151,27 @@ export function createTauriBridge(invoke: TauriInvoke, Channel: ChannelCtor<unkn
         .listen("approval-requested", (event: unknown) => {
           if (typeof event !== "object" || event === null) return;
           const payload = asApprovalPayload((event as { payload?: unknown }).payload);
+          if (payload) handler(payload);
+        })
+        .catch(() => () => {});
+    },
+
+    async questionAnswer(payload: QuestionAnswerPayload): Promise<boolean> {
+      const found = await invoke("question_answer", {
+        questionId: payload.questionId,
+        answer: payload.dismissed ? null : payload.answer ?? "",
+        dismissed: !!payload.dismissed,
+      });
+      return !!found;
+    },
+
+    onQuestionAsked(handler: (question: QuestionAsked) => void): Promise<() => void> {
+      const api = readEventApi();
+      if (!api) return Promise.resolve(() => {});
+      return api
+        .listen("question-asked", (event: unknown) => {
+          if (typeof event !== "object" || event === null) return;
+          const payload = asQuestionPayload((event as { payload?: unknown }).payload);
           if (payload) handler(payload);
         })
         .catch(() => () => {});

@@ -16,7 +16,7 @@
 //   node e2e.mjs --scenario normal,abort
 //   node e2e.mjs --out D:/tmp/shots --prompt "hello"
 //
-// Scenarios: normal, approval, abort, rename, search, settings, usage, tasks, team.
+// Scenarios: normal, approval, abort, rename, search, settings, usage, tasks, team, question.
 
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -34,7 +34,10 @@ const PROMPT = flag('--prompt', '请用一句中文说明这个仓库的 e2e 检
 const DATA_DIR = flag('--data-dir', process.env.DRUST_HOME || 'D:/Code/deeprusting/apps/desktop/.e2e-data')
   .replace(/\\/g, '/')
   .replace(/\/+$/, '');
-const SCENARIOS = flag('--scenario', 'normal,approval,abort,rename,search,settings,usage,tasks,team')
+const SCENARIOS = flag(
+  '--scenario',
+  'normal,approval,abort,rename,search,settings,usage,tasks,team,question'
+)
   .split(',')
   .map((name) => name.trim())
   .filter(Boolean);
@@ -296,6 +299,44 @@ async function scenarioApproval() {
   check(!done.error, 'a denied approval must still finish the turn: ' + JSON.stringify(done));
   check(after.state !== 'running', 'the turn must settle after the denial');
   return { tool, argsText, done, shotPath, shotDenied };
+}
+
+/* --------------------------------------------------------------- question -- */
+
+async function scenarioQuestion() {
+  const before = JSON.parse(await ev(PROBE));
+  await sendPrompt('请向我提一个问题 zeta-question');
+  await waitFor(
+    'question dialog',
+    '(function(){var dialog=document.getElementById("questionDialog");' +
+      'var text=document.getElementById("questionText");' +
+      'var options=document.querySelectorAll("#questionOptions .question-option");' +
+      'if(!dialog || !dialog.open) return null;' +
+      'if(!text || !text.textContent || text.textContent.length < 2) return null;' +
+      'if(options.length < 2) return null;' +
+      'return JSON.stringify({question:text.textContent,options:options.length});})()',
+    60000,
+    120
+  );
+  await sleep(250);
+  const shotPath = await shot('e2e-question');
+  const picked = await ev(clickExpr('#questionOptions .question-option'));
+  check(picked === 'clicked', 'the first option must be clickable, got ' + picked);
+  const done = await waitTurnSettled(before.flowChars, 120000);
+  const closed = await waitFor(
+    'question dialog to close',
+    "(function(){var dialog=document.getElementById('questionDialog');" +
+      'return !dialog || !dialog.open ? "closed" : null;})()',
+    15000,
+    100
+  );
+  const after = JSON.parse(await ev(PROBE));
+  await sleep(300);
+  const shotAnswered = await shot('e2e-question-answered');
+  check(!done.error, 'answering a question must finish the turn: ' + JSON.stringify(done));
+  check(after.flowChars > before.flowChars, 'the conversation must grow after the answer');
+  check(after.state !== 'running', 'the turn must settle after the answer');
+  return { done, closed, shotPath, shotAnswered };
 }
 
 /* ----------------------------------------------------------------- abort -- */
@@ -637,6 +678,7 @@ const runners = {
   usage: scenarioUsage,
   tasks: scenarioTasks,
   team: scenarioTeam,
+  question: scenarioQuestion,
 };
 
 const results = {};
