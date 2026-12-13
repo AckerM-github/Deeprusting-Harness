@@ -30,6 +30,19 @@ pub struct UsageRecord {
     pub output_tokens: u64,
     /// Estimated cost in US dollars.
     pub cost_usd: f64,
+    /// Whether this run was priced against a price table.
+    ///
+    /// `false` means the price is unknown, so `cost_usd == 0.0` reads as
+    /// "not billed yet" rather than "free". Ledgers written before this field
+    /// existed deserialize with the default `false`.
+    #[serde(default)]
+    pub priced: bool,
+    /// Session id of the parent run when this run is a subagent.
+    ///
+    /// Teams roll their consumption up under the parent session while the
+    /// subagent still has its own `session_id`. Absent for top-level runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
 }
 
 /// Append one usage record to `<dir>/usage.jsonl`.
@@ -61,6 +74,8 @@ mod tests {
             input_tokens: 1200,
             output_tokens: 64,
             cost_usd,
+            priced: true,
+            parent_session_id: None,
         }
     }
 
@@ -105,5 +120,17 @@ mod tests {
         let parsed: UsageRecord = serde_json::from_value(value).expect("deserialize usage");
         assert_eq!(parsed, original);
         assert_eq!(parsed.ts, 1_700_000_000_000);
+    }
+
+    #[test]
+    fn legacy_records_default_the_new_fields() {
+        let legacy = r#"{"run_id":"run-1","session_id":"s1","ts":1,"provider":"local","model":"local-model","input_tokens":10,"output_tokens":2,"cost_usd":0.0}"#;
+        let record: UsageRecord = serde_json::from_str(legacy).expect("parse legacy usage");
+
+        assert!(!record.priced);
+        assert_eq!(record.parent_session_id, None);
+
+        let json = serde_json::to_string(&record).expect("serialize usage");
+        assert!(!json.contains("parent_session_id"));
     }
 }

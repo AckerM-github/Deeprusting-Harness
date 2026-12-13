@@ -9,6 +9,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use drust_agent::{AgentLoop, RunHooks};
 use drust_core::{now_ms, SessionId};
 use drust_llm::LlmProvider;
+use drust_session::{fold, read_session, GoalState};
 use drust_session::{Origin, RunStatus, SessionHeader, SessionWriter};
 
 use crate::config::HeadlessConfig;
@@ -136,6 +137,7 @@ pub async fn run_turn_with(
     let mut writer = open_writer(config, session)?;
     let agent = build_agent(config, writer.session_id().as_str(), observer).await?;
     let result = agent.run(&mut writer, prompt).await?;
+    let result = drive_goal(config, &agent, &mut writer, result).await?;
     Ok(outcome(&writer, result))
 }
 
@@ -156,14 +158,19 @@ pub async fn run_turn_streaming(
     let observer: Arc<dyn RunHooks> = stream.clone();
     let agent = build_agent(config, writer.session_id().as_str(), Some(observer)).await?;
     cancel.bind(agent.cancel_handle());
-    match agent.run(&mut writer, prompt).await {
+    let first = agent.run(&mut writer, prompt).await;
+    let result = match first {
+        Ok(result) => drive_goal(config, &agent, &mut writer, result).await,
+        Err(err) => Err(err.into()),
+    };
+    match result {
         Ok(result) => {
             stream.finished(result.status, &result.final_text, &result.reason);
             Ok(outcome(&writer, result))
         }
         Err(err) => {
             stream.failed(err.to_string());
-            Err(err.into())
+            Err(err)
         }
     }
 }
@@ -228,6 +235,47 @@ fn open_writer(config: &HeadlessConfig, session: Option<&str>) -> Result<Session
     }
 }
 
+/// 目标驱动：模型用 `goal` 工具设定目标后，自动继续若干轮。
+///
+/// 每轮都是一次真实 turn（日志里有 run.started 与 user.message），提示词说明
+/// 这是自动继续，避免把合成提示误当成用户的新指令。
+async fn drive_goal(
+    config: &HeadlessConfig,
+    agent: &AgentLoop,
+    writer: &mut SessionWriter,
+    mut result: drust_agent::RunResult,
+) -> Result<drust_agent::RunResult> {
+    let max_rounds = config.goal_rounds;
+    let mut rounds = 1u32;
+    while rounds < max_rounds && result.status == RunStatus::Completed {
+        let Some(goal) = active_goal(writer)? else {
+            break;
+        };
+        rounds += 1;
+        let prompt = continuation_prompt(&goal, rounds, max_rounds);
+        result = agent.run(writer, &prompt).await?;
+    }
+    Ok(result)
+}
+
+/// 当前轮之后仍然有效的目标；没有目标或已暂停/完成时返回 `None`。
+fn active_goal(writer: &SessionWriter) -> Result<Option<GoalState>> {
+    let Some(dir) = writer.path().parent() else {
+        return Ok(None);
+    };
+    let loaded = read_session(dir, writer.session_id().clone())?;
+    let view = fold(&loaded.header, &loaded.events);
+    Ok(view.state.goal.filter(|goal| goal.status == "active"))
+}
+
+/// 自动继续的提示词：带轮次与目标原文，明确这是继续而不是新任务。
+fn continuation_prompt(goal: &GoalState, round: u32, max_rounds: u32) -> String {
+    format!(
+        "（自动继续 {round}/{max_rounds}）当前目标：{}\n继续推进这个目标；完成后用 goal 工具标记完成，若无法继续就停下并说明原因。",
+        goal.objective
+    )
+}
+
 /// 装配一次 turn 需要的整套 agent。
 ///
 /// 除 provider 的构造与 `AgentLoop` 的 `with_*` 落位之外，工具集合、MCP、
@@ -246,13 +294,16 @@ async fn build_agent(
     let runtime = drust_runtime::assemble(&runtime_config)
         .await
         .map_err(runtime_error)?;
-    let telemetry: Arc<dyn RunHooks> = Arc::new(TelemetryHooks::new(
-        OutputHooks::new(config.mode),
-        &config.data_dir,
-        session_id,
-        provider_name,
-        model.clone(),
-    ));
+    let telemetry: Arc<dyn RunHooks> = Arc::new(
+        TelemetryHooks::new(
+            OutputHooks::new(config.mode),
+            &config.data_dir,
+            session_id,
+            provider_name,
+            model.clone(),
+        )
+        .with_price(config.price_table()),
+    );
     let mut sinks: Vec<Arc<dyn RunHooks>> = vec![telemetry];
     if let Some(observer) = observer {
         sinks.push(observer);
@@ -265,6 +316,9 @@ async fn build_agent(
         .with_turn_context(runtime.turn_context.unwrap_or_default())
         .with_approval(runtime.approval)
         .with_prune_policy(runtime.prune);
+    if config.plan_mode {
+        agent = agent.with_plan_mode(true);
+    }
     if let Some(policy) = runtime.compaction {
         agent = agent.with_compaction(policy);
     }

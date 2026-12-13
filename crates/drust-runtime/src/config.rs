@@ -80,6 +80,10 @@ pub struct RuntimeConfig {
     pub prune: PrunePolicy,
     /// 自动标题策略；`None` 关闭。
     pub auto_title: Option<TitlePolicy>,
+    /// 每个新轮次是否以计划模式（只读）开始，直到调用 `exit_plan_mode`。
+    pub plan_mode: bool,
+    /// 子会话的 hooks 工厂；由 embedder 提供，让子 agent 的遥测落到同一账本。
+    pub subagent_hooks: Option<drust_team::HooksFactory>,
     /// 每轮固定的附加上下文。
     pub turn_context: Option<String>,
     /// 已构造好的 provider；provider 的构造留在调用方（headless / cli）。
@@ -112,6 +116,8 @@ impl RuntimeConfig {
             compaction: None,
             prune: PrunePolicy::default(),
             auto_title: None,
+            plan_mode: false,
+            subagent_hooks: None,
             turn_context: None,
             provider: None,
             session_id: None,
@@ -175,6 +181,8 @@ impl fmt::Debug for RuntimeConfig {
             .field("compaction", &self.compaction)
             .field("prune", &self.prune)
             .field("auto_title", &self.auto_title)
+            .field("plan_mode", &self.plan_mode)
+            .field("subagent_hooks", &self.subagent_hooks.is_some())
             .field("turn_context", &self.turn_context)
             .field(
                 "provider",

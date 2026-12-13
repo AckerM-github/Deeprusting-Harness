@@ -23,6 +23,11 @@ pub struct UsageTotals {
     pub output_tokens: u64,
     /// Total estimated cost in US dollars.
     pub cost_usd: f64,
+    /// Number of records whose price was unknown (`priced == false`).
+    ///
+    /// Those runs contribute zero to `cost_usd` because no price was
+    /// available, so this counter tells "not billed" apart from "free".
+    pub unpriced_runs: u64,
 }
 
 /// Usage rolled up for one session.
@@ -100,6 +105,7 @@ impl UsageSummary {
                 input_tokens: 0,
                 output_tokens: 0,
                 cost_usd: 0.0,
+                unpriced_runs: 0,
             },
             by_session: Vec::new(),
             by_day: Vec::new(),
@@ -140,6 +146,7 @@ fn summarize_text(text: &str) -> UsageSummary {
         input_tokens: 0,
         output_tokens: 0,
         cost_usd: 0.0,
+        unpriced_runs: 0,
     };
     let mut sessions: BTreeMap<String, SessionUsage> = BTreeMap::new();
     let mut days: BTreeMap<i64, DayUsage> = BTreeMap::new();
@@ -163,6 +170,9 @@ fn summarize_text(text: &str) -> UsageSummary {
         totals.input_tokens += record.input_tokens;
         totals.output_tokens += record.output_tokens;
         totals.cost_usd += record.cost_usd;
+        if !record.priced {
+            totals.unpriced_runs += 1;
+        }
 
         let session = sessions
             .entry(record.session_id.clone())
@@ -298,6 +308,8 @@ mod tests {
             input_tokens,
             output_tokens,
             cost_usd,
+            priced: true,
+            parent_session_id: None,
         }
     }
 
@@ -344,6 +356,7 @@ mod tests {
                 input_tokens: 0,
                 output_tokens: 0,
                 cost_usd: 0.0,
+                unpriced_runs: 0,
             }
         );
         assert!(summary.by_session.is_empty());
@@ -396,6 +409,7 @@ mod tests {
                 input_tokens: 1200,
                 output_tokens: 64,
                 cost_usd: 0.25,
+                unpriced_runs: 0,
             }
         );
         assert_eq!(summary.by_session.len(), 1);
@@ -527,5 +541,24 @@ mod tests {
         assert_close(summary.by_session[0].cost_usd, 0.6);
         assert_close(summary.by_day[0].cost_usd, 0.6);
         assert_close(summary.by_model[0].cost_usd, 0.6);
+    }
+
+    #[test]
+    fn unpriced_runs_are_counted_in_totals() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut unpriced_a = record("s1", "local", "local-model", 1_000, 10, 1, 0.0);
+        unpriced_a.priced = false;
+        let mut unpriced_b = record("s2", "local", "local-model", 2_000, 20, 2, 0.0);
+        unpriced_b.priced = false;
+        let priced = record("s3", "openai", "gpt-4o-mini", 3_000, 30, 3, 0.5);
+
+        for item in [&unpriced_a, &unpriced_b, &priced] {
+            append_usage(dir.path(), item).expect("append usage");
+        }
+
+        let summary = summarize(dir.path()).expect("summarize ledger");
+        assert_eq!(summary.totals.runs, 3);
+        assert_eq!(summary.totals.unpriced_runs, 2);
+        assert_close(summary.totals.cost_usd, 0.5);
     }
 }

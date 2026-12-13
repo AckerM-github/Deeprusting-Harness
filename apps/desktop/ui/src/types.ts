@@ -89,6 +89,7 @@ export interface SettingsView {
   askShell: boolean;
   sandbox: SandboxLevel;
   asyncAgents: boolean;
+  planMode: boolean;
   baseUrlFromEnv: boolean;
   modelFromEnv: boolean;
 }
@@ -101,6 +102,7 @@ export interface SettingsPatch {
   askShell?: boolean;
   sandbox?: SandboxLevel;
   asyncAgents?: boolean;
+  planMode?: boolean;
 }
 
 export interface UsageTotals {
@@ -108,6 +110,8 @@ export interface UsageTotals {
   input_tokens: number;
   output_tokens: number;
   cost_usd: number;
+  /** Runs whose model was not in the price table; their cost is 0. */
+  unpriced_runs: number;
 }
 
 export interface UsageSession {

@@ -15,6 +15,14 @@ use tokio::sync::mpsc;
 
 use crate::{ParentInfo, Result, SubagentOutcome, SubagentSpec, SubagentTool, TeamError};
 
+/// Builds the hook sink for one child session.
+///
+/// A telemetry sink is bound to a single session (it carries the session id and
+/// per-run state), so children cannot share one instance. A host given this
+/// factory asks it for fresh hooks every time it starts a child loop, passing
+/// the child's own session id.
+pub type HooksFactory = Arc<dyn Fn(&SessionId) -> Arc<dyn RunHooks> + Send + Sync>;
+
 /// Preset id recorded on every subagent session.
 const SUBAGENT_PRESET: &str = "standard";
 
@@ -41,6 +49,7 @@ pub struct SubagentHost {
     sessions_dir: PathBuf,
     max_depth: u32,
     hooks: Option<Arc<dyn RunHooks>>,
+    hooks_factory: Option<HooksFactory>,
     sandbox: Option<Arc<dyn Sandbox>>,
     approval: Option<ApprovalPolicy>,
 }
@@ -61,6 +70,7 @@ impl SubagentHost {
             sessions_dir,
             max_depth: DEFAULT_MAX_DEPTH,
             hooks: None,
+            hooks_factory: None,
             sandbox: None,
             approval: None,
         }
@@ -75,6 +85,17 @@ impl SubagentHost {
     /// Observe every child run through the caller's hook sink.
     pub fn with_hooks(mut self, hooks: Arc<dyn RunHooks>) -> Self {
         self.hooks = Some(hooks);
+        self
+    }
+
+    /// Observe every child run through hooks built for that child's session.
+    ///
+    /// Unlike [`SubagentHost::with_hooks`], which shares one sink across all
+    /// children, the factory is invoked once per child loop with the child's
+    /// session id. When both are set the factory wins, so a per-session sink is
+    /// never silently bypassed.
+    pub fn with_hooks_factory(mut self, factory: HooksFactory) -> Self {
+        self.hooks_factory = Some(factory);
         self
     }
 
@@ -268,8 +289,14 @@ impl SubagentHost {
         let mut agent = AgentLoop::new(self.provider.clone(), model, self.tools.clone())
             .with_system(system)
             .with_limits(limits);
-        if let Some(hooks) = &self.hooks {
-            agent = agent.with_hooks(Arc::clone(hooks));
+        // A factory builds one sink per child session; the shared sink is the
+        // fallback only, and the factory takes precedence when both are set.
+        let hooks = match &self.hooks_factory {
+            Some(factory) => Some(factory(&session_id)),
+            None => self.hooks.clone(),
+        };
+        if let Some(hooks) = hooks {
+            agent = agent.with_hooks(hooks);
         }
         if let Some(sandbox) = &self.sandbox {
             agent = agent.with_sandbox(Arc::clone(sandbox));

@@ -62,6 +62,17 @@ fn compaction_budgets_are_discoverable_and_can_be_disabled() {
 }
 
 #[test]
+fn plan_goal_and_price_flags_are_discoverable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let help = drust(&["--help"], dir.path());
+    assert!(help.status.success());
+    let help = stdout(&help);
+    for flag in ["--plan", "--goal-rounds", "--price-in", "--price-out"] {
+        assert!(help.contains(flag), "{flag} missing from:\n{help}");
+    }
+}
+
+#[test]
 fn resume_without_a_session_is_a_usage_error() {
     let dir = tempfile::tempdir().expect("tempdir");
     let output = drust(&["run", "--resume"], dir.path());

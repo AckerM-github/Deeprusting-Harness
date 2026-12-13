@@ -2,10 +2,12 @@
 //! deliverables, directory inspection, skills, and memory.
 
 mod fs;
+mod goal;
 mod guard;
 mod jobs;
 mod memory;
 mod persistent_shell;
+mod plan;
 mod present;
 mod shell;
 mod skill;
@@ -16,9 +18,11 @@ mod ask_user;
 
 pub use ask_user::AskUserQuestion;
 pub use fs::{EditFile, ListDir, ReadFile, WriteFile};
+pub use goal::Goal;
 pub use jobs::Jobs;
 pub use memory::Memory;
 pub use persistent_shell::PersistentShell;
+pub use plan::ExitPlanMode;
 pub use present::Present;
 pub use shell::Shell;
 pub use skill::Skill;
@@ -45,6 +49,8 @@ pub fn register_builtin(registry: &mut Registry) -> Result<()> {
         Arc::new(Memory),
         Arc::new(Jobs),
         Arc::new(AskUserQuestion),
+        Arc::new(ExitPlanMode),
+        Arc::new(Goal),
     ])
 }
 
@@ -65,6 +71,8 @@ mod tests {
             [
                 "ask_user_question",
                 "edit_file",
+                "exit_plan_mode",
+                "goal",
                 "jobs",
                 "list_dir",
                 "memory",
@@ -78,6 +86,9 @@ mod tests {
                 "write_file",
             ]
         );
-        assert_eq!(registry.specs().len(), 13);
+        assert_eq!(registry.specs().len(), 15);
+        // Both new tools are addressable, not merely listed.
+        assert!(registry.get("exit_plan_mode").is_some());
+        assert!(registry.get("goal").is_some());
     }
 }

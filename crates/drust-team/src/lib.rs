@@ -29,7 +29,7 @@ use drust_core::{RunId, SessionId};
 use drust_session::RunStatus;
 
 pub use error::{Result, TeamError};
-pub use host::SubagentHost;
+pub use host::{HooksFactory, SubagentHost};
 pub use runtime::{AgentHandle, SpawnedAgent, TeamRuntime, ToolKind};
 pub use team_tool::TeamTool;
 pub use tool::SubagentTool;

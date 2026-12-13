@@ -93,6 +93,8 @@ pub struct Settings {
     pub sandbox: String,
     /// Whether subagents can be spawned asynchronously.
     pub async_agents: bool,
+    /// Whether new turns start in plan mode (read-only until the model exits).
+    pub plan_mode: bool,
 }
 
 impl Default for Settings {
@@ -108,6 +110,8 @@ impl Default for Settings {
             sandbox: SANDBOX_WORKSPACE_WRITE.to_string(),
             // The window keeps the process alive, so async delegation works.
             async_agents: true,
+            // Start in normal (read-write) mode unless the user opts in.
+            plan_mode: false,
         }
     }
 }
@@ -177,6 +181,7 @@ impl Settings {
             ask_shell: self.ask_shell,
             sandbox: self.sandbox_level().name().to_string(),
             async_agents: self.async_agents,
+            plan_mode: self.plan_mode,
         }
     }
 
@@ -237,4 +242,6 @@ pub struct SettingsView {
     pub sandbox: String,
     /// Whether asynchronous delegation is enabled.
     pub async_agents: bool,
+    /// Whether new turns start in plan mode.
+    pub plan_mode: bool,
 }

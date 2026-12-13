@@ -73,6 +73,18 @@ struct Cli {
     /// Confine every tool call with the OS sandbox.
     #[arg(long, global = true, value_enum, default_value_t = Sandbox::DangerFullAccess)]
     sandbox: Sandbox,
+    /// Start every new turn in plan mode: read-only until exit_plan_mode.
+    #[arg(long, global = true)]
+    plan: bool,
+    /// Automatic continuation rounds after the model sets a goal (0 disables).
+    #[arg(long, global = true, value_name = "N", default_value_t = 1)]
+    goal_rounds: u32,
+    /// USD per million input tokens; overrides the built-in price table.
+    #[arg(long, global = true, value_name = "USD")]
+    price_in: Option<f64>,
+    /// USD per million output tokens; overrides the built-in price table.
+    #[arg(long, global = true, value_name = "USD")]
+    price_out: Option<f64>,
     #[command(subcommand)]
     command: Command,
 }
@@ -232,6 +244,10 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
         },
         Sandbox::DangerFullAccess => drust_headless::SandboxMode::DangerFullAccess,
     };
+    config.plan_mode = cli.plan;
+    config.goal_rounds = cli.goal_rounds;
+    config.price_input = cli.price_in;
+    config.price_output = cli.price_out;
     config.compaction = Some(CompactionPolicy {
         threshold_tokens: cli.compact_threshold,
         keep_recent: cli.compact_keep_recent,

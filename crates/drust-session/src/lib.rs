@@ -24,7 +24,7 @@ pub use event::{
     RunFinishedData, RunStartedData, RunStatus, ToolCallData, ToolCallRecord, ToolCallStatus,
     ToolResultData, TurnEndedData, TurnReason,
 };
-pub use fold::{fold, SessionView};
+pub use fold::{fold, GoalState, SessionView};
 pub use header::{Origin, SessionHeader, SCHEMA};
 pub use reader::{read_session, LoadedSession};
 pub use writer::SessionWriter;

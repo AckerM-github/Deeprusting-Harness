@@ -24,6 +24,8 @@ mod runtime;
 mod tz;
 
 pub use config::{ApprovalMode, RuntimeConfig, RuntimeError, APPROVAL_TIMEOUT};
+/// 子会话 hooks 工厂的类型别名，供 embedder 构造 `RuntimeConfig` 时使用。
+pub use drust_team::HooksFactory;
 pub use plugin::{
     LlmService, PolicyPlugin, PolicyService, PromptPlugin, PromptService, ProviderPlugin,
     ToolsPlugin, ToolsService, POLICY_PLUGIN_ID, PROMPT_PLUGIN_ID, PROVIDER_PLUGIN_ID,

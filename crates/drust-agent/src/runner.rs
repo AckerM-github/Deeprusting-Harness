@@ -12,22 +12,23 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use drust_core::{
     now_ms, CallId, Message, MessageId, MessageSource, Part, Role, RunId, StepId, TraceId, TurnId,
 };
 use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest, ToolCall};
 use drust_session::event::{
-    CompactionDoneData, DeliverablePresentedData, TaskHandoffData, TaskHandoffResultData,
-    TaskStateData, TitleData, TodoWrittenData,
+    CompactionDoneData, DeliverablePresentedData, GoalChangedData, GoalData, PlanModeData,
+    TaskHandoffData, TaskHandoffResultData, TaskStateData, TitleData, TodoWrittenData,
 };
 use drust_session::{
     fold, read_session, AbortBy, ApprovalDecidedData, ApprovalOutcome, ApprovalRecord,
     ApprovalRequestedData, AssistantMessageData, Budgets, Empty, Event, EventIds, EventKind,
-    FinishReason, MessageData, QuestionAnsweredBy, QuestionAnsweredData, QuestionRequestedData,
-    RunCheckpointData, RunFinishedData, RunStartedData, RunStatus, SessionHeader, SessionView,
-    SessionWriter, ToolCallData, ToolCallRecord, ToolCallStatus, ToolResultData, TurnEndedData,
-    TurnReason,
+    FinishReason, GoalState, MessageData, QuestionAnsweredBy, QuestionAnsweredData,
+    QuestionRequestedData, RunCheckpointData, RunFinishedData, RunStartedData, RunStatus,
+    SessionHeader, SessionView, SessionWriter, ToolCallData, ToolCallRecord, ToolCallStatus,
+    ToolResultData, TurnEndedData, TurnReason,
 };
 use drust_tools::{Registry, ToolContext, ToolEffect, ToolOutcome};
 
@@ -93,6 +94,8 @@ pub struct AgentLoop {
     turn_context: Option<String>,
     /// Who can answer `ask_user_question`; None means nobody can.
     question_asker: Option<Arc<dyn QuestionAsker>>,
+    /// Start each new turn in plan mode (read-only until `exit_plan_mode`).
+    plan_mode: bool,
 }
 
 impl AgentLoop {
@@ -116,6 +119,7 @@ impl AgentLoop {
             sandbox: None,
             turn_context: None,
             question_asker: None,
+            plan_mode: false,
         }
     }
 
@@ -236,6 +240,17 @@ impl AgentLoop {
         self
     }
 
+    /// Start each new turn in plan mode: reads are allowed, mutations are not.
+    ///
+    /// The switch is recorded as a `plan.mode` event before the first step, so a
+    /// crash or resume sees the same mode the model saw. The loop leaves plan
+    /// mode when a tool records `plan.mode = execute` (the `exit_plan_mode`
+    /// tool), and the next turn starts in plan mode again when this is set.
+    pub fn with_plan_mode(mut self, plan_mode: bool) -> Self {
+        self.plan_mode = plan_mode;
+        self
+    }
+
     /// Ask the run to stop at the next safe boundary.
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
@@ -271,6 +286,21 @@ impl AgentLoop {
                 message: user_message,
             }),
         )?);
+
+        // Plan mode is recorded before the first step so the model and a
+        // resumed run both see the same switch. A session already in plan mode
+        // is not switched again: the mode is state, not a per-turn counter.
+        if self.plan_mode {
+            let previous = fold(&header, &state.events);
+            if previous.state.plan_mode.as_deref() != Some("plan") {
+                state.events.push(writer.append(
+                    EventIds::default(),
+                    EventKind::PlanMode(PlanModeData {
+                        mode: "plan".to_string(),
+                    }),
+                )?);
+            }
+        }
 
         self.drive(writer, &header, state, started, true).await
     }
@@ -532,6 +562,11 @@ impl AgentLoop {
                 .push(writer.append(state.step_ids(&step_id), EventKind::StepStarted(Empty {}))?);
             notify(|| self.hooks.step_started(state.steps));
             let mut view = fold(header, &state.events);
+            // Plan mode is read-only: the gate below refuses mutating calls
+            // until a tool records `plan.mode = execute`. Reading the folded
+            // state every step means an exit within this run takes effect on
+            // the very next step, not the next turn.
+            let plan_read_only = view.state.plan_mode.as_deref() == Some("plan");
             let last_seq = writer.last_seq();
             state.events.push(writer.append(
                 run_ids.clone(),
@@ -726,6 +761,21 @@ impl AgentLoop {
             let mut outcomes: Vec<Option<ToolRun>> = vec![None; calls.len()];
             let mut runnable: Vec<usize> = Vec::new();
             for (index, (call_id, call)) in calls.iter().enumerate() {
+                // The goal tool carries no side effect of its own: the loop
+                // owns the goal state, so the call is answered here against
+                // the folded goal rather than executed by a tool.
+                if call.name == "goal" {
+                    let ids = state.step_ids(&step_id);
+                    outcomes[index] = Some(resolve_goal(
+                        writer,
+                        &mut state,
+                        ids,
+                        &session_id,
+                        call,
+                        view.state.goal.as_ref(),
+                    )?);
+                    continue;
+                }
                 // Questions are answered before the approval gate: asking a
                 // human is not a side effect. The wait happens here, while the
                 // call is still pending, so the log records both halves of it.
@@ -745,6 +795,10 @@ impl AgentLoop {
                     continue;
                 }
                 let parsed: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+                if plan_read_only && blocked_in_plan_mode(&call.name, &parsed) {
+                    outcomes[index] = Some(plan_mode_failure(&call.name));
+                    continue;
+                }
                 if !self.tools.requires_approval(&call.name, &parsed) {
                     runnable.push(index);
                     continue;
@@ -1202,7 +1256,148 @@ fn effect_event(effect: &ToolEffect) -> Option<EventKind> {
                 .ok()
                 .map(EventKind::TaskHandoffResult)
         }
+        "plan.mode" => serde_json::from_value::<PlanModeData>(effect.data.clone())
+            .ok()
+            .map(EventKind::PlanMode),
+        "goal.changed" => serde_json::from_value::<GoalChangedData>(effect.data.clone())
+            .ok()
+            .map(EventKind::GoalChanged),
         _ => None,
+    }
+}
+
+/// Stable id for a goal: the same objective in the same session names the same
+/// goal, so a replay edits it instead of piling up duplicates.
+fn goal_id_for(session_id: &str, objective: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(session_id.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(objective.as_bytes());
+    format!("goal_{}", &hex::encode(hasher.finalize())[..16])
+}
+
+/// Tools that would change the workspace (or start a process) while the agent
+/// is supposed to be planning. Reads, todo updates and deliverables stay
+/// available: a plan is written, tracked and presented without touching files.
+fn blocked_in_plan_mode(name: &str, arguments: &Value) -> bool {
+    match name {
+        "write_file" | "edit_file" | "shell" | "shell_persistent" | "jobs" => true,
+        // Memory is both a read and a write surface; only its reads are safe.
+        "memory" => !matches!(
+            arguments.get("action").and_then(Value::as_str),
+            Some("search" | "recall" | "list" | "read")
+        ),
+        _ => false,
+    }
+}
+
+fn plan_mode_failure(name: &str) -> ToolRun {
+    approval_failure(
+        &format!(
+            "plan mode is read-only: {name} cannot run; write the plan and call exit_plan_mode first"
+        ),
+        "plan_mode_read_only",
+    )
+}
+
+/// Resolve one `goal` call against the goal already folded from the log.
+///
+/// The tool is never executed; the loop writes `goal.changed` and the normal
+/// result path pairs the call. Rounds started are carried over, not reset: they
+/// count how many continuation rounds were already spent on this goal.
+fn resolve_goal(
+    writer: &mut SessionWriter,
+    state: &mut TurnState,
+    ids: EventIds,
+    session_id: &str,
+    call: &ToolCall,
+    current: Option<&GoalState>,
+) -> Result<ToolRun> {
+    let parsed: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+    let action = parsed.get("action").and_then(Value::as_str).unwrap_or("");
+    let objective = parsed
+        .get("objective")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let (goal, rounds, message) = match action {
+        "set" => match objective {
+            Some(objective) => {
+                let goal_id = goal_id_for(session_id, objective);
+                let previous = current.filter(|goal| goal.goal_id == goal_id);
+                let revision = previous.map(|goal| goal.revision + 1).unwrap_or(1);
+                let rounds = previous.map(|goal| goal.rounds_started).unwrap_or(0);
+                (
+                    Some(GoalData {
+                        goal_id,
+                        objective: objective.to_string(),
+                        revision,
+                        status: "active".to_string(),
+                    }),
+                    rounds,
+                    format!("goal set: {objective}"),
+                )
+            }
+            None => {
+                return Ok(goal_mode_failure(
+                    "goal set needs a non-empty objective",
+                    "goal_invalid",
+                ))
+            }
+        },
+        "pause" | "resume" => match current {
+            Some(goal) => {
+                let status = if action == "pause" {
+                    "paused"
+                } else {
+                    "active"
+                };
+                (
+                    Some(GoalData {
+                        goal_id: goal.goal_id.clone(),
+                        objective: goal.objective.clone(),
+                        revision: goal.revision + 1,
+                        status: status.to_string(),
+                    }),
+                    goal.rounds_started,
+                    format!("goal {status}: {}", goal.objective),
+                )
+            }
+            None => {
+                return Ok(goal_mode_failure(
+                    "there is no goal to pause or resume",
+                    "goal_missing",
+                ))
+            }
+        },
+        "clear" => (None, 0, "goal cleared".to_string()),
+        other => {
+            return Ok(goal_mode_failure(
+                &format!("unknown goal action: {other}"),
+                "goal_invalid",
+            ))
+        }
+    };
+    state.events.push(writer.append(
+        ids,
+        EventKind::GoalChanged(GoalChangedData {
+            goal,
+            rounds_started: rounds,
+        }),
+    )?);
+    Ok(ToolRun {
+        outcome: ToolOutcome::ok(message),
+        error_code: None,
+        duration_ms: 0,
+    })
+}
+
+/// A `goal` call that cannot be resolved, shaped like any other finished call.
+fn goal_mode_failure(message: &str, code: &str) -> ToolRun {
+    ToolRun {
+        outcome: ToolOutcome::error(message),
+        error_code: Some(code.to_string()),
+        duration_ms: 0,
     }
 }
 

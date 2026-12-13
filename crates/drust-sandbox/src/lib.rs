@@ -2,7 +2,8 @@
 //!
 //! The crate is deliberately platform-neutral: it contains no Windows (or any
 //! other OS) API calls. Concrete enforcement lives in sibling crates such as
-//! `drust-sandbox-windows`.
+//! `drust-sandbox-windows`; [`PathGuardSandbox`] is the portable fallback that
+//! enforces the path policy and refuses to spawn.
 //!
 //! There are two layers:
 //!
@@ -19,6 +20,7 @@
 
 mod error;
 mod path;
+mod path_guard;
 mod spec;
 mod unrestricted;
 
@@ -27,6 +29,7 @@ mod test_support;
 
 pub use error::SandboxError;
 pub use path::check_path;
+pub use path_guard::PathGuardSandbox;
 pub use spec::{CommandOutput, CommandSpec, PathAccess, SandboxMode};
 pub use unrestricted::Unrestricted;
 

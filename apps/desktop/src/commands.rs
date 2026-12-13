@@ -57,6 +57,7 @@ pub struct SettingsPatch {
     pub ask_shell: Option<bool>,
     pub sandbox: Option<String>,
     pub async_agents: Option<bool>,
+    pub plan_mode: Option<bool>,
 }
 
 /// Change settings. An empty string clears a field; omitting it leaves it alone.
@@ -73,6 +74,7 @@ pub fn settings_set(
         ask_shell,
         sandbox,
         async_agents,
+        plan_mode,
     } = patch;
     let mut settings = state.settings();
     if let Some(value) = base_url {
@@ -97,6 +99,9 @@ pub fn settings_set(
     }
     if let Some(value) = async_agents {
         settings.async_agents = value;
+    }
+    if let Some(value) = plan_mode {
+        settings.plan_mode = value;
     }
     state.update_settings(settings)?;
     Ok(state.settings_view())

@@ -243,6 +243,16 @@ fn build_config(
         // at the process working directory so a prompt-injected command cannot
         // reach the rest of the disk.
         sandbox: sandbox_mode(settings)?,
+        // Plan mode is a per-session flag on the loop; the window lets the
+        // user start new sessions in it from the settings dialog.
+        plan_mode: settings.plan_mode,
+        // One round per turn: goal-driven continuation is a CLI affordance, the
+        // window keeps turns explicit (the user can send a follow-up).
+        goal_rounds: 1,
+        // Prices come from the built-in table; the window has no per-model price
+        // editor yet, and an unknown model simply records the run as unpriced.
+        price_input: None,
+        price_output: None,
     })
 }
 

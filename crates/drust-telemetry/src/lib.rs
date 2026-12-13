@@ -23,12 +23,14 @@
 
 mod error;
 mod hash;
+mod price;
 mod summary;
 mod trace;
 mod usage;
 
 pub use error::{Result, TelemetryError};
 pub use hash::hash_text;
+pub use price::{builtin, Price, PriceTable};
 pub use summary::{summarize, DayUsage, ModelUsage, SessionUsage, UsageSummary, UsageTotals};
 pub use trace::{TraceEvent, TraceWriter};
 pub use usage::{append_usage, UsageRecord};

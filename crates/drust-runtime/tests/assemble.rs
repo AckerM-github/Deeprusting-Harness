@@ -109,16 +109,20 @@ async fn workspace_write_installs_the_windows_sandbox() {
 
 #[cfg(not(windows))]
 #[tokio::test]
-async fn workspace_write_is_unsupported_off_windows() {
+async fn workspace_write_installs_the_path_guard_off_windows() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = base_config(dir.path());
     config.sandbox = SandboxMode::WorkspaceWrite {
         root: dir.path().to_path_buf(),
     };
 
-    let error = assemble(&config).await.unwrap_err();
+    let runtime = assemble(&config).await.unwrap();
+    let sandbox = runtime
+        .sandbox
+        .expect("workspace-write must fall back to the path guard");
 
-    assert!(matches!(error, RuntimeError::Sandbox(_)));
+    assert_eq!(sandbox.name(), "path-guard");
+    assert!(sandbox.mode().is_workspace_write());
 }
 
 #[tokio::test]
@@ -282,6 +286,21 @@ async fn default_prompts_are_rendered() {
     let turn = runtime.turn_context.expect("a default turn context");
     assert!(turn.contains("Current working directory:"));
     assert!(turn.contains("Local time:"));
+}
+
+#[tokio::test]
+async fn plan_mode_changes_the_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = base_config(dir.path());
+    config.plan_mode = true;
+    config.system = Some("be brief".to_string());
+
+    let runtime = assemble(&config).await.unwrap();
+
+    let system = runtime.system.expect("a system prompt");
+    assert!(system.starts_with("be brief"));
+    assert!(system.contains("计划模式"));
+    assert!(system.contains("exit_plan_mode"));
 }
 
 #[tokio::test]

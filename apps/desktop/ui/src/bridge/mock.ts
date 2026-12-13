@@ -438,8 +438,9 @@ export function createMockBridge(): Bridge {
     system: "",
     askShell: true,
     sandbox: "workspace-write",
-    asyncAgents: true,
-    baseUrlFromEnv: false,
+   asyncAgents: true,
+    planMode: false,
+   baseUrlFromEnv: false,
     modelFromEnv: false,
   };
 
@@ -452,8 +453,9 @@ export function createMockBridge(): Bridge {
       system: settings.system,
       askShell: settings.askShell,
       sandbox: settings.sandbox,
-      asyncAgents: settings.asyncAgents,
-      baseUrlFromEnv: settings.baseUrlFromEnv,
+     asyncAgents: settings.asyncAgents,
+      planMode: settings.planMode,
+     baseUrlFromEnv: settings.baseUrlFromEnv,
       modelFromEnv: settings.modelFromEnv,
     };
   }
@@ -780,7 +782,8 @@ export function createMockBridge(): Bridge {
       if (patch.sandbox === "read-only" || patch.sandbox === "workspace-write" || patch.sandbox === "danger-full-access") {
         settings.sandbox = patch.sandbox;
       }
-      if (typeof patch.asyncAgents === "boolean") settings.asyncAgents = patch.asyncAgents;
+     if (typeof patch.asyncAgents === "boolean") settings.asyncAgents = patch.asyncAgents;
+      if (typeof patch.planMode === "boolean") settings.planMode = patch.planMode;
       if (typeof patch.apiKey === "string" && patch.apiKey.trim() !== "") settings.apiKeySet = true;
       return Promise.resolve(settingsCopy());
     },
@@ -826,7 +829,7 @@ export function createMockBridge(): Bridge {
 
     usageSummary(): Promise<UsageSummary> {
       return Promise.resolve({
-        totals: { runs: 12, input_tokens: 48213, output_tokens: 6412, cost_usd: 0.8312 },
+    totals: { runs: 12, input_tokens: 48213, output_tokens: 6412, cost_usd: 0.8312, unpriced_runs: 0 },
         by_session: [],
         by_day: [
           { date: mockDay(2), runs: 3, input_tokens: 12040, output_tokens: 1512, cost_usd: 0.1988 },

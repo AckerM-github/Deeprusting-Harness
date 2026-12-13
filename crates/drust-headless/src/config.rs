@@ -71,6 +71,14 @@ pub struct HeadlessConfig {
     /// `list_agents` / `send_message` / `interrupt_agent` instead of the
     /// blocking `subagent` tool (needs `subagents`).
     pub async_agents: bool,
+    /// 每个新轮次以计划模式（只读）开始，直到模型调用 `exit_plan_mode`。
+    pub plan_mode: bool,
+    /// 目标轮次上限：模型设定 goal 后，headless 自动继续的轮数（0 关闭）。
+    pub goal_rounds: u32,
+    /// 每百万输入 token 的美元单价；`None` 用内置价目表。
+    pub price_input: Option<f64>,
+    /// 每百万输出 token 的美元单价；`None` 用内置价目表。
+    pub price_output: Option<f64>,
     /// Whether `<data_dir>/mcp.toml` is loaded and its servers connected.
     pub mcp: bool,
     /// Preset to assemble the tool set from; none uses the built-in registry.
@@ -101,6 +109,10 @@ impl std::fmt::Debug for HeadlessConfig {
             .field("approval", &self.approval)
             .field("subagents", &self.subagents)
             .field("async_agents", &self.async_agents)
+            .field("plan_mode", &self.plan_mode)
+            .field("goal_rounds", &self.goal_rounds)
+            .field("price_input", &self.price_input)
+            .field("price_output", &self.price_output)
             .field("mcp", &self.mcp)
             .field("preset", &self.preset)
             .field("approver", &self.approver.as_ref().map(|_| "<approver>"))
@@ -127,6 +139,10 @@ impl HeadlessConfig {
             approval: ApprovalMode::Allow,
             subagents: true,
             async_agents: false,
+            plan_mode: false,
+            goal_rounds: 1,
+            price_input: None,
+            price_output: None,
             mcp: true,
             preset: None,
             approver: None,
@@ -201,6 +217,26 @@ impl HeadlessConfig {
         provider: Arc<dyn drust_llm::LlmProvider>,
         session_id: &str,
     ) -> drust_runtime::RuntimeConfig {
+        // 子会话各建一份遥测 hooks：同一账本、按父会话归因，计价表与父会话一致。
+        let data_dir = self.data_dir.clone();
+        let mode = self.mode;
+        let parent = session_id.to_string();
+        let provider_name = drust_llm::LlmProvider::name(provider.as_ref()).to_string();
+        let model = self.model.clone();
+        let price = self.price_table();
+        let subagent_hooks: drust_runtime::HooksFactory =
+            Arc::new(move |child: &drust_core::SessionId| {
+                let hooks = crate::telemetry::TelemetryHooks::new(
+                    crate::hooks::OutputHooks::new(mode),
+                    &data_dir,
+                    child.to_string(),
+                    provider_name.clone(),
+                    model.clone(),
+                )
+                .with_price(price.clone())
+                .with_parent_session(parent.clone());
+                Arc::new(hooks) as Arc<dyn drust_agent::RunHooks>
+            });
         drust_runtime::RuntimeConfig {
             data_dir: self.data_dir.clone(),
             sessions_dir: Some(self.sessions_dir()),
@@ -221,6 +257,8 @@ impl HeadlessConfig {
             asker: self.asker.clone(),
             subagents: self.subagents,
             async_agents: self.async_agents,
+            plan_mode: self.plan_mode,
+            subagent_hooks: Some(subagent_hooks),
             mcp: self.mcp,
             compaction: self.compaction,
             prune: drust_agent::PrunePolicy::default(),
@@ -229,6 +267,32 @@ impl HeadlessConfig {
             provider: Some(provider),
             session_id: Some(session_id.to_string()),
         }
+    }
+
+    /// 价目表：内置表，再用 `--price-in` / `--price-out` 覆盖当前模型的单价。
+    ///
+    /// 只给一边时，另一边沿用内置表在该模型上的值；两边都不给则完全用内置表。
+    pub fn price_table(&self) -> drust_telemetry::PriceTable {
+        let mut table = drust_telemetry::builtin();
+        let builtin = table.lookup(&self.model);
+        if self.price_input.is_some() || self.price_output.is_some() {
+            let input = self
+                .price_input
+                .or_else(|| builtin.as_ref().map(|price| price.input_per_million))
+                .unwrap_or(0.0);
+            let output = self
+                .price_output
+                .or_else(|| builtin.as_ref().map(|price| price.output_per_million))
+                .unwrap_or(0.0);
+            table.insert(
+                &self.model,
+                drust_telemetry::Price {
+                    input_per_million: input,
+                    output_per_million: output,
+                },
+            );
+        }
+        table
     }
 
     /// Reject a configuration with no reachable provider settings.

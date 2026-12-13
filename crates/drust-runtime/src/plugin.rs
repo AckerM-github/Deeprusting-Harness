@@ -128,6 +128,10 @@ impl ToolsPlugin {
             if let Some(sandbox) = build_sandbox(&config.sandbox)? {
                 host = host.with_sandbox(sandbox);
             }
+            if let Some(factory) = config.subagent_hooks.clone() {
+                // 每个子会话单独建 hooks：它自带 session_id 与单轮状态，不能共用。
+                host = host.with_hooks_factory(factory);
+            }
             let host = Arc::new(host);
             let info = ParentInfo {
                 session_id: parent,
@@ -201,6 +205,9 @@ impl Plugin for PolicyPlugin {
     }
 }
 
+/// 计划模式追加到系统提示词末尾的说明。
+const PLAN_PROMPT: &str = "当前处于计划模式（只读）：可以读文件、搜索、更新待办并给出计划，但不能修改文件或执行命令。计划完成后调用 exit_plan_mode 退出计划模式，再开始执行。";
+
 /// 提示词插件：系统提示与每轮上下文。
 pub struct PromptPlugin {
     prompt: PromptService,
@@ -209,12 +216,21 @@ pub struct PromptPlugin {
 impl PromptPlugin {
     /// 按配置准备提示词；`None` 时用默认人格与默认上下文补齐。
     pub fn build(config: &RuntimeConfig) -> Self {
+        let system = config
+            .system
+            .clone()
+            .or_else(|| Some(prompt::default_system(&config.cwd)));
+        let system = if config.plan_mode {
+            Some(match system {
+                Some(text) if !text.is_empty() => format!("{text}\n\n{PLAN_PROMPT}"),
+                _ => PLAN_PROMPT.to_string(),
+            })
+        } else {
+            system
+        };
         Self {
             prompt: PromptService {
-                system: config
-                    .system
-                    .clone()
-                    .or_else(|| Some(prompt::default_system(&config.cwd))),
+                system,
                 turn_context: config
                     .turn_context
                     .clone()
@@ -238,14 +254,23 @@ impl Plugin for PromptPlugin {
 /// 构建沙箱，除非模式是完全放行。
 ///
 /// `DangerFullAccess` 保持不受限的启动路径，默认行为与没有沙箱时完全一致；
-/// 其它平台这里会返回 `Sandbox` 错误（Windows 之外没有可用的后端）。
+/// Windows 用受限 token + Job Object；其它平台退回路径级后备（读写按工作区
+/// 判定，子进程一律拒绝），宁可失败也不静默放行。
 pub(crate) fn build_sandbox(mode: &SandboxMode) -> Result<Option<Arc<dyn Sandbox>>, RuntimeError> {
     if matches!(mode, SandboxMode::DangerFullAccess) {
         return Ok(None);
     }
-    let sandbox = drust_sandbox_windows::WindowsSandbox::new(mode.clone())
-        .map_err(|error| RuntimeError::Sandbox(error.to_string()))?;
-    Ok(Some(Arc::new(sandbox)))
+    #[cfg(windows)]
+    let sandbox: Arc<dyn Sandbox> = Arc::new(
+        drust_sandbox_windows::WindowsSandbox::new(mode.clone())
+            .map_err(|error| RuntimeError::Sandbox(error.to_string()))?,
+    );
+    #[cfg(not(windows))]
+    let sandbox: Arc<dyn Sandbox> = Arc::new(
+        drust_sandbox::PathGuardSandbox::new(mode.clone())
+            .map_err(|error| RuntimeError::Sandbox(error.to_string()))?,
+    );
+    Ok(Some(sandbox))
 }
 
 /// 进程级的异步委派运行时表，按父会话 id 复用。

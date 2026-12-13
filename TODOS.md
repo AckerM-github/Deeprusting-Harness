@@ -19,11 +19,21 @@ L1 子代理、L2 MCP、L3 会话搜索——全部落地，实现说明见 `ARC
 （原先记在这里的 N7「审批 UI 还没有」也已补上：`apps/desktop/src/approval.rs` 的
 `TauriApprover` 把 `approval.requested` 推到窗口、`approval_decide` 收回决定，
 设置里的「shell 需要确认」打开后即走 Ask；Esc / 300 秒 / 前端丢失一律按拒绝处理。）
+N12 桌面设置里的沙箱与异步开关也已补上：`settings.json` 的 `sandbox`（只读 / 工作区可写 /
+完全访问，默认工作区可写）与 `asyncAgents`，保存即重建配置；坏值回退并只提示一次。
+
 本轮团队相关也已收口：`subagent` 继承父的 sandbox 与审批策略、父轮取消 100ms 内
 停掉子轮、新增 `team {tasks[], max_concurrency?}` 并行派工（Semaphore，默认 4、上限 8，
 每个子任务写 `task.state` → `task.handoff` → `task.handoff.result`），子会话是真实日志但
 `list_sessions` 不再把它们列进侧栏；桌面端检查器与任务面板都有「子代理」一节，点一行
 用 `session_load` 打开那个子会话（`e2e-team.png` / `e2e-team-child.png`）。
+
+本轮（按 m05412 的四步）又清空四条：**成本计价 + 子代理账本**（N1 / N9 关闭：内置价目表、
+`priced` 与 `parent_session_id` 写进 `usage.jsonl`、`unpriced_runs` 进汇总，子会话各自装 hooks）、
+**非 Windows 沙箱 fail-closed**（`drust-sandbox` 的 `PathGuardSandbox`，`run()` 一律拒绝）、
+**计划模式与目标轮**（`plan.mode` 事件 + 只读门 + `exit_plan_mode`；`goal` 工具由循环代答，
+`--goal-rounds` 自动续跑）、**安装包与 CI**（`scripts/package.ps1` 出 zip，
+`.github/workflows/ci.yml` 跑 fmt/clippy/test 并上传 zip）。说明见 `ARCHITECTURE.md` §2.21–§2.24。
 
 ## 对齐 DSH 最新版（A1–A8 已清空）
 
@@ -46,12 +56,6 @@ cordis 隐式 fiber 树 · 整行覆盖 patch · 65 事件/surfaceOp · Typert/A
 SQLite/投影缓存/FTS · workflow · PTC `run_code` · Office 工具 · exec-host · 跨会话 query/control 工具。
 
 ## 运行时
-
-### N1 成本永远是 0 · 待做
-`usage.jsonl` 的 `cost_usd` 来自 provider 回报；本地 vLLM / llama.cpp 不报成本，
-自建假 provider 也不报，于是「累计用量」永远显示 `$0.0000`。
-要么按价目表算（provider + model → 每百万 token 单价），要么在 UI 上诚实标注
-「未配置计价」。别用假数字填。
 
 ### N2 中止发生在工具步时的观感 · 待做
 用户在工具执行中按停止，日志会留一条未配对的 `tool.call`，fold 派生
@@ -92,13 +96,6 @@ deeppyro 的 `schedule` 插件依赖常驻调度器：进程里要有一个 tick
 规则持久化到 `<data_dir>/schedules.json`、到点用现有 `turn_submit` 的路径起一轮。
 CLI 模式下只能是"下次启动时补跑最近一次错过"，与 DSH 的 missed-occurrence 语义一致。
 不先拍板宿主，写出来的只会是一个不会响的闹钟。
-### N9 子代理的账不计入父会话 · 待做
-`SubagentHost` 上的子 `AgentLoop` 没有接 telemetry hooks，所以子会话不写
-`traces/` 与 `usage/usage.jsonl`，父会话的 `usage` 也不含子代理消耗的 token。
-团队跑得越多，用量账本越少算。要么给子 loop 也装 hooks、把 run 记进同一本账
-（需要 `usage.jsonl` 能区分 parent/child），要么在 `team` 的 tool.result 里附上
-每个子任务的 usage 并让 UI 标出「不含子代理」——不能继续沉默地少算。
-
 ### N10 子代理只有快照，没有逐 token 进度 · 待做
 同步 `team` 仍要等 tool.result；异步那组（`spawn_agent`/`wait_agent`/`list_agents`）能给
 到 `AgentHandle` 快照（status/steps/tokens/最终文本），但**运行中没有逐任务事件流**：
@@ -106,11 +103,6 @@ CLI 模式下只能是"下次启动时补跑最近一次错过"，与 DSH 的 mi
 要做实时进度就得从子 loop hooks 把 `text_delta`/`tool_call_started` 转发到父轮 TurnEvent，
 并给检查器行加实时状态；这会改 `TurnEvent` schema，先拍板再做。
 （终态已经在观测时补写 `task.state`，见 ARCHITECTURE §2.20；这一条只剩「进行中」。）
-
-### N12 桌面设置里没有沙箱与异步开关 · 待做
-窗口默认已经是 `workspace-write`、异步委派默认开，但设置弹窗只有 baseUrl/model/key/system/审批。
-`--sandbox` 三档与 `--async-agents` 在桌面端不可见也不可改（改 `apps/desktop/src/state.rs` 写死）。
-要做就在设置里加两个下拉，写进 `settings.json` 再重建 config。
 
 ## 已定的技术债（不是待办，是纪律）
 

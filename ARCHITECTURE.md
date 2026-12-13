@@ -318,7 +318,65 @@ headless 不再自己决定工具集、MCP、委派、沙箱、提示词。`drus
   记 `running`；第一次看见某个子代理进入终态的 `wait_agent` / `list_agents` 调用会补一条
   `task.state{status:completed|failed|cancelled}`（每行只报一次，`AgentRuntime` 里 `reported` 位去重）。
   事件时间等于观测时间，不是完成时间——这一点写在这里，免得以后把 `ts` 当成完成时刻。
-  子会话 JSONL 仍是完整记录，文本快照同时给模型。
+ 子会话 JSONL 仍是完整记录，文本快照同时给模型。
+
+### 2.21 成本计价：价目表 + 子代理各自的账
+
+provider 回报的 `usage` 只有 token；本地 vLLM / llama.cpp 连成本都不报，于是账本曾长期是 `$0.0000`。
+现在两件事分开：
+
+- `drust-telemetry::price` 内置一张价目表（每百万 token 的输入/输出单价，`deepseek-chat`、
+  `deepseek-reasoner`、`gpt-4o`、`gpt-4o-mini`），查询按「大小写不敏感精确匹配 → 最长前缀 → 兜底」；
+  `--price-in` / `--price-out` 只覆盖当前模型的单价（只给一边时另一边沿用内置值）。
+- `UsageRecord` 因此多了 `priced`（本次是否真的查到了价）与 `parent_session_id`（子代理的账归到哪个
+  父会话）。`UsageSummary.totals` 里多 `unpriced_runs`，桌面设置底部会明确写「其中 N 次运行的模型
+  不在价目表内，成本按 0 计」——宁可标「未计价」，也不用假数字凑。
+- 子代理不再漏账：`SubagentHost::with_hooks_factory` 让每个子会话在**自己的**线程里建一份
+  `TelemetryHooks`（带自己的 `session_id`、父会话 id、同一张价目表），于是子会话同时写 `traces/`
+  与 `usage/usage.jsonl`。账本按 `parent_session_id` 就能把一次团队的消耗归回去。
+
+### 2.22 沙箱的平台分工：Windows 用受限 token，其它平台 fail-closed
+
+`--sandbox workspace-write` 在 Windows 上是真隔离（受限 token + 合成 workspace SID + Job Object）。
+其它平台没有等价内核设施，所以不假装能挡：`drust-runtime` 按 `#[cfg]` 选实现——
+
+- `#[cfg(windows)]` → `drust-sandbox-windows::WindowsSandbox`；
+- `#[cfg(not(windows))]` → `drust_sandbox::PathGuardSandbox`：读放行，`read-only` 拒一切写，
+  `workspace-write` 只允许写工作区**根内**（词法归一 `..` + canonicalize 最近存在祖先做组件级包含，
+  Windows 下大小写不敏感），悬空软链也拒；
+- 关键一条：`PathGuardSandbox::run()` **一律**返回 `Denied`（含 `path-guard cannot confine child
+  processes`）——它能管住文件路径，管不住子进程，所以宁可拒绝执行，也不假装执行过。要跑命令就得
+  显式选 `danger-full-access` 或去 Windows。
+- 路径守卫构造时拒绝 `DangerFullAccess`（那是 `Unrestricted` 的职责）；工作区根不存在时写入失败闭合。
+
+### 2.23 计划模式：只读门 + exit_plan_mode
+
+`--plan`（桌面端是设置里的「计划模式」）让新一轮从只读开始，分三层：
+
+1. **提示词**：`drust-runtime` 的 `PromptPlugin` 在 system 后面追加一段计划模式说明（可以读、搜索、
+   更新待办、给出计划；不能改文件或执行命令；完成后调用 `exit_plan_mode`）。
+2. **门（真正的约束）**：`AgentLoop` 每步读 fold 出来的 `state.plan_mode`；等于 `"plan"` 时，
+   `write_file` / `edit_file` / `shell` / `shell_persistent` / `jobs` 以及 `memory` 的写操作在派发前被拦，
+   直接生成失败结果 `code = plan_mode_read_only` 并写进日志——提示词只是建议，门才是边界。
+3. **退出**：`exit_plan_mode` 是内置工具，返回一段文本并把 effect `plan.mode = {mode:"execute"}`
+   带出循环；`effect_event` 把它映射成 `plan.mode` 事件，下一步的门随之放行。
+
+事件 `plan.mode` 只在进入/退出时各写一次（fold 已经是同一个模式就不重复写），所以日志里能看出
+「什么时候开始计划、什么时候开始动手」。
+
+### 2.24 目标驱动：goal 由循环代答，--goal-rounds 自动续跑
+
+`goal{action:set|pause|resume|clear, objective?, max_rounds?}` 不是可执行工具：它没有副作用，
+状态属于会话。所以派发循环在真正调用工具前拦下它，由 `resolve_goal` 按 fold 出的 `GoalState` 代答：
+
+- `set` 需要非空 objective，`goal_id = "goal_" + sha256(session_id + objective)[..16]`；同一个目标
+  再 `set` 只把 `revision` 加一并保留已花轮次；
+- `pause` / `resume` 要求已有目标；`clear` 写 `goal.changed{goal:null,rounds:0}`；
+- 只写 `goal.changed`，`tool.result` 由公共路径补齐（每个 `tool.call` 必有结果这条不变量不破）。
+
+`--goal-rounds N` 让 headless 在**同一轮 run 内**自动续跑：首轮 `Completed` 之后读日志里的 active 目标，
+还有轮次就再发一条「（自动继续 r/N）当前目标：…」的用户消息继续；没有目标就停在一轮。
+续跑的每轮都是新的 run（新 run/turn 事件），不是把多轮揉进一个 run，日志语义不变。
 
 ## 3. 事件与关联
 

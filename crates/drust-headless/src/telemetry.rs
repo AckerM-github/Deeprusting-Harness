@@ -13,6 +13,7 @@ use drust_agent::{ContextPlan, RunHooks};
 use drust_core::{now_ms, CallId, RunId};
 use drust_llm::ModelReply;
 use drust_session::RunStatus;
+use drust_telemetry::PriceTable;
 use drust_telemetry::{append_usage, hash_text, TraceEvent, TraceWriter, UsageRecord};
 use drust_tools::ToolOutcome;
 
@@ -31,6 +32,10 @@ pub struct TelemetryHooks {
     state: Mutex<TraceState>,
     input_tokens: AtomicU64,
     output_tokens: AtomicU64,
+    /// 计价表；模型不在表里时记录 `priced=false`、成本记 0，绝不瞎猜。
+    price: PriceTable,
+    /// 子会话的父会话 id；父会话自己的记录没有这个字段。
+    parent_session_id: Option<String>,
 }
 
 impl TelemetryHooks {
@@ -52,7 +57,21 @@ impl TelemetryHooks {
             state: Mutex::new(TraceState::default()),
             input_tokens: AtomicU64::new(0),
             output_tokens: AtomicU64::new(0),
+            price: drust_telemetry::builtin(),
+            parent_session_id: None,
         }
+    }
+
+    /// 用给定的价目表替换内置表（`--price-in` / `--price-out` 走这里）。
+    pub fn with_price(mut self, price: PriceTable) -> Self {
+        self.price = price;
+        self
+    }
+
+    /// 标记这份遥测属于某个父会话的子 agent（同一账本，按父会话归因）。
+    pub fn with_parent_session(mut self, parent: impl Into<String>) -> Self {
+        self.parent_session_id = Some(parent.into());
+        self
     }
 
     fn with_trace(&self, action: impl FnOnce(&mut TraceWriter)) {
@@ -202,15 +221,20 @@ impl RunHooks for TelemetryHooks {
         if run_id.is_empty() {
             return;
         }
+        let input_tokens = self.input_tokens.load(Ordering::Relaxed);
+        let output_tokens = self.output_tokens.load(Ordering::Relaxed);
+        let cost = self.price.cost(&self.model, input_tokens, output_tokens);
         let record = UsageRecord {
             run_id,
             session_id: self.session_id.clone(),
             ts: now_ms(),
             provider: self.provider.clone(),
             model: self.model.clone(),
-            input_tokens: self.input_tokens.load(Ordering::Relaxed),
-            output_tokens: self.output_tokens.load(Ordering::Relaxed),
-            cost_usd: 0.0,
+            input_tokens,
+            output_tokens,
+            cost_usd: cost.unwrap_or(0.0),
+            priced: cost.is_some(),
+            parent_session_id: self.parent_session_id.clone(),
         };
         if let Err(err) = append_usage(&self.usage_dir, &record) {
             tracing::warn!(%err, "cannot append usage record");

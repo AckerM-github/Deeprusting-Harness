@@ -72,6 +72,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const [askShell, setAskShell] = useState(true);
   const [sandbox, setSandbox] = useState<SandboxLevel>("workspace-write");
   const [asyncAgents, setAsyncAgents] = useState(true);
+  const [planMode, setPlanMode] = useState(false);
 
   /* App 里 state.settings 可能是 null；声明按契约非空，运行时兜底。 */
   const shown: SettingsView | null = view;
@@ -95,6 +96,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
       setAskShell(current ? current.askShell !== false : true);
       setSandbox(normalizeSandbox(current && current.sandbox));
       setAsyncAgents(current ? current.asyncAgents !== false : true);
+      setPlanMode(current ? current.planMode === true : false);
       if (!dialog.open) dialog.showModal();
     } else if (dialog.open) {
       dialog.close();
@@ -110,6 +112,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
     const prevAskShell = prev ? prev.askShell !== false : true;
     const prevSandbox = normalizeSandbox(prev && prev.sandbox);
     const prevAsyncAgents = prev ? prev.asyncAgents !== false : true;
+    const prevPlanMode = prev ? prev.planMode === true : false;
     const nextBaseUrl = text(baseUrl).trim();
     const nextModel = text(model).trim();
     const nextSystem = text(system).trim();
@@ -121,6 +124,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
     if (askShell !== prevAskShell) patch.askShell = askShell;
     if (sandbox !== prevSandbox) patch.sandbox = sandbox;
     if (asyncAgents !== prevAsyncAgents) patch.asyncAgents = asyncAgents;
+    if (planMode !== prevPlanMode) patch.planMode = planMode;
     onSave(patch);
   };
 
@@ -270,6 +274,18 @@ export function SettingsDialog(props: SettingsDialogProps) {
             </label>
             <p className="settings-hint">关闭后子 agent 只能同步跑完再返回，长任务会占住当前这一轮。</p>
           </div>
+
+          <div className="settings-field">
+            <div className="settings-field-head">
+              <span className="settings-label">计划模式</span>
+              <span className="settings-value" id="setPlanModeValue">{planMode ? "开启" : "关闭"}</span>
+            </div>
+            <label className="settings-check" id="setPlanModeCheck" data-on={planMode ? "true" : "false"}>
+              <input id="setPlanModeInput" type="checkbox" checked={planMode} onChange={(event) => setPlanMode(event.target.checked)} />
+              <span>新的会话从只读计划开始，模型调用 exit_plan_mode 后才允许改文件或执行命令</span>
+            </label>
+            <p className="settings-hint">计划模式下只能读文件、搜索和更新待办；想要直接动手就保持关闭。</p>
+          </div>
         </div>
 
         <div className="settings-theme">
@@ -300,6 +316,11 @@ export function SettingsDialog(props: SettingsDialogProps) {
               </>
             ) : null}
           </dl>
+          {totals && Number(totals.unpriced_runs || 0) > 0 ? (
+            <p className="settings-hint" id="usageUnpriced">
+              {"其中 " + Number(totals.unpriced_runs) + " 次运行的模型不在价目表内，成本按 0 计。"}
+            </p>
+          ) : null}
           <ul className="usage-days" id="usageDays">
             {days.map((day, index) => (
               <li className="usage-day" key={(day.date || "day") + "-" + index}>

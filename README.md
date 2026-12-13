@@ -54,6 +54,9 @@ drust --mode json run ...           # 每行一个 JSON 事件，便于管道处
 | `--no-mcp` | 开 | 不加载 `<data-dir>/mcp.toml` |
 | `--preset standard` / `minimal` | 无（用内置工具表） | 用 bundle 预设决定工具来源；`drust presets` 可列出 |
 | `--sandbox read-only` / `workspace-write` / `danger-full-access` | danger-full-access | 用 OS 级沙箱约束每个工具调用；workspace-write 的根是当前目录 |
+| `--plan` | 关 | 新一轮从只读计划开始：只能读/搜索/改待办，`exit_plan_mode` 之后才允许写文件与执行命令 |
+| `--goal-rounds <N>` | 1 | 会话里有 active 目标时自动续跑，最多 N 轮（每轮都是新的 run） |
+| `--price-in` / `--price-out` | 内置价目表 | 覆盖当前模型每百万 token 的输入/输出单价（美元）；未覆盖的模型按内置表查 |
 
 预设是配置而不是代码分支：`presets/standard.toml` 内嵌在二进制里，运行时可被
 `<data-dir>/presets/<name>.toml` 与 `<data-dir>/plugins.toml` 两层补丁覆盖（同 `id` 即 patch）。
@@ -66,11 +69,28 @@ drust --sandbox workspace-write run "把构建日志写到 build.log"
 drust --sandbox read-only run "总结一下这个仓库"        # 能读不能写
 ```
 
+沙箱的实现按平台分工：Windows 上是受限 token + 合成 workspace SID + Job Object（真隔离）；
+其它平台没有等价设施，退到 `PathGuardSandbox`——它只放行工作区根内的路径读写（词法归一 `..`、
+软链也解析），并且 `run()`（执行子进程）**一律拒绝**，宁可失败也不假装执行过。要跑命令要么用
+Windows，要么显式 `danger-full-access`。
+
+成本不是猜的：`drust-telemetry` 内置一张价目表（DeepSeek 与 GPT-4o 系列，美元/百万 token），
+`usage.jsonl` 每条记录多了 `priced` 与 `parent_session_id`，汇总里的 `unpriced_runs` 用来告诉 UI
+「这几次模型不在表里、成本按 0 计」。子代理各自装 telemetry hooks，账按父会话归集，不再少算。
+
 上下文压缩默认开启（估算 token 超过阈值就把最老的一段换成摘要），三个参数都可调：
 
 ```powershell
 drust --compact-threshold 6000 --compact-keep-recent 6 --compact-min-messages 4 run "..."
 drust --compact-threshold 0 run "..."    # 关闭压缩
+```
+
+计划模式与目标驱动：
+
+```powershell
+drust --plan run "先给方案，别动文件"           # 只读计划；exit_plan_mode 之后才放行写与执行
+drust --goal-rounds 5 run "把仓库里的 TODO 清空"  # 有 active 目标就自动续跑，最多 5 轮
+drust --price-in 0.27 --price-out 1.10 run "..."  # 覆盖当前模型单价（美元/百万 token）
 ```
 
 ## 数据目录
@@ -186,9 +206,10 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "D:/work"]
 |---|---|
 | `drust-core` | 消息、ID、时间。无 IO、无 tokio |
 | `drust-session` | JSONL 读写、事件 schema、`fold` 投影 |
-| `drust-telemetry` | trace 与 usage 落盘（只存 hash/计数） |
+| `drust-telemetry` | trace 与 usage 落盘（只存 hash/计数）+ 价目表与用量汇总 |
 | `drust-llm` / `drust-llm-openai` | provider seam 与 OpenAI 兼容实现（SSE 增量解析） |
-| `drust-tools` / `drust-tools-builtin` | 工具 seam 与十四个内置工具（fs / shell / 持久 shell / 工作目录 / skill / memory / jobs / todo / present / 提问） |
+| `drust-tools` / `drust-tools-builtin` | 工具 seam 与十五个内置工具（fs / shell / 持久 shell / 工作目录 / skill / memory / jobs / todo / present / 提问 / 计划与目标） |
+| `drust-sandbox` / `drust-sandbox-windows` | 沙箱 seam 与实现：Windows 受限 token；其它平台 `PathGuardSandbox`（`run()` 一律拒绝） |
 | `drust-agent` | turn 循环、预算、上下文计划、续跑、压缩、审批、起标题 |
 | `drust-kernel` | 类型化 DI 与插件装配（bundle / patch） |
 | `drust-runtime` | 运行时装配：provider / tools / policy / prompt 四个插件 + `assemble`，headless 与桌面共用 |
@@ -213,5 +234,19 @@ cargo test --workspace --offline
 
 不依赖网络的集成测试用 `tokio::net::TcpListener` 起一个假 provider，因此
 `crates/drust-headless/tests/run.rs` 能完整验证 HTTP 流式解析 → 循环 → 日志 → trace/usage 这条链路。
+
+## 打包与 CI
+
+```powershell
+pwsh ./scripts/package.ps1 -Version 0.1.0 -Offline   # 出 dist/DeepRusting 与 zip
+```
+
+脚本会先构建前端（`apps/desktop/ui`），再 touch `apps/desktop/src/lib.rs` 触发 release 重编（前端
+产物是编译期嵌入的），最后把 exe、`DeepRusting.cmd`、`使用说明.txt`、`data/settings.json` 组进
+`dist/DeepRusting/`，并打一个 `dist/DeepRusting-<版本>-win-x64.zip`（Windows 资源管理器直接能解，
+文件名用 UTF-8 标志）。已存在的 `data/settings.json` 不会被覆盖。
+
+`.github/workflows/ci.yml` 跑两件事：`test`（fmt → clippy `-D warnings` → `cargo test --workspace`）
+与 `desktop`（Node 22 构建前端 → `package.ps1` → 上传 `DeepRusting-win-x64` 构建产物）。
 
 架构细节见 [ARCHITECTURE.md](ARCHITECTURE.md)。

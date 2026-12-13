@@ -103,6 +103,10 @@ fn config(root: &Path, base_url: &str) -> HeadlessConfig {
         approval: drust_headless::ApprovalMode::Allow,
         subagents: true,
         async_agents: false,
+        plan_mode: false,
+        goal_rounds: 1,
+        price_input: None,
+        price_output: None,
         mcp: true,
         preset: None,
         approver: None,
@@ -349,4 +353,76 @@ fn subagent_sessions_stay_out_of_the_session_list() {
     let rows = list_sessions(data_dir.path()).expect("list sessions");
     assert_eq!(rows.len(), 1, "only the parent belongs in the sidebar");
     assert_eq!(rows[0].origin, "headless");
+}
+
+#[tokio::test]
+async fn a_configured_price_table_prices_the_usage_record() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = FakeServer::start(HELLO_BODY).await;
+    let mut config = config(dir.path(), &server.base_url);
+    config.price_input = Some(1.0);
+    config.price_output = Some(2.0);
+
+    run_turn(&config, "say hello", None).await.expect("turn");
+
+    let usage = read_lines(&dir.path().join("usage").join("usage.jsonl"));
+    let record: serde_json::Value = serde_json::from_str(&usage[0]).expect("usage json");
+    assert_eq!(record["priced"], true);
+    let cost = record["cost_usd"].as_f64().expect("cost");
+    // 5 input tokens at $1/M plus 2 output tokens at $2/M.
+    assert!((cost - 0.000_009).abs() < 1e-12, "cost was {cost}");
+    assert!(record.get("parent_session_id").is_none());
+}
+
+#[tokio::test]
+async fn an_unknown_model_is_recorded_as_unpriced() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = FakeServer::start(HELLO_BODY).await;
+    let config = config(dir.path(), &server.base_url);
+
+    run_turn(&config, "say hello", None).await.expect("turn");
+
+    let usage = read_lines(&dir.path().join("usage").join("usage.jsonl"));
+    let record: serde_json::Value = serde_json::from_str(&usage[0]).expect("usage json");
+    assert_eq!(record["priced"], false);
+    assert_eq!(record["cost_usd"], 0.0);
+}
+
+#[tokio::test]
+async fn plan_mode_is_recorded_and_reaches_the_prompt() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = FakeServer::start(HELLO_BODY).await;
+    let mut config = config(dir.path(), &server.base_url);
+    config.plan_mode = true;
+
+    let outcome = run_turn(&config, "plan only", None).await.expect("turn");
+
+    let lines = read_lines(Path::new(&outcome.session_path));
+    assert!(
+        lines.iter().any(|line| line.contains("\"plan.mode\"")),
+        "plan mode event recorded: {lines:#?}"
+    );
+    let bodies = server.request_bodies().await;
+    assert!(
+        bodies[0].contains("计划模式"),
+        "plan prompt reaches the model"
+    );
+}
+
+#[tokio::test]
+async fn a_session_without_a_goal_runs_only_one_turn() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = FakeServer::start(HELLO_BODY).await;
+    let mut config = config(dir.path(), &server.base_url);
+    config.goal_rounds = 4;
+
+    let outcome = run_turn(&config, "say hello", None).await.expect("turn");
+
+    let lines = read_lines(Path::new(&outcome.session_path));
+    let runs = lines
+        .iter()
+        .filter(|line| line.contains("\"run.started\""))
+        .count();
+    assert_eq!(runs, 1, "no goal means no automatic continuation");
+    assert_eq!(server.request_bodies().await.len(), 1);
 }
