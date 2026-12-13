@@ -53,7 +53,7 @@ pub use plugin::{
 pub use projection::ProjectionService;
 pub use prompt::DEFAULT_PERSONA;
 pub use runtime::{assemble, Runtime};
-pub use session::{FsSessionStore, SessionService, SessionStore};
+pub use session::{FsSessionStore, MemorySessionStore, SessionService, SessionStore};
 pub use telemetry::{TelemetryHooks, TelemetryService};
 pub use workspace::WorkspaceWatch;
 

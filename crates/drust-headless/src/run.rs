@@ -422,16 +422,31 @@ fn build_agent(
     runtime: &drust_runtime::Runtime,
     hooks: Option<Arc<dyn RunHooks>>,
 ) -> AgentLoop {
-    let mut agent = AgentLoop::new(
-        runtime.provider.clone(),
-        config.default_model(),
-        runtime.tools.clone(),
-    )
-    .with_system(runtime.system.clone())
-    .with_limits(config.limits)
-    .with_turn_context(runtime.turn_context.clone().unwrap_or_default())
-    .with_approval(runtime.approval.clone())
-    .with_prune_policy(runtime.prune);
+    // PTC 模式下模型只看到 `run_code`：工具表换成只含它的注册表，执行器换成
+    // PTC，程序里的每次工具调用再由宿主按原注册表执行（仍受审批与沙箱约束）。
+    let (tools, ptc_executor) = if config.ptc {
+        let executor = Arc::new(
+            drust_ptc::PtcExecutor::new(
+                Arc::new(drust_ptc::NodeRunner::new()),
+                runtime.tools.clone(),
+                std::time::Duration::from_secs(120),
+            )
+            .allow_all_registered(),
+        );
+        let registry = executor.registry();
+        (
+            registry,
+            Some(executor as Arc<dyn drust_agent::ToolExecutor>),
+        )
+    } else {
+        (runtime.tools.clone(), None)
+    };
+    let mut agent = AgentLoop::new(runtime.provider.clone(), config.default_model(), tools)
+        .with_system(runtime.system.clone())
+        .with_limits(config.limits)
+        .with_turn_context(runtime.turn_context.clone().unwrap_or_default())
+        .with_approval(runtime.approval.clone())
+        .with_prune_policy(runtime.prune);
     if let Some(hooks) = hooks {
         agent = agent.with_hooks(hooks);
     }
@@ -449,6 +464,9 @@ fn build_agent(
     }
     if let Some(asker) = runtime.asker.clone() {
         agent = agent.with_question_asker(asker);
+    }
+    if let Some(executor) = ptc_executor {
+        agent = agent.with_executor(executor);
     }
     agent
 }

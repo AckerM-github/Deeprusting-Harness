@@ -538,6 +538,48 @@ MCP 不再是「启动时一次性握手」：`drust-mcp` 的 `McpHost` 为每�
 `drust mcp restart <NAME>` 在独立进程里重新连这个 server，未配置的名字退出 1。两者都不
 建会话，也不经过 `Runtime::build`。
 
+### 2.32 PTC 执行器：模型只见 `run_code`（`--ptc`）
+
+`ToolExecutor` 是工具执行的 seam，默认实现仍是本进程的 `NativeExecutor`。PTC 模式换的是
+两层：`drust-ptc` 的 `PtcExecutor` 用 node 子进程跑模型写的程序，程序里的每次工具调用
+按逐行 JSON（`{"call":"tool","id","name","arguments"}` → 宿主执行 → `{"id","ok","content"}`）
+回灌给宿主；`AgentLoop` 的工具表同时换成只含 `run_code` 的注册表（`PtcExecutor::registry()`，
+里面的 `RunCodeStub` 被直接调用只会报错，因为真正执行者是 executor）。`allow_all_registered`
+允许程序调用所有已注册工具，但审批与沙箱仍逐次生效；`--ptc` 默认关，开着就需要本机有 node。
+**不内嵌 JS 运行时**：语言与进程模型是宿主的选择，不是日志格式的选择。
+
+### 2.33 插件设置页与单插件重载
+
+`drust_presets::inventory(data_dir, name)` 把合并后的每一行原样交给 UI：`PluginRow { id, plugin,
+kind, critical, config, schema }`，工具行真装配一次拿 `Kernel::plugin_schemas()` 与该行的
+applied/skipped/failed（`PluginReport`），运行时行没有 schema。桌面 `plugins_get` 读它，
+`plugins_set` 把改过的行写成**用户层补丁**（`<data>/plugins.toml`，同 id 用 `merge_patch` 就地合并，
+未改的行不写），所以内置预设不动、下一轮对话生效；保存前 UI 会丢弃「原配置里没有的键」的布尔
+默认值，避免把缺省 true 写成 false。
+
+`Kernel` 现在为每个插件保留独立 `Scope` 与 config，`Kernel::reload(id, config)` 只 dispose 目标
+插件的 effect、移掉它 provide 的服务再用新配置重新 apply；依赖方手里的旧 `Arc` 不会被替换，
+新查表才拿到新实例，坏配置回滚服务表。没有 UI 按钮：插件页写文件 + 下一轮重建已经覆盖真实需求。
+
+### 2.34 内存会话后端与 CLI 管理命令
+
+`SessionWriter` 的存储抽成内部 `Backing { File, Memory(Arc<Mutex<Vec<u8>>>) }`（不泛型化，
+因为日志格式与锁语义不该随后端分叉）：`create_in_memory` / `open_in_memory` / `read_memory`
+与文件路径共用同一套解析（`parse_lines`），同一块内存的第二个 writer 报 `Locked`。
+`drust-runtime` 的 `MemorySessionStore` 实现 `SessionStore`，给测试与将来的嵌入场景用；
+云形态（租约、对象存储、跨设备同步）仍不做。
+
+`delete_session` / `rename_session` 下沉到 `drust-headless::manage`：锁检查、`session.title`
+事件追加、标题 trim 与按字符截 60 都在这里；CLI `drust delete` / `drust rename` 与桌面命令
+共用同一实现，桌面只剩错误文本转换。
+
+### 2.35 中止发生在工具步时，界面说「已停止」
+
+用户在工具执行中按停止，日志会留一条未配对的 `tool.call`，fold 派生一条 `is_error = true`
+的 repair 消息（`"tool result was never recorded…"`）。这一条在日志里必须保留（事实不能改写），
+但渲染层把 `repair == true` 且原因是中止的卡片画成中性的「已停止」而不是红色失败；
+`UiMessage` 因此带一个 `repair` 标志，判断在投影侧、不在日志侧。
+
 ## 3. 事件与关联
 
 - envelope：`seq / ts / run_id? / turn_id? / step_id? / trace_id?` + `type` + `data`。

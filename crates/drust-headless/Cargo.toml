@@ -9,6 +9,7 @@ license.workspace = true
 drust-core = { path = "../drust-core" }
 drust-agent = { path = "../drust-agent" }
 drust-runtime = { path = "../drust-runtime" }
+drust-ptc = { path = "../drust-ptc" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

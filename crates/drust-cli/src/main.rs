@@ -12,9 +12,9 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use drust_headless::{
-    fork_session, list_sessions, resume_turn, run_turn, search_session, search_sessions,
-    ApprovalMode, CompactionPolicy, HeadlessConfig, HeadlessError, OutputMode, RunStatus,
-    TurnOutcome,
+    delete_session, fork_session, list_sessions, rename_session, resume_turn, run_turn,
+    search_session, search_sessions, ApprovalMode, CompactionPolicy, HeadlessConfig, HeadlessError,
+    OutputMode, RunStatus, TurnOutcome,
 };
 use drust_llm::LlmProvider;
 use drust_mcp::{McpHost, McpServerStatus, McpSettings, ServerState};
@@ -101,6 +101,10 @@ struct Cli {
     /// 不在每个 turn 前后记录工作区 git 快照。
     #[arg(long, global = true)]
     no_workspace_diff: bool,
+    /// 换成 PTC 执行：模型只能调 run_code，程序里的工具调用再回灌给宿主
+    /// （需要本机有 node）。
+    #[arg(long, global = true)]
+    ptc: bool,
     /// 要执行的子命令。
     #[command(subcommand)]
     command: Command,
@@ -147,6 +151,27 @@ enum Command {
     /// 列出记录下来的会话，最新的在前。
     Sessions {
         /// 输出 JSON，而不是表格。
+        #[arg(long)]
+        json: bool,
+    },
+    /// 删除一个会话日志。
+    Delete {
+        /// 要删除的会话 id。
+        #[arg(value_name = "SESSION")]
+        session: String,
+        /// 输出 JSON，而不是一行文本。
+        #[arg(long)]
+        json: bool,
+    },
+    /// 重命名一个会话：追加一条标题事件，日志本身不改写。
+    Rename {
+        /// 要重命名的会话 id。
+        #[arg(value_name = "SESSION")]
+        session: String,
+        /// 新标题；多个词按空格拼起来，超过 60 个字符按字符截断。
+        #[arg(value_name = "TITLE", num_args = 1..)]
+        title: Vec<String>,
+        /// 输出 JSON，而不是一行文本。
         #[arg(long)]
         json: bool,
     },
@@ -320,6 +345,7 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
     config.price_input = cli.price_in;
     config.price_output = cli.price_out;
     config.workspace_diff = !cli.no_workspace_diff;
+    config.ptc = cli.ptc;
     config.compaction = Some(CompactionPolicy {
         threshold_tokens: cli.compact_threshold,
         keep_recent: cli.compact_keep_recent,
@@ -396,6 +422,39 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
                     "{}  messages={:<3} seq={:<4} {}",
                     session.id, session.messages, session.last_seq, title
                 );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Delete { session, json } => {
+            delete_session(&config.data_dir, &session)?;
+            if json || cli.mode == Mode::Json {
+                let payload = serde_json::json!({ "session": session, "deleted": true });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!("deleted {session}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Rename {
+            session,
+            title,
+            json,
+        } => {
+            let title = title.join(" ");
+            let row = rename_session(&config.data_dir, &session, &title)?;
+            // 标题事件已经落盘，这里以读回来的值为准（它经过了 trim 与截断）。
+            let title = row.title.unwrap_or(title);
+            if json || cli.mode == Mode::Json {
+                let payload = serde_json::json!({ "session": session, "title": title });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!("renamed {session} -> {title}");
             }
             Ok(ExitCode::SUCCESS)
         }

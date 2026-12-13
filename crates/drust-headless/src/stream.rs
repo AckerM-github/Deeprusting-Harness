@@ -37,6 +37,10 @@ pub struct UiMessage {
     /// 该 tool result 是否为错误；为 false 时序列化时省略该字段。
     #[serde(skip_serializing_if = "is_false")]
     pub is_error: bool,
+    /// 这条消息是否由 fold 补出来的修复占位（原调用没有留下结果）；为 false 时省略。
+    /// UI 用它把「用户中途停止」画成中性的已停止，而不是工具失败。
+    #[serde(skip_serializing_if = "is_false")]
+    pub repair: bool,
     /// 创建时间，epoch 毫秒。
     pub created_at: i64,
 }
@@ -90,6 +94,7 @@ impl UiMessage {
                 .as_ref()
                 .map(|id| id.as_str().to_string()),
             is_error: message.is_error,
+            repair: message.id.is_repair(),
             created_at: message.created_at,
         }
     }

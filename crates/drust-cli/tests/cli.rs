@@ -72,14 +72,20 @@ fn compaction_budgets_are_discoverable_and_can_be_disabled() {
     );
 }
 
-// plan / goal-rounds / price-in / price-out 出现在 --help。
+// plan / goal-rounds / price-in / price-out / ptc 出现在 --help。
 #[test]
 fn plan_goal_and_price_flags_are_discoverable() {
     let dir = tempfile::tempdir().expect("tempdir");
     let help = drust(&["--help"], dir.path());
     assert!(help.status.success());
     let help = stdout(&help);
-    for flag in ["--plan", "--goal-rounds", "--price-in", "--price-out"] {
+    for flag in [
+        "--plan",
+        "--goal-rounds",
+        "--price-in",
+        "--price-out",
+        "--ptc",
+    ] {
         assert!(help.contains(flag), "{flag} missing from:\n{help}");
     }
 }
@@ -446,4 +452,146 @@ fn mcp_status_rejects_an_unknown_startup_policy() {
     let output = drust(&["mcp", "status"], dir.path());
     assert_eq!(output.status.code(), Some(1));
     assert!(stderr(&output).contains("startup"), "{}", stderr(&output));
+}
+
+/// 在临时数据目录里写一个只有 header 的会话日志，返回它的 id。
+///
+/// 只写 header 就够了：删除与重命名只关心文件是否存在、锁是否空闲。
+fn write_session(data_dir: &std::path::Path) -> String {
+    let id = "session-11111111-1111-4111-8111-111111111111".to_string();
+    let dir = data_dir.join("sessions");
+    std::fs::create_dir_all(&dir).expect("mkdir sessions");
+    // 用 json! 构造，Windows 路径里的反斜杠由序列化器负责转义。
+    let header = serde_json::json!({
+        "type": "session",
+        "schema": 1,
+        "id": id,
+        "created_at": 1_764_000_000_000_i64,
+        "cwd": data_dir.display().to_string(),
+        "preset": "standard",
+        "parent_id": null,
+        "origin": "user",
+        "delegation_depth": 0,
+    });
+    std::fs::write(dir.join(format!("{id}.jsonl")), format!("{header}\n")).expect("write session");
+    id
+}
+
+// delete 与 rename 在顶层 help 里可见。
+#[test]
+fn delete_and_rename_are_discoverable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let help = drust(&["--help"], dir.path());
+    assert!(help.status.success(), "{}", stderr(&help));
+    let body = stdout(&help);
+    assert!(body.contains("delete"), "{body}");
+    assert!(body.contains("rename"), "{body}");
+}
+
+// 重命名后标题出现在 sessions 列表里，日志文件原地保留。
+#[test]
+fn rename_updates_the_title_listed_by_sessions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let id = write_session(dir.path());
+
+    let output = drust(&["rename", id.as_str(), "planned", "work"], dir.path());
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output).trim(),
+        format!("renamed {id} -> planned work")
+    );
+
+    let listed = drust(&["sessions", "--json"], dir.path());
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&listed)).expect("sessions json");
+    let rows = rows.as_array().expect("an array of sessions");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], serde_json::json!(id));
+    assert_eq!(rows[0]["title"], serde_json::json!("planned work"));
+    assert!(dir
+        .path()
+        .join("sessions")
+        .join(format!("{id}.jsonl"))
+        .exists());
+}
+
+// rename 支持 --mode json，输出的是截断后的实际标题。
+#[test]
+fn rename_can_be_asked_for_json_and_truncates_the_title() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let id = write_session(dir.path());
+    let long = "汉".repeat(70);
+
+    let output = drust(
+        &["--mode", "json", "rename", id.as_str(), long.as_str()],
+        dir.path(),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let payload: serde_json::Value = serde_json::from_str(&stdout(&output)).expect("rename json");
+    assert_eq!(payload["session"], serde_json::json!(id));
+    assert_eq!(payload["title"], serde_json::json!("汉".repeat(60)));
+}
+
+// 删除后文件消失；同一个 id 再删就是未知会话（退出码 1）。
+#[test]
+fn delete_removes_the_log_and_reports_unknown_on_retry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let id = write_session(dir.path());
+    let path = dir.path().join("sessions").join(format!("{id}.jsonl"));
+
+    let output = drust(&["delete", id.as_str()], dir.path());
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output).trim(), format!("deleted {id}"));
+    assert!(!path.exists(), "the log is gone");
+
+    let again = drust(&["delete", id.as_str()], dir.path());
+    assert_eq!(again.status.code(), Some(1));
+    assert!(stderr(&again).contains("no session"), "{}", stderr(&again));
+}
+
+// 非法 id、空标题、未知会话三类输入都失败且各报各的错。
+#[test]
+fn rename_and_delete_reject_bad_input() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let id = write_session(dir.path());
+
+    let malformed = drust(&["rename", "nope", "title"], dir.path());
+    assert_eq!(malformed.status.code(), Some(1));
+    assert!(
+        stderr(&malformed).contains("invalid session id"),
+        "{}",
+        stderr(&malformed)
+    );
+
+    let empty = drust(&["rename", id.as_str(), ""], dir.path());
+    assert_eq!(empty.status.code(), Some(1));
+    assert!(
+        stderr(&empty).contains("cannot be empty"),
+        "{}",
+        stderr(&empty)
+    );
+
+    let unknown = "session-00000000-0000-4000-8000-000000000000";
+    let output = drust(&["rename", unknown, "title"], dir.path());
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("no session"),
+        "{}",
+        stderr(&output)
+    );
+    let output = drust(&["delete", unknown], dir.path());
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("no session"),
+        "{}",
+        stderr(&output)
+    );
+
+    let malformed = drust(&["delete", "nope"], dir.path());
+    assert_eq!(malformed.status.code(), Some(1));
+    assert!(
+        stderr(&malformed).contains("invalid session id"),
+        "{}",
+        stderr(&malformed)
+    );
 }

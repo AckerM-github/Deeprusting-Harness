@@ -94,6 +94,14 @@ pub struct Settings {
     pub async_agents: bool,
     /// 新 turn 是否以 plan 模式启动（只读，直到模型退出该模式）。
     pub plan_mode: bool,
+    /// 新会话首次运行后是否让模型顺手起个标题（会多一次小请求）。
+    pub auto_title: bool,
+    /// 自动压缩的触发阈值（token 数）；0 表示不自动压缩。
+    pub compact_threshold: u64,
+    /// 压缩时保留在上下文里的最近消息条数。
+    pub compact_keep_recent: usize,
+    /// 至少要有多少条消息才允许压缩。
+    pub compact_min_messages: usize,
 }
 
 impl Default for Settings {
@@ -111,6 +119,12 @@ impl Default for Settings {
             async_agents: true,
             // 默认从普通（可读写）模式开始，除非用户主动开启 plan 模式。
             plan_mode: false,
+            // 窗口里侧边栏要显示标题，默认让模型给新会话起名。
+            auto_title: true,
+            // 与 loop 的默认压缩策略一致：6000 token 触发，保留最近 6 条，至少 4 条才压。
+            compact_threshold: 6000,
+            compact_keep_recent: 6,
+            compact_min_messages: 4,
         }
     }
 }
@@ -179,6 +193,10 @@ impl Settings {
             sandbox: self.sandbox_level().name().to_string(),
             async_agents: self.async_agents,
             plan_mode: self.plan_mode,
+            auto_title: self.auto_title,
+            compact_threshold: self.compact_threshold,
+            compact_keep_recent: self.compact_keep_recent,
+            compact_min_messages: self.compact_min_messages,
         }
     }
 
@@ -241,4 +259,12 @@ pub struct SettingsView {
     pub async_agents: bool,
     /// 新 turn 是否以 plan 模式启动。
     pub plan_mode: bool,
+    /// 新会话是否自动起标题。
+    pub auto_title: bool,
+    /// 压缩阈值（token）；0 表示关闭。
+    pub compact_threshold: u64,
+    /// 压缩时保留的最近消息条数。
+    pub compact_keep_recent: usize,
+    /// 允许压缩所需的最少消息条数。
+    pub compact_min_messages: usize,
 }

@@ -1126,6 +1126,11 @@ html.window-maximized .app {
   border-color: color-mix(in srgb, var(--dr-danger) 34%, transparent);
 }
 
+/* 用户中止后补出来的修复占位：中性提示，不是失败（日志里仍是 is_error）。 */
+.tool-card[data-state='stopped'] {
+  border-color: color-mix(in srgb, var(--dr-warning) 26%, transparent);
+}
+
 .tool-head {
   display: flex;
   align-items: center;
@@ -1160,6 +1165,10 @@ html.window-maximized .app {
 
 .tool-card[data-state='error'] .tool-glyph {
   color: var(--dr-danger);
+}
+
+.tool-card[data-state='stopped'] .tool-glyph {
+  color: var(--dr-warning);
 }
 
 .tool-name {
@@ -1201,6 +1210,10 @@ html.window-maximized .app {
 
 .tool-card[data-state='error'] .tool-status {
   color: var(--dr-danger);
+}
+
+.tool-card[data-state='stopped'] .tool-status {
+  color: var(--dr-warning);
 }
 
 .spinner {
@@ -2017,6 +2030,29 @@ html.window-maximized .app {
   gap: 5px;
 }
 
+/* 一行放多个数字输入（压缩参数）：标签在上、输入在下，窄窗口也不换行。 */
+.settings-inline {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.settings-inline-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.settings-inline-label {
+  font-size: var(--dr-fs-micro);
+  color: var(--dr-muted);
+}
+
+.settings-inline .settings-input {
+  height: 30px;
+  padding: 0 8px;
+}
+
 .settings-field-head {
   display: flex;
   align-items: center;
@@ -2189,6 +2225,139 @@ html.window-maximized .app {
   color: var(--dr-muted);
 }
 
+/* --------------------------------------------------------- 预设插件 -- */
+/* 设置里的插件页：每行一个插件，按 JSON Schema 渲染最小表单。 */
+
+.settings-plugins {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--dr-border);
+}
+
+.settings-plugins-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.settings-plugins-title {
+  font-size: var(--dr-fs-sm);
+  font-weight: 600;
+  color: var(--dr-muted-fg);
+}
+
+.settings-plugins-meta {
+  font-size: var(--dr-fs-xs);
+  color: var(--dr-muted);
+}
+
+.plugin-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.plugin-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--dr-border);
+  border-radius: var(--dr-radius-md, 10px);
+  background: var(--dr-surface-1, rgba(255, 255, 255, 0.02));
+}
+
+.plugin-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.plugin-id {
+  font-family: var(--dr-font-mono);
+  font-size: var(--dr-fs-xs);
+  color: var(--dr-fg);
+}
+
+.plugin-badge {
+  padding: 1px 6px;
+  border: 1px solid var(--dr-border);
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--dr-muted);
+}
+
+.plugin-badge-critical {
+  color: var(--dr-warning);
+  border-color: color-mix(in srgb, var(--dr-warning) 35%, transparent);
+}
+
+.plugin-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+}
+
+.plugin-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.plugin-field-check {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--dr-fs-xs);
+  color: var(--dr-muted-fg);
+}
+
+.plugin-field-label {
+  font-family: var(--dr-font-mono);
+  font-size: var(--dr-fs-xs);
+  color: var(--dr-muted);
+}
+
+.plugin-field .settings-input {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.plugin-json {
+  font-family: var(--dr-font-mono);
+  font-size: var(--dr-fs-xs);
+  line-height: 1.5;
+  resize: vertical;
+  min-height: 76px;
+}
+
+.plugin-hint {
+  font-size: var(--dr-fs-xs);
+  color: var(--dr-muted);
+}
+
+.plugin-error {
+  font-size: var(--dr-fs-xs);
+  color: var(--dr-danger);
+}
+
+.plugin-error-text {
+  color: var(--dr-danger);
+}
+
+.settings-plugins-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
 /* ------------------------------------------------------------- 用量 -- */
 /* 设置里的用量面板：统计项、网格与按日柱状图。 */
 

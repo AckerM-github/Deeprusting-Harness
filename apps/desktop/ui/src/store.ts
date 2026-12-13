@@ -76,6 +76,7 @@ export function toolBlock(tool: ToolState): Block {
     arguments: tool.arguments,
     content: tool.content,
     isError: !!tool.isError,
+    repair: !!tool.repair,
     durationMs: tool.durationMs == null ? null : tool.durationMs,
     status: tool.status || "done",
   };
@@ -135,6 +136,7 @@ export function blocksFrom(messages: WireMessage[] | undefined, compactions?: Co
             arguments: tool.arguments,
             content: message.text || "",
             isError: !!message.isError,
+            repair: !!message.repair,
             durationMs: null,
             status: message.isError ? "error" : "done",
           };
@@ -148,6 +150,7 @@ export function blocksFrom(messages: WireMessage[] | undefined, compactions?: Co
         arguments: "",
         content: message.text || "",
         isError: !!message.isError,
+        repair: !!message.repair,
         durationMs: null,
         status: message.isError ? "error" : "done",
       };

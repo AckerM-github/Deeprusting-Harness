@@ -4,14 +4,11 @@
 //! （见 state.rs）、计划任务（见 schedule.rs）；这里只做参数校验、调用后端，
 //! 并把结果或错误转成前端能消费的 JSON / 字符串。
 
-use drust_core::SessionId;
 use drust_headless::{
     list_rows, load_view, run_turn_streaming, search_sessions, CancelToken, SearchResults,
     SessionRow, SessionViewDto, TurnEvent,
 };
-use drust_session::event::TitleData;
-use drust_session::paths::{lock_file, session_file, sessions_dir};
-use drust_session::{EventIds, EventKind, SessionWriter};
+use drust_presets::{inventory, save_plugin_patch, PluginInventory, PluginPatch};
 use drust_telemetry::UsageSummary;
 use serde::Serialize;
 use tauri::ipc::Channel;
@@ -21,9 +18,6 @@ use crate::question::Reply;
 use crate::schedule::Schedule;
 use crate::settings::{SandboxLevel, SettingsView};
 use crate::state::AppState;
-
-/// 重命名会话允许的最长标题，按字符（不是字节）计。
-const MAX_TITLE_CHARS: usize = 60;
 
 /// 一轮对话结束后的回执。
 #[derive(Debug, Clone, Serialize)]
@@ -69,6 +63,14 @@ pub struct SettingsPatch {
     pub async_agents: Option<bool>,
     /// 是否开启计划模式。
     pub plan_mode: Option<bool>,
+    /// 是否自动给新会话起标题。
+    pub auto_title: Option<bool>,
+    /// 压缩阈值（token）；0 表示关闭。
+    pub compact_threshold: Option<u64>,
+    /// 压缩时保留的最近消息条数。
+    pub compact_keep_recent: Option<usize>,
+    /// 允许压缩所需的最少消息条数。
+    pub compact_min_messages: Option<usize>,
 }
 
 /// 修改设置：空字符串清空字段，`None` 保持不变。
@@ -86,6 +88,10 @@ pub fn settings_set(
         sandbox,
         async_agents,
         plan_mode,
+        auto_title,
+        compact_threshold,
+        compact_keep_recent,
+        compact_min_messages,
     } = patch;
     let mut settings = state.settings();
     if let Some(value) = base_url {
@@ -113,6 +119,20 @@ pub fn settings_set(
     }
     if let Some(value) = plan_mode {
         settings.plan_mode = value;
+    }
+    if let Some(value) = auto_title {
+        settings.auto_title = value;
+    }
+    // 阈值允许为 0（关闭）；另外两个与压缩算法的假设绑定，超出范围就夹到可用区间，
+    // 避免一个手滑的数字让压缩永远不触发或者把最近上下文压没。
+    if let Some(value) = compact_threshold {
+        settings.compact_threshold = value;
+    }
+    if let Some(value) = compact_keep_recent {
+        settings.compact_keep_recent = value.clamp(1, 50);
+    }
+    if let Some(value) = compact_min_messages {
+        settings.compact_min_messages = value.clamp(1, 20);
     }
     state.update_settings(settings)?;
     Ok(state.settings_view())
@@ -175,18 +195,13 @@ pub fn session_load(
 }
 
 /// 删除一个会话日志；仍有活着的写入者持有锁时拒绝删除。
+///
+/// 语义在 headless 里（`drust_headless::delete_session`），桌面只做错误文本的
+/// 转换，免得两处对「会话不存在 / 正在写入」的判断渐渐走偏。
 #[tauri::command]
 pub fn session_delete(state: State<'_, AppState>, session_id: String) -> Result<bool, String> {
-    let id = SessionId::parse(&session_id).map_err(|err| err.to_string())?;
-    let dir = sessions_dir(state.data_dir());
-    if lock_file(&dir, &id).exists() {
-        return Err("session is being written: try again after the current turn".to_string());
-    }
-    let path = session_file(&dir, &id);
-    if !path.exists() {
-        return Err("unknown session".to_string());
-    }
-    std::fs::remove_file(&path).map_err(|err| err.to_string())?;
+    drust_headless::delete_session(state.data_dir(), &session_id)
+        .map_err(|err| err.to_string())?;
     eprintln!("[drust-desktop] session_delete {session_id}");
     Ok(true)
 }
@@ -201,29 +216,8 @@ pub fn session_rename(
     session_id: String,
     title: String,
 ) -> Result<bool, String> {
-    let id = SessionId::parse(&session_id).map_err(|err| err.to_string())?;
-    let title = title.trim().to_string();
-    if title.is_empty() {
-        return Err("a session title cannot be empty".to_string());
-    }
-    if title.chars().count() > MAX_TITLE_CHARS {
-        return Err(format!(
-            "a session title cannot be longer than {MAX_TITLE_CHARS} characters"
-        ));
-    }
-    let dir = sessions_dir(state.data_dir());
-    let mut writer = SessionWriter::open(&dir, id).map_err(|err| err.to_string())?;
-    writer
-        .append(
-            // `session.title` 是自由事件：属于会话本身，不属于某个 step。
-            EventIds::default(),
-            EventKind::SessionTitle(TitleData {
-                title,
-                source: "user".to_string(),
-            }),
-        )
+    drust_headless::rename_session(state.data_dir(), &session_id, &title)
         .map_err(|err| err.to_string())?;
-    drop(writer);
     eprintln!("[drust-desktop] session_rename {session_id}");
     Ok(true)
 }
@@ -275,6 +269,40 @@ pub fn schedule_toggle(
 #[tauri::command]
 pub fn schedule_delete(state: State<'_, AppState>, id: String) -> Result<bool, String> {
     state.schedules().delete(&id)
+}
+
+/// 一条插件配置补丁：只带 id 与新配置，其余字段沿用预设里的行。
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct PluginPatchInput {
+    /// 目标插件 id。
+    pub id: String,
+    /// 合并进该行 config 的 JSON。
+    pub config: serde_json::Value,
+}
+
+/// 读出预设的插件清单：行、schema 与工具行的装配预检结果。
+#[tauri::command]
+pub fn plugins_get(state: State<'_, AppState>) -> Result<PluginInventory, String> {
+    inventory(Some(state.data_dir()), "standard").map_err(|err| err.to_string())
+}
+
+/// 把界面上改过的插件配置写进数据目录的 plugins.toml，并返回新的清单。
+///
+/// 写回的是用户层补丁：内置预设不动，下一次装配（下一轮对话）才生效。
+#[tauri::command]
+pub fn plugins_set(
+    state: State<'_, AppState>,
+    patches: Vec<PluginPatchInput>,
+) -> Result<PluginInventory, String> {
+    let patches: Vec<PluginPatch> = patches
+        .into_iter()
+        .map(|patch| PluginPatch {
+            id: patch.id,
+            config: patch.config,
+        })
+        .collect();
+    save_plugin_patch(state.data_dir(), "standard", &patches).map_err(|err| err.to_string())?;
+    inventory(Some(state.data_dir()), "standard").map_err(|err| err.to_string())
 }
 
 /// 跑一轮对话，把进度事件流式推给窗口。

@@ -8,6 +8,8 @@ import type {
   Bridge,
   QuestionAnswerPayload,
   QuestionAsked,
+  PluginInventory,
+  PluginPatch,
   SearchResults,
   ScheduleEntry,
   ScheduleInput,
@@ -245,6 +247,14 @@ export function createTauriBridge(invoke: TauriInvoke, Channel: ChannelCtor<unkn
 
     async scheduleDelete(id: string): Promise<boolean> {
       return (await invoke("schedule_delete", { id })) as boolean;
+    },
+
+    async pluginsGet(): Promise<PluginInventory> {
+      return (await invoke("plugins_get")) as PluginInventory;
+    },
+
+    async pluginsSet(patches: PluginPatch[]): Promise<PluginInventory> {
+      return (await invoke("plugins_set", { patches })) as PluginInventory;
     },
 
     async windowControl(action: "minimize" | "toggle-maximize" | "close"): Promise<boolean> {

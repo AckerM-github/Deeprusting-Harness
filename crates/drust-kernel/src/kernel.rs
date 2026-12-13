@@ -2,8 +2,9 @@
 //!
 //! 负责收集插件、按 `requires`/`optional_requires`/排序提示做拓扑排序并逐个
 //! `apply`，同时记录 [`BuildReport`]。不负责插件 trait 定义、服务存储（见 `ctx`）、
-//! 配置校验（见 `validate`）与错误类型定义。不变量：整次构建共用一个 [`Scope`] 和
-//! 一张服务表，清理按注册逆序执行，并且服务表要等清理全部跑完才清空。
+//! 配置校验（见 `validate`）与错误类型定义。不变量：每个插件 `apply` 时拿到自己的
+//! [`Scope`]，清理按插件应用逆序、插件内按注册逆序执行，并且服务表要等清理全部
+//! 跑完才清空；内核保留每个已应用插件的实例与生效配置，因此可以只重载一个插件。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -12,17 +13,32 @@ use serde_json::Value;
 
 use crate::ctx::{Ctx, Scope, Services};
 use crate::error::{KernelError, Result};
-use crate::plugin::Mounted;
+use crate::plugin::{Mounted, Plugin};
 use crate::validate;
+
+/// 一个已应用插件：实例、生效配置、独立作用域与构建时的 schema。
+struct PluginRecord {
+    /// 插件实例；热重载时用同一实例配新配置重新 `apply`。
+    plugin: Box<dyn Plugin>,
+    /// 生效配置；reload 成功后换成新配置。
+    config: Value,
+    /// 本插件自己的清理作用域与服务登记，重载时整体释放。
+    scope: Scope,
+    /// 构建时取到的 schema，供 `plugin_schemas` 与重载校验复用。
+    schema: Option<Value>,
+}
 
 /// 已应用全部插件的内核。
 pub struct Kernel {
-    // 故意声明在 services 之前：drop 内核时先跑清理回调，此时清理可能用到的
+    // 故意声明在 services 之前：显式 Drop 先跑清理回调，此时清理可能用到的
     // 服务表仍然存活。
     scope: Scope,
     services: Arc<Services>,
+    /// 已应用插件，按应用顺序；每个插件持有自己的作用域与生效配置。
+    plugins: Vec<PluginRecord>,
     report: BuildReport,
-    schemas: Vec<(&'static str, Option<Value>)>,
+    /// 构建时是否启用了 schema 校验；reload 沿用同一开关。
+    validate_config: bool,
 }
 
 impl std::fmt::Debug for Kernel {
@@ -46,8 +62,8 @@ impl Kernel {
 
     /// 生成一个新的上下文句柄，用于晚到的注册。
     ///
-    /// 句柄与内核共用清理作用域，因此通过它登记的 effect 会和插件自己的
-    /// effect 一起被释放。
+    /// 句柄使用内核级作用域：它比所有插件作用域更晚释放，因此通过它登记的
+    /// effect 最先被清理，登记的服务也随内核 dispose 一起清空。
     pub fn ctx(&self, plugin_id: &'static str) -> Ctx {
         Ctx::with_scope(self.services.clone(), plugin_id, self.scope.clone())
     }
@@ -74,22 +90,122 @@ impl Kernel {
     /// 已应用插件的配置 schema，按应用顺序。
     ///
     /// 这是 [`Plugin::schema`](crate::Plugin::schema) 的消费者：宿主可以只为
-    /// 正在运行的插件渲染配置表单，且顺序与运行顺序一致。
+    /// 正在运行的插件渲染配置表单，且顺序与运行顺序一致。热重载不会改变顺序。
     pub fn plugin_schemas(&self) -> Vec<(&'static str, Option<Value>)> {
-        self.schemas.clone()
+        self.plugins
+            .iter()
+            .map(|record| (record.plugin.id(), record.schema.clone()))
+            .collect()
+    }
+
+    /// 某个已应用插件的生效配置；没有该插件时返回 `None`。
+    ///
+    /// 返回的是构建时（或最近一次成功 [`Kernel::reload`] 时）克隆下来的快照，
+    /// 改它不会影响运行中的插件。
+    pub fn plugin_config(&self, id: &str) -> Option<&Value> {
+        self.plugins
+            .iter()
+            .find(|record| record.plugin.id() == id)
+            .map(|record| &record.config)
+    }
+
+    /// 用新配置只重载一个插件。
+    ///
+    /// 流程：校验新配置（构建启用了 [`Builder::validate_config`] 时）→ 释放该插件
+    /// 自己的 [`Scope`]，逆序执行它的清理回调 → 从服务表移除它登记过的类型化服务
+    /// 与裸服务 → 用同一插件实例和新配置 `apply` 到一个新作用域。其他插件的作用域、
+    /// 服务与实例都不动。
+    ///
+    /// 语义：
+    /// - 依赖方在 `apply` 时拿到的 `Arc` 不会被替换：旧实例继续存活到所有引用消失，
+    ///   只是服务表里换成了新实例；重载之后重新查表得到的是新实例。
+    /// - 插件实例本身复用，新配置既不校验（除非构建时开启了校验）也不合并旧配置。
+    /// - 成功时 [`Kernel::applied`]、[`Kernel::plugin_schemas`] 与已应用顺序保持不变。
+    /// - 配置不合法时在动任何东西之前返回 [`KernelError::Config`]，服务表与旧清理
+    ///   回调都原样保留；pointer 用该插件在已应用列表中的位置，与构建时
+    ///   `/plugins/<位置>/config` 的形状一致。
+    /// - 新配置 `apply` 失败时返回 [`KernelError::Apply`] 并把服务表整表回滚到重载前
+    ///   （新 `apply` 登记的服务一并撤销）。但旧作用域的清理回调已经执行过，这一步
+    ///   不可撤销；插件记录保留旧实例与被释放的旧作用域，因此之后 dispose 不会重复
+    ///   执行旧回调。
+    ///
+    /// 未知 id 返回 [`KernelError::UnknownPlugin`]。
+    pub fn reload(&mut self, id: &str, config: &Value) -> Result<()> {
+        let index = self
+            .plugins
+            .iter()
+            .position(|record| record.plugin.id() == id)
+            .ok_or_else(|| KernelError::UnknownPlugin { id: id.to_string() })?;
+
+        // 坏配置必须在任何变更之前被拒绝：先校验，再拆旧实例。
+        if self.validate_config {
+            if let Some(schema) = self.plugins[index].schema.clone() {
+                if let Some(error) = validate::validate(&schema, config) {
+                    return Err(KernelError::Config {
+                        plugin: id.to_string(),
+                        pointer: format!("/plugins/{index}/config{}", error.pointer),
+                        message: error.message,
+                    });
+                }
+            }
+        }
+
+        // 把记录摘出来；成功或失败都原样放回原位，保持应用顺序元数据不变。
+        let mut record = self.plugins.remove(index);
+
+        // 旧实例退场：先跑清理回调，此时服务表还在，清理可以访问服务。
+        record.scope.clone().dispose();
+        // 快照要在旧清理跑完之后拍，失败回滚才不会丢掉清理本身对服务表的修改。
+        let snapshot = self.services.snapshot();
+        self.services.remove_registered(&record.scope);
+
+        // 新实例进场：复用插件实例，把新配置 apply 到全新作用域。
+        let scope = Scope::new();
+        let ctx = Ctx::with_scope(self.services.clone(), record.plugin.id(), scope.clone());
+        tracing::debug!(plugin = id, "reloading plugin");
+        match record.plugin.apply(&ctx, config) {
+            Ok(()) => {
+                record.scope = scope;
+                record.config = config.clone();
+                self.plugins.insert(index, record);
+                Ok(())
+            }
+            Err(source) => {
+                // 新 apply 登记的回调要执行掉；服务表整表回滚到重载前。
+                scope.dispose();
+                self.services.restore(snapshot);
+                self.plugins.insert(index, record);
+                Err(KernelError::Apply {
+                    id: id.to_string(),
+                    source: Box::new(ApplyFailure(source.to_string())),
+                })
+            }
+        }
     }
 
     /// 拆掉内核，执行插件注册的每个清理回调。
     ///
-    /// 清理按注册逆序执行（最后注册的最先跑），全部跑完之后才清空服务表，
-    /// 因此清理期间仍然可以使用服务。drop 内核会执行同样的清理；这个方法只是
-    /// 让拆卸变得显式、可观察。
+    /// 顺序与注册顺序相反：内核级（晚到）作用域先释放，然后按插件应用逆序释放每个
+    /// 插件自己的作用域；插件内部同样按注册逆序执行。全部跑完之后才清空服务表，
+    /// 因此清理期间仍然可以使用服务。drop 内核会执行同样的清理；这个方法只是让
+    /// 拆卸变得显式、可观察。
     ///
     /// 幂等：第二次调用时已经没有可做的事。
     pub fn dispose(&mut self) {
+        // 晚到的注册发生在所有插件之后，按逆序最先清理。
         let scope = std::mem::take(&mut self.scope);
         scope.dispose();
+        for record in self.plugins.iter().rev() {
+            record.scope.clone().dispose();
+        }
         self.services.clear();
+    }
+}
+
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        // 显式清理保证跨插件的释放顺序也是应用逆序（Vec 自身按正序析构）。
+        self.dispose();
     }
 }
 
@@ -352,28 +468,45 @@ impl Builder {
             Ok(order) => order,
             Err(error) => return (Err(error), report),
         };
+        // 每个插件在 apply 前拿到自己的作用域与服务登记：释放该作用域只会撤销
+        // 这一个插件的贡献，单插件热重载因此可以做到。槽位用 `Option` 以便按顺序
+        // 取出实例的所有权。
+        let mut entries: Vec<Option<Mounted>> = entries.into_iter().map(Some).collect();
+        let ordered = order.len();
         let services = Arc::new(Services::new());
-        // 整次构建共用一个 scope：所有插件句柄共享它，清理按全局注册顺序登记，
-        // 释放时逆序执行。它紧跟 `services` 声明，这样构建失败时先 drop scope
-        //（把已登记的清理回滚），再 drop 清理可能访问的服务表。
-        let scope = Scope::new();
-        let mut applied = Vec::with_capacity(order.len());
-        let mut schemas = Vec::with_capacity(order.len());
+        let mut applied = Vec::with_capacity(ordered);
+        let mut records: Vec<PluginRecord> = Vec::with_capacity(ordered);
 
         for index in order {
-            let entry = &entries[index];
-            let id = entry.plugin.id();
-            let schema = entry.plugin.schema();
+            // `order` 是 entries 下标的排列，每个槽位只会被取走一次。
+            let Mounted { plugin, config } = entries[index]
+                .take()
+                .expect("plugin order visits each entry once");
+            let id = plugin.id();
+            let schema = plugin.schema();
+            let scope = Scope::new();
             let ctx = Ctx::with_scope(services.clone(), id, scope.clone());
             tracing::debug!(plugin = id, "applying plugin");
-            match entry.plugin.apply(&ctx, &entry.config) {
+            match plugin.apply(&ctx, &config) {
                 Ok(()) => {
                     applied.push(id);
-                    schemas.push((id, schema));
+                    records.push(PluginRecord {
+                        plugin,
+                        config,
+                        scope,
+                        schema,
+                    });
                 }
                 Err(source) => {
+                    // apply 可能已经登记了清理回调或服务：释放本次作用域来撤销
+                    // 半成品，与旧实现里整个共享作用域在构建失败时被释放一致。
+                    scope.dispose();
                     if fail_fast {
                         report.applied = applied;
+                        // 已应用插件按应用逆序回滚，效果与旧的整作用域释放一致。
+                        for record in records.into_iter().rev() {
+                            record.scope.dispose();
+                        }
                         return (
                             Err(KernelError::Apply {
                                 id: id.to_string(),
@@ -391,7 +524,7 @@ impl Builder {
             }
         }
 
-        if !fail_fast && applied.is_empty() && !entries.is_empty() {
+        if !fail_fast && applied.is_empty() && ordered > 0 {
             return (
                 Err(KernelError::NothingApplied {
                     failed: report.failed.len(),
@@ -403,10 +536,12 @@ impl Builder {
 
         report.applied = applied;
         let kernel = Kernel {
-            scope,
+            // 内核级作用域：晚到的注册比所有插件作用域更晚释放。
+            scope: Scope::new(),
             services,
+            plugins: records,
             report: report.clone(),
-            schemas,
+            validate_config,
         };
         (Ok(kernel), report)
     }
@@ -561,7 +696,8 @@ pub fn valid_plugin_id(id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    //! drust-kernel 的装配测试：依赖排序、错误路径、清理顺序、dispose 语义与 schema 报告。
+    //! drust-kernel 的装配测试：依赖排序、错误路径、清理顺序、dispose 语义、schema 报告
+    //! 与单插件热重载。
     use super::*;
     use crate::plugin::Plugin;
     use parking_lot::Mutex;
@@ -837,5 +973,223 @@ mod tests {
         ctx.effect(move || sink.lock().push(9));
         kernel.dispose();
         assert_eq!(*order.lock(), vec![9]);
+    }
+
+    // ---- 单插件热重载 ----
+
+    /// 一个可重载的插件：按配置写类型化服务与裸服务，并登记可观察的清理回调。
+    struct ConfigService {
+        id: &'static str,
+        order: Arc<Mutex<Vec<u32>>>,
+    }
+
+    /// 配置服务写入的类型化服务，用来区分重载前后的实例。
+    #[derive(Debug, PartialEq, Eq)]
+    struct Counter(u32);
+
+    impl Plugin for ConfigService {
+        fn id(&self) -> &'static str {
+            self.id
+        }
+        fn schema(&self) -> Option<Value> {
+            Some(json!({
+                "type": "object",
+                "required": ["value"],
+                "properties": {
+                    "value": {"type": "integer"},
+                    "effects": {"type": "integer"},
+                    "fail": {"type": "boolean"},
+                },
+                "additionalProperties": false,
+            }))
+        }
+        fn apply(&self, ctx: &Ctx, config: &Value) -> Result<()> {
+            let value = config["value"].as_u64().unwrap_or(0) as u32;
+            let effects = config["effects"].as_u64().unwrap_or(0) as u32;
+            let fail = config["fail"].as_bool().unwrap_or(false);
+            ctx.provide(Counter(value));
+            ctx.provide_raw("value", json!({"n": value}));
+            for index in 1..=effects {
+                let order = self.order.clone();
+                ctx.effect(move || order.lock().push(index));
+            }
+            // 在登记服务与回调之后失败，用来固定回滚语义。
+            if fail {
+                return Err(KernelError::MissingService {
+                    service: "simulated",
+                });
+            }
+            Ok(())
+        }
+    }
+
+    fn config_service(order: &Arc<Mutex<Vec<u32>>>) -> ConfigService {
+        ConfigService {
+            id: "service",
+            order: order.clone(),
+        }
+    }
+
+    #[test]
+    fn reload_replaces_the_service_instance() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut kernel = Builder::default()
+            .mount(Mounted::with_config(
+                config_service(&order),
+                json!({"value": 1}),
+            ))
+            .build()
+            .expect("kernel builds");
+        let before = kernel.get::<Counter>().expect("service");
+        assert_eq!(*before, Counter(1));
+        assert_eq!(kernel.services().get_raw("value"), Some(json!({"n": 1})));
+
+        kernel
+            .reload("service", &json!({"value": 2}))
+            .expect("reload succeeds");
+
+        // 旧 Arc 不会被替换：依赖方手里的引用继续看到旧实例。
+        assert_eq!(*before, Counter(1));
+        let after = kernel.get::<Counter>().expect("service");
+        assert_eq!(*after, Counter(2));
+        assert!(!Arc::ptr_eq(&before, &after));
+        // 重新查表与裸服务都指向新配置。
+        assert_eq!(kernel.services().get_raw("value"), Some(json!({"n": 2})));
+        assert_eq!(kernel.plugin_config("service"), Some(&json!({"value": 2})));
+    }
+
+    #[test]
+    fn reload_runs_only_the_target_plugins_cleanups() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut kernel = Builder::default()
+            .mount(Mounted::with_config(
+                config_service(&order),
+                json!({"value": 1, "effects": 3}),
+            ))
+            .mount(cleaner("other", &order, 3))
+            .build()
+            .expect("kernel builds");
+        // 构建不会执行清理回调。
+        assert!(order.lock().is_empty());
+
+        kernel
+            .reload("service", &json!({"value": 2, "effects": 0}))
+            .expect("reload succeeds");
+        // 只有目标插件的三个回调按逆序跑过，另一个插件不受影响。
+        assert_eq!(*order.lock(), vec![3, 2, 1]);
+
+        kernel.dispose();
+        // 另一个插件的回调在最终 dispose 时各执行一次。
+        assert_eq!(*order.lock(), vec![3, 2, 1, 6, 5, 4]);
+    }
+
+    #[test]
+    fn reload_unknown_plugin_is_an_error() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut kernel = Builder::default()
+            .mount(Mounted::with_config(
+                config_service(&order),
+                json!({"value": 1}),
+            ))
+            .build()
+            .expect("kernel builds");
+
+        let error = kernel
+            .reload("ghost", &json!({"value": 2}))
+            .expect_err("unknown plugin must fail");
+        assert!(matches!(
+            error,
+            KernelError::UnknownPlugin { ref id } if id == "ghost"
+        ));
+        // 报错不动已有的服务与元数据。
+        assert_eq!(*kernel.get::<Counter>().expect("service"), Counter(1));
+        assert_eq!(kernel.plugin_config("ghost"), None);
+        assert_eq!(kernel.applied(), &["service"]);
+    }
+
+    #[test]
+    fn reload_keeps_metadata_order() {
+        let mut kernel = Builder::default()
+            .mount(recorder_plugin())
+            .mount(mark("a", &[], false))
+            .mount(mark("b", &[], false))
+            .build()
+            .expect("kernel builds");
+        let applied = kernel.applied().to_vec();
+        let schemas = kernel.plugin_schemas();
+
+        kernel
+            .reload("a", &json!({"id": "a"}))
+            .expect("reload succeeds");
+
+        assert_eq!(kernel.applied(), applied);
+        assert_eq!(kernel.plugin_schemas(), schemas);
+        assert_eq!(applied, vec!["recorder", "a", "b"]);
+    }
+
+    #[test]
+    fn reload_rejects_invalid_config_and_keeps_services() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut kernel = Builder::default()
+            .validate_config(true)
+            .mount(Mounted::with_config(
+                config_service(&order),
+                json!({"value": 1, "effects": 2}),
+            ))
+            .build()
+            .expect("kernel builds");
+
+        let error = kernel
+            .reload("service", &json!({"value": "bad"}))
+            .expect_err("invalid config must be rejected");
+        match error {
+            KernelError::Config {
+                plugin, pointer, ..
+            } => {
+                assert_eq!(plugin, "service");
+                assert_eq!(pointer, "/plugins/0/config/value");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // 校验先于一切变更：旧服务、旧配置与旧清理回调原样保留。
+        assert_eq!(*kernel.get::<Counter>().expect("service"), Counter(1));
+        assert_eq!(kernel.services().get_raw("value"), Some(json!({"n": 1})));
+        assert_eq!(
+            kernel.plugin_config("service"),
+            Some(&json!({"value": 1, "effects": 2}))
+        );
+        assert!(order.lock().is_empty());
+
+        kernel.dispose();
+        assert_eq!(*order.lock(), vec![2, 1]);
+    }
+
+    #[test]
+    fn failed_reload_rolls_the_service_table_back() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut kernel = Builder::default()
+            .mount(Mounted::with_config(
+                config_service(&order),
+                json!({"value": 1}),
+            ))
+            .build()
+            .expect("kernel builds");
+
+        let error = kernel
+            .reload("service", &json!({"value": 9, "effects": 2, "fail": true}))
+            .expect_err("failing apply must fail the reload");
+        match error {
+            KernelError::Apply { id, .. } => assert_eq!(id, "service"),
+            other => panic!("unexpected {other:?}"),
+        }
+        // 服务表整表回滚：旧实例（而不是失败 apply 写入的 9）仍在。
+        assert_eq!(*kernel.get::<Counter>().expect("service"), Counter(1));
+        assert_eq!(kernel.services().get_raw("value"), Some(json!({"n": 1})));
+        assert_eq!(kernel.plugin_config("service"), Some(&json!({"value": 1})));
+        assert_eq!(kernel.applied(), &["service"]);
+        // 新 apply 登记的回调被释放；旧作用域没有回调，因此最终 dispose 不再新增。
+        assert_eq!(*order.lock(), vec![2, 1]);
+        kernel.dispose();
+        assert_eq!(*order.lock(), vec![2, 1]);
     }
 }

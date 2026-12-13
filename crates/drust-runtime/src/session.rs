@@ -2,17 +2,19 @@
 //!
 //! 装配层只依赖 [SessionStore] 这个抽象：谁来读写会话日志不再由调用方决定，
 //! 而是由 runtime-session 插件行提供。默认实现 [FsSessionStore] 落到
-//! std::fs 上的 jsonl 日志，与 drust-session 的落盘格式完全一致。
+//! std::fs 上的 jsonl 日志，与 drust-session 的落盘格式完全一致；
+//! [MemorySessionStore] 把同样的字节留在进程内，供测试与临时归档使用。
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use drust_core::{now_ms, SessionId};
 use drust_session::paths::session_file;
 use drust_session::{
-    fold, read_session, Event, EventIds, EventKind, LoadedSession, ModelSelectedData, Origin,
-    SessionHeader, SessionView, SessionWriter,
+    create_in_memory, fold, open_in_memory, read_memory, read_session, Event, EventIds, EventKind,
+    LoadedSession, ModelSelectedData, Origin, SessionHeader, SessionView, SessionWriter,
 };
 
 use crate::config::{RuntimeConfig, RuntimeError};
@@ -152,6 +154,140 @@ impl SessionStore for FsSessionStore {
             return Err(RuntimeError::UnknownSession(session.to_string()));
         }
         read_session(&dir, session.clone()).map_err(RuntimeError::Session)
+    }
+
+    fn fold(&self, header: &SessionHeader, events: &[Event]) -> SessionView {
+        fold(header, events)
+    }
+}
+
+/// 内存实现：会话字节留在进程内，进程结束即消失。
+///
+/// 会话表持有每个会话的一份 Arc 克隆，写者关闭后字节仍由表保留；再次打开时
+/// 写者与表共享同一份缓冲，因此追加对 [MemorySessionStore::load] 立即可见。
+/// 与 [FsSessionStore] 的可见行为一致：新建会话同样先写 `model.selected`。
+pub struct MemorySessionStore {
+    /// 会话表：id → header 与日志字节。
+    sessions: Arc<Mutex<HashMap<String, StoredSession>>>,
+    /// 新建会话写进 header 的工作目录。
+    pub cwd: PathBuf,
+    /// 新建会话写进 header 的 preset 名。
+    pub preset: String,
+    /// 新建会话写进 header 的来源。
+    pub origin: Origin,
+    /// model.selected 事件里的 provider 名。
+    pub provider: String,
+    /// model.selected 事件里的模型名。
+    pub model: String,
+}
+
+/// 内存表里的一份会话。
+struct StoredSession {
+    /// 不可变的 header，与字节第 1 行一致。
+    header: SessionHeader,
+    /// 完整的 jsonl 字节，与写者共享。
+    bytes: Arc<Mutex<Vec<u8>>>,
+}
+
+impl MemorySessionStore {
+    /// 从运行时配置派生一个内存存储：header 字段与 [FsSessionStore] 同源。
+    pub fn from_config(config: &RuntimeConfig, provider: &str, model: &str) -> Self {
+        Self {
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            cwd: config.cwd.clone(),
+            preset: config
+                .preset
+                .clone()
+                .unwrap_or_else(|| "standard".to_string()),
+            origin: config.session_origin,
+            provider: provider.to_string(),
+            model: model.to_string(),
+        }
+    }
+
+    /// 读回一个内存会话；未知 id 返回 [RuntimeError::UnknownSession]。
+    ///
+    /// # Errors
+    ///
+    /// id 格式非法、会话不存在，或内存日志损坏时返回错误。
+    pub fn load(&self, id: &str) -> Result<LoadedSession, RuntimeError> {
+        let parsed = SessionId::parse(id)
+            .map_err(|error| RuntimeError::InvalidSessionId(format!("{id}: {error}")))?;
+        self.load_session(&parsed)
+    }
+
+    /// 当前内存里的全部会话 id，按字典序。
+    pub fn ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.sessions().keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    /// 会话表加锁；poison 只说明某个线程 panic 过，表本身仍可信。
+    fn sessions(&self) -> MutexGuard<'_, HashMap<String, StoredSession>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 读回一份会话：先取表的快照，再在缓冲自己的锁里解析，避免长时间占表。
+    fn load_session(&self, session: &SessionId) -> Result<LoadedSession, RuntimeError> {
+        let (header, bytes) = {
+            let table = self.sessions();
+            let stored = table
+                .get(session.as_str())
+                .ok_or_else(|| RuntimeError::UnknownSession(session.to_string()))?;
+            (stored.header.clone(), Arc::clone(&stored.bytes))
+        };
+        // 写者可能正在追加，这里读到的是某一瞬间的完整字节快照。
+        let data = bytes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        read_memory(&header, &data).map_err(RuntimeError::Session)
+    }
+}
+
+impl SessionStore for MemorySessionStore {
+    fn open(&self, _data_dir: &Path, session: Option<&str>) -> Result<SessionWriter, RuntimeError> {
+        match session {
+            None => {
+                let header = SessionHeader::new(
+                    SessionId::new(),
+                    now_ms(),
+                    self.cwd.display().to_string(),
+                    self.preset.clone(),
+                    self.origin,
+                );
+                let id = header.id.clone();
+                let (mut writer, bytes) = create_in_memory(header.clone())?;
+                writer.append(
+                    EventIds::default(),
+                    EventKind::ModelSelected(ModelSelectedData {
+                        provider: self.provider.clone(),
+                        model: self.model.clone(),
+                    }),
+                )?;
+                self.sessions()
+                    .insert(id.to_string(), StoredSession { header, bytes });
+                Ok(writer)
+            }
+            Some(id) => {
+                let parsed = SessionId::parse(id)
+                    .map_err(|error| RuntimeError::InvalidSessionId(format!("{id}: {error}")))?;
+                let (header, bytes) = {
+                    let table = self.sessions();
+                    let stored = table
+                        .get(parsed.as_str())
+                        .ok_or_else(|| RuntimeError::UnknownSession(id.to_string()))?;
+                    (stored.header.clone(), Arc::clone(&stored.bytes))
+                };
+                open_in_memory(header, bytes).map_err(RuntimeError::Session)
+            }
+        }
+    }
+
+    fn read(&self, _data_dir: &Path, session: &SessionId) -> Result<LoadedSession, RuntimeError> {
+        self.load_session(session)
     }
 
     fn fold(&self, header: &SessionHeader, events: &[Event]) -> SessionView {

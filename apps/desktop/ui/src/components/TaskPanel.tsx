@@ -2,7 +2,7 @@
  * 数据来源是 projections（todos / goal），解析交给 lib/projections 的收窄工具，
  * 本组件不发起 IPC、不修改状态，纯展示 + 折叠开关。
  */
-import { listOf, recordOf, textOf } from "../lib/projections";
+import { projectionTodos, recordOf, textOf } from "../lib/projections";
 
 /** 任务面板入参。 */
 export interface TaskPanelProps {
@@ -12,17 +12,6 @@ export interface TaskPanelProps {
   open: boolean;
   /** 点标题栏时切换折叠。 */
   onToggle(): void;
-}
-
-/** 待办行的三态；与 Rust todo 状态一一对应。 */
-type TodoStatus = "completed" | "in_progress" | "pending";
-
-/** 渲染用的待办行。 */
-interface TodoRow {
-  /** 完成状态，决定勾选图标与配色。 */
-  status: TodoStatus;
-  /** 待办正文。 */
-  content: string;
 }
 
 /** 渲染用的目标摘要（projections.goal 收窄后）。 */
@@ -45,12 +34,6 @@ const GOAL_STATUS_LABEL: Record<string, string> = {
   complete: "已完成",
 };
 
-/** 待办状态收窄；未知值一律 pending（宁可显示未完成，也不误标完成）。 */
-function statusOf(value: unknown): TodoStatus {
-  if (value === "completed" || value === "in_progress") return value;
-  return "pending";
-}
-
 /** projections.goal → 目标行；缺失或既未激活又无描述时返回 null（整块隐藏）。 */
 function goalOf(projections: Record<string, unknown>): GoalRow | null {
   const goal = recordOf(projections.goal);
@@ -66,10 +49,7 @@ function goalOf(projections: Record<string, unknown>): GoalRow | null {
  * 都在右侧检查器里，避免把输入区挤成仪表盘。 */
 /** 任务面板；两项都没有时整体 hidden，不占输入区高度。 */
 export function TaskPanel({ projections, open, onToggle }: TaskPanelProps) {
-  const todos = listOf(recordOf(projections.todos)?.items).map<TodoRow>((raw) => {
-    const item = recordOf(raw) ?? {};
-    return { status: statusOf(item.status), content: textOf(item.content) };
-  });
+  const todos = projectionTodos(projections);
   const goal = goalOf(projections);
 
   const completed = todos.filter((todo) => todo.status === "completed").length;

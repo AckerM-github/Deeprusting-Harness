@@ -1,15 +1,18 @@
 //! 会话日志的单写者追加路径。
 //!
-//! 一个会话最多一个写者，用 create_new 创建的锁文件（写者关闭即删除）来保证；
-//! 每个事件是一行紧凑 JSON，每次追加（或批量追加）后都 sync，写失败则回滚到
-//! 写入前的文件末尾偏移，因此读侧永远看不到写了一半的事件。
+//! 一个会话最多一个写者：文件后端用 create_new 创建的锁文件（写者关闭即删除）
+//! 保证，内存后端用进程内的分配地址登记表保证。每个事件是一行紧凑 JSON，每次
+//! 追加（或批量追加）后都 sync，写失败则回滚到写入前的末尾偏移，因此读侧永远
+//! 看不到写了一半的事件。两种落点共用同一套 seq/时间戳与校验规则。
 //!
 //! 本模块不负责读取校验（见 reader）与头信息语义（见 header），只保证“要么整行
-//! 落盘、要么不留痕”。
+//! 落盘、要么不留痕”；进程内缓冲的“落盘”就是字节进入共享 Vec。
 
+use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use drust_core::SessionId;
 
@@ -18,7 +21,7 @@ use crate::error::{Result, SessionError};
 use crate::event::EventKind;
 use crate::header::SessionHeader;
 use crate::paths;
-use crate::reader::read_session;
+use crate::reader::{memory_path, read_memory, read_session};
 
 /// 单行日志（header 或事件）的硬上限，单位字节。
 ///
@@ -27,24 +30,36 @@ pub const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 
 /// 唯一允许向会话日志追加的写者。
 ///
-/// 写者在整个生命周期内持有会话锁，Drop 时释放。
+/// 写者在整个生命周期内持有会话锁，Drop 时释放。落点可以是磁盘文件，也可以是
+/// 进程内缓冲；对外类型不变，调用方不必为第二种后端改写代码。
 pub struct SessionWriter {
-    /// 以追加模式打开的日志句柄。
-    file: File,
+    /// 字节真正写到哪里。
+    backing: Backing,
     /// 会话 ID，同时也是日志文件名的主干。
     session: SessionId,
     /// 不可变的第一行。
     header: SessionHeader,
-    /// 日志的绝对路径。
+    /// 日志路径；内存后端是合成路径（`<memory>/<id>`），不对应真实文件。
     path: PathBuf,
-    /// 锁文件路径，Drop 时删除。
-    lock_path: PathBuf,
+    /// 文件后端的锁文件路径，Drop 时删除；内存后端为 None。
+    lock_path: Option<PathBuf>,
     /// 打开的锁句柄；只要句柄存活，锁就归本写者所有。
     lock: Option<File>,
     /// 最后一个已持久化事件的 seq（空日志为 0）。
     last_seq: u64,
     /// 最后一个已持久化事件的 ts（空日志为 0）。
     last_ts: i64,
+}
+
+/// 写者的实际落点。
+///
+/// 内存落点与读侧共享同一个 `Arc<Mutex<Vec<u8>>>`：缓冲里就是完整的 jsonl 字节
+///（header 行 + 事件行），因此 `read_memory` 能用与文件完全相同的规则解析它。
+enum Backing {
+    /// 追加模式打开的日志文件。
+    File(File),
+    /// 进程内缓冲；写者关闭后字节仍由读取方持有的 Arc 保留。
+    Memory(Arc<Mutex<Vec<u8>>>),
 }
 
 impl SessionWriter {
@@ -106,11 +121,11 @@ impl SessionWriter {
 
         let last = loaded.events.last();
         Ok(Self {
-            file,
+            backing: Backing::File(file),
             session: id,
             header: loaded.header,
             path,
-            lock_path,
+            lock_path: Some(lock_path),
             lock: Some(lock),
             last_seq: last.map_or(0, |event| event.seq),
             last_ts: last.map_or(0, |event| event.ts),
@@ -127,7 +142,7 @@ impl SessionWriter {
         &self.header
     }
 
-    /// 会话日志的绝对路径。
+    /// 会话日志的路径；内存后端返回合成路径，不对应真实文件。
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -146,13 +161,13 @@ impl SessionWriter {
     pub fn append(&mut self, ids: EventIds, kind: EventKind) -> Result<Event> {
         let event = self.next_event(ids, kind)?;
         let line = event_line(&event)?;
-        let start = self.file.seek(SeekFrom::End(0))?;
+        let start = self.end_offset()?;
 
-        if let Err(err) = self.file.write_all(&line) {
+        if let Err(err) = self.write_bytes(&line) {
             self.rollback(start);
             return Err(SessionError::Io(err));
         }
-        if let Err(err) = self.file.sync_data() {
+        if let Err(err) = self.sync_backing() {
             self.rollback(start);
             return Err(SessionError::Io(err));
         }
@@ -194,14 +209,14 @@ impl SessionWriter {
             lines.push(event_line(event)?);
         }
 
-        let start = self.file.seek(SeekFrom::End(0))?;
+        let start = self.end_offset()?;
         for line in &lines {
-            if let Err(err) = self.file.write_all(line) {
+            if let Err(err) = self.write_bytes(line) {
                 self.rollback(start);
                 return Err(SessionError::Io(err));
             }
         }
-        if let Err(err) = self.file.sync_data() {
+        if let Err(err) = self.sync_backing() {
             self.rollback(start);
             return Err(SessionError::Io(err));
         }
@@ -220,21 +235,158 @@ impl SessionWriter {
         Ok(event)
     }
 
+    /// 当前落点末尾的字节偏移。
+    fn end_offset(&mut self) -> std::io::Result<u64> {
+        match &mut self.backing {
+            Backing::File(file) => file.seek(SeekFrom::End(0)),
+            Backing::Memory(buffer) => Ok(lock_bytes(buffer).len() as u64),
+        }
+    }
+
+    /// 把一段字节写到落点末尾。
+    fn write_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        match &mut self.backing {
+            Backing::File(file) => file.write_all(bytes),
+            Backing::Memory(buffer) => {
+                lock_bytes(buffer).extend_from_slice(bytes);
+                Ok(())
+            }
+        }
+    }
+
+    /// 把落点刷到持久介质；内存后端没有持久介质，是真正的无操作。
+    fn sync_backing(&mut self) -> std::io::Result<()> {
+        match &mut self.backing {
+            Backing::File(file) => file.sync_data(),
+            Backing::Memory(_) => Ok(()),
+        }
+    }
+
     /// 写入或 sync 失败后尽力回滚到给定偏移。
     ///
-    /// 用 set_len 截断而不是重写文件；回滚本身也可能失败，此时错误被忽略，
-    /// 但调用方仍会收到最初的 IO 错误——日志已不可信，由上层决定后续处理。
+    /// 截断到写前长度而不是重写；回滚本身也可能失败，此时错误被忽略，但调用方
+    /// 仍会收到最初的 IO 错误——日志已不可信，由上层决定后续处理。
     fn rollback(&mut self, offset: u64) {
-        let _ = self.file.set_len(offset);
+        match &mut self.backing {
+            Backing::File(file) => {
+                let _ = file.set_len(offset);
+            }
+            Backing::Memory(buffer) => {
+                lock_bytes(buffer).truncate(offset as usize);
+            }
+        }
     }
+}
+
+/// 创建一个内存后端会话，返回写者与读写双方共享的字节缓冲。
+///
+/// 返回的 Arc 由调用方保存，读侧从这里取字节；header 行在返回前就已写入缓冲，
+/// 因此刚创建就能被 [crate::reader::read_memory] 读回。写者 Drop 后字节仍由调用
+/// 方持有的 Arc 保留，可再用 [open_in_memory] 重新打开。
+///
+/// # Errors
+///
+/// header 校验失败、序列化失败、行超长，或该缓冲已有写者时返回错误。
+pub fn create_in_memory(header: SessionHeader) -> Result<(SessionWriter, Arc<Mutex<Vec<u8>>>)> {
+    header.validate()?;
+    let id = header.id.clone();
+    let line = header_line(&header)?;
+    let bytes = Arc::new(Mutex::new(line));
+    lock_memory(&bytes, &id)?;
+    let writer = SessionWriter {
+        backing: Backing::Memory(Arc::clone(&bytes)),
+        session: id.clone(),
+        header,
+        path: memory_path(&id),
+        lock_path: None,
+        lock: None,
+        last_seq: 0,
+        last_ts: 0,
+    };
+    Ok((writer, bytes))
+}
+
+/// 为追加而重新打开一份已有的内存日志并取得它的锁。
+///
+/// 打开前先按文件读取的同一套规则校验字节，并确认第 1 行与 `header` 一致；
+/// 同一份缓冲已有写者时返回 [SessionError::Locked]。
+///
+/// # Errors
+///
+/// 内存日志为空、损坏、header 不一致、行超长，或另一个写者正持有它时返回错误。
+pub fn open_in_memory(header: SessionHeader, bytes: Arc<Mutex<Vec<u8>>>) -> Result<SessionWriter> {
+    header.validate()?;
+    // 先完整校验字节再拿锁：一份无法解析的缓冲不该占住写者席位。
+    let loaded = {
+        let data = lock_bytes(&bytes);
+        read_memory(&header, &data)?
+    };
+    lock_memory(&bytes, &header.id)?;
+    let last = loaded.events.last();
+    let id = header.id.clone();
+    Ok(SessionWriter {
+        backing: Backing::Memory(bytes),
+        session: id.clone(),
+        header,
+        path: memory_path(&id),
+        lock_path: None,
+        lock: None,
+        last_seq: last.map_or(0, |event| event.seq),
+        last_ts: last.map_or(0, |event| event.ts),
+    })
 }
 
 impl Drop for SessionWriter {
     fn drop(&mut self) {
         // 必须先关句柄再删锁文件：Windows 不允许删除仍被打开的文件。
         self.lock = None;
-        let _ = std::fs::remove_file(&self.lock_path);
+        if let Some(lock_path) = &self.lock_path {
+            let _ = std::fs::remove_file(lock_path);
+        }
+        if let Backing::Memory(buffer) = &self.backing {
+            unlock_memory(buffer);
+        }
     }
+}
+
+/// 进程内内存后端的单写者锁登记表。
+///
+/// `Arc<Mutex<Vec<u8>>>` 没有位置放锁标记；用 strong_count 判断又会把只是持有
+/// 缓冲的读取方（runtime 的会话表就长期持有一份）误判成写者，所以按分配地址
+/// 登记：写者存活期间持有该 Arc 的强引用，地址不会被回收，登记期内唯一。
+static MEMORY_LOCKS: OnceLock<Mutex<BTreeSet<usize>>> = OnceLock::new();
+
+/// 取得登记表本身。
+fn memory_locks() -> &'static Mutex<BTreeSet<usize>> {
+    MEMORY_LOCKS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+/// 占用一份内存缓冲的写者锁；已被占用时返回 [SessionError::Locked]。
+fn lock_memory(bytes: &Arc<Mutex<Vec<u8>>>, id: &SessionId) -> Result<()> {
+    let key = Arc::as_ptr(bytes) as usize;
+    let mut claimed = memory_locks()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !claimed.insert(key) {
+        return Err(SessionError::Locked(memory_path(id)));
+    }
+    Ok(())
+}
+
+/// 释放一份内存缓冲的写者锁。
+fn unlock_memory(bytes: &Arc<Mutex<Vec<u8>>>) {
+    let key = Arc::as_ptr(bytes) as usize;
+    let _ = memory_locks()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&key);
+}
+
+/// 取得缓冲的互斥访问；poison 只说明某次写入 panic，字节本身仍可信。
+fn lock_bytes(bytes: &Arc<Mutex<Vec<u8>>>) -> MutexGuard<'_, Vec<u8>> {
+    bytes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// 原子地持久化 header，并以追加模式打开日志。
@@ -264,11 +416,11 @@ fn initialize(
 
     let file = OpenOptions::new().append(true).open(&path)?;
     Ok(SessionWriter {
-        file,
+        backing: Backing::File(file),
         session: id,
         header,
         path,
-        lock_path: lock_path.to_path_buf(),
+        lock_path: Some(lock_path.to_path_buf()),
         lock: Some(lock),
         last_seq: 0,
         last_ts: 0,

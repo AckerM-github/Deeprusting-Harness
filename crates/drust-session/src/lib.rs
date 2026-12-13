@@ -37,7 +37,7 @@ pub use fold::{fold, GoalState, SessionView, WorkspaceDiff, WorkspaceFile};
 pub use fork::{fork, ForkError};
 /// 会话 header 与 schema 版本。
 pub use header::{Origin, SessionHeader, SCHEMA};
-/// 读取并校验整份日志。
-pub use reader::{read_session, LoadedSession};
-/// 单写者日志写入器。
-pub use writer::SessionWriter;
+/// 读取并校验整份日志：文件与进程内字节两种来源。
+pub use reader::{read_memory, read_session, LoadedSession};
+/// 单写者日志写入器，含内存后端的构造入口。
+pub use writer::{create_in_memory, open_in_memory, SessionWriter};

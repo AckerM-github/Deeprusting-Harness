@@ -33,6 +33,9 @@ pub enum HeadlessError {
     /// 数据目录下没有这个会话。
     #[error("no session {0}")]
     UnknownSession(String),
+    /// 会话正被另一个写者持有锁，需要等当前 turn 结束后再试。
+    #[error("session {0} is being written: try again after the current turn")]
+    SessionBusy(String),
     /// 当前会话状态下这个调用不成立（调用方用法错误）。
     #[error("{0}")]
     BadUsage(String),

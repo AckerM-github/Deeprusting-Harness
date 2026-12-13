@@ -7,6 +7,9 @@
 import type {
   Bridge,
   CompactionMarker,
+  PluginInventory,
+  PluginPatch,
+  PluginRow,
   ScheduleEntry,
   ScheduleInput,
   SearchHit,
@@ -136,6 +139,61 @@ function chunks(text: string, size: number): string[] {
 }
 
 /** 构造内置演示数据：一个空会话、一个多轮技术对话、三个 agent team 子会话。 */
+/** 预览用的插件清单。行顺序与 standard 预设一致，config 形状与 Rust 侧 schema 对齐。 */
+const mockPlugins: PluginRow[] = [
+  {
+    id: "tool-fs",
+    plugin: "fs",
+    kind: "tool",
+    critical: true,
+    config: { allowed_paths: [] },
+    schema: {
+      type: "object",
+      properties: { allowed_paths: { type: "array", items: { type: "string" } } },
+      additionalProperties: false,
+    },
+  },
+  {
+    id: "tool-shell",
+    plugin: "shell",
+    kind: "tool",
+    critical: true,
+    config: { require_approval: true, timeout_secs: 120 },
+    schema: {
+      type: "object",
+      properties: {
+        require_approval: { type: "boolean" },
+        timeout_secs: { type: "integer", minimum: 1, maximum: 600 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    id: "runtime-provider",
+    plugin: "provider",
+    kind: "runtime",
+    critical: true,
+    config: null,
+    schema: null,
+  },
+  {
+    id: "runtime-telemetry",
+    plugin: "telemetry",
+    kind: "runtime",
+    critical: false,
+    config: null,
+    schema: null,
+  },
+];
+
+/** 每次调用都返回新对象，避免调用方改到 fixture 本身。 */
+function mockPluginInventory(): PluginInventory {
+  return {
+    preset: "standard",
+    rows: mockPlugins.map((row) => ({ ...row })),
+    report: { applied: mockPlugins.map((row) => row.id), skipped: [], error: null },
+  };
+}
 function buildMockStore(): MockStore {
   const base = mockNowSeconds();
   const sessions: MockSession[] = [];
@@ -475,6 +533,10 @@ export function createMockBridge(): Bridge {
     sandbox: "workspace-write",
    asyncAgents: true,
     planMode: false,
+    autoTitle: true,
+    compactThreshold: 6000,
+    compactKeepRecent: 6,
+    compactMinMessages: 4,
    baseUrlFromEnv: false,
     modelFromEnv: false,
   };
@@ -490,6 +552,10 @@ export function createMockBridge(): Bridge {
       sandbox: settings.sandbox,
      asyncAgents: settings.asyncAgents,
       planMode: settings.planMode,
+      autoTitle: settings.autoTitle,
+      compactThreshold: settings.compactThreshold,
+      compactKeepRecent: settings.compactKeepRecent,
+      compactMinMessages: settings.compactMinMessages,
      baseUrlFromEnv: settings.baseUrlFromEnv,
       modelFromEnv: settings.modelFromEnv,
     };
@@ -905,6 +971,17 @@ export function createMockBridge(): Bridge {
       }
      if (typeof patch.asyncAgents === "boolean") settings.asyncAgents = patch.asyncAgents;
       if (typeof patch.planMode === "boolean") settings.planMode = patch.planMode;
+      if (typeof patch.autoTitle === "boolean") settings.autoTitle = patch.autoTitle;
+      /* 阈值 0 合法（关闭压缩）；保留条数与最少条数照 Rust 侧同样夹取。 */
+      if (typeof patch.compactThreshold === "number" && Number.isFinite(patch.compactThreshold)) {
+        settings.compactThreshold = Math.max(0, Math.floor(patch.compactThreshold));
+      }
+      if (typeof patch.compactKeepRecent === "number" && Number.isFinite(patch.compactKeepRecent)) {
+        settings.compactKeepRecent = Math.min(50, Math.max(1, Math.floor(patch.compactKeepRecent)));
+      }
+      if (typeof patch.compactMinMessages === "number" && Number.isFinite(patch.compactMinMessages)) {
+        settings.compactMinMessages = Math.min(20, Math.max(1, Math.floor(patch.compactMinMessages)));
+      }
       if (typeof patch.apiKey === "string" && patch.apiKey.trim() !== "") settings.apiKeySet = true;
       return Promise.resolve(settingsCopy());
     },
@@ -995,6 +1072,19 @@ export function createMockBridge(): Bridge {
         hits: truncated ? hits.slice(0, maxHits) : hits,
         truncated,
       });
+    },
+
+    /* 预览里保存插件配置只改内存；Rust 侧会落 plugins.toml 并在下一轮生效。 */
+    pluginsGet(): Promise<PluginInventory> {
+      return Promise.resolve(mockPluginInventory());
+    },
+
+    pluginsSet(patches: PluginPatch[]): Promise<PluginInventory> {
+      for (const patch of patches) {
+        const row = mockPlugins.find((item) => item.id === patch.id);
+        if (row) row.config = patch.config;
+      }
+      return Promise.resolve(mockPluginInventory());
     },
 
     /* 浏览器预览没有可驱动的 OS 窗口：按钮仍可点，但什么都不发生。 */

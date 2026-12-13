@@ -27,8 +27,13 @@ pub struct LoadedSession {
     pub header: SessionHeader,
     /// 第 2 行起的事件，按顺序。
     pub events: Vec<Event>,
-    /// 读取来源路径。
+    /// 读取来源路径；内存后端为合成路径（`<memory>/<id>`）。
     pub path: PathBuf,
+}
+
+/// 进程内内存后端的合成路径：只用于错误信息与展示，不对应任何真实文件。
+pub(crate) fn memory_path(id: &SessionId) -> PathBuf {
+    PathBuf::from(format!("<memory>/{}", id.as_str()))
 }
 
 /// 读取并校验整份会话日志。
@@ -41,11 +46,47 @@ pub struct LoadedSession {
 pub fn read_session(dir: &Path, id: SessionId) -> Result<LoadedSession> {
     let path = paths::session_file(dir, &id);
     let bytes = std::fs::read(&path)?;
+    let (header, events) = parse_lines(&path, &bytes)?;
+    Ok(LoadedSession {
+        header,
+        events,
+        path,
+    })
+}
+
+/// 读取并校验一份已经在内存里的日志字节。
+///
+/// `header` 必须与字节第 1 行完全一致：不一致说明存储里的元信息与载荷已经分叉，
+/// 此时宁可报错，也不要让上层按错误的 header 折叠事件。
+///
+/// # Errors
+///
+/// 字节为空、带 BOM、某行超长、某行不是合法 JSON、事件校验失败、seq 不连续、
+/// ts 倒退，或解析出的 header 与 `header` 不一致时返回错误。
+pub fn read_memory(header: &SessionHeader, bytes: &[u8]) -> Result<LoadedSession> {
+    header.validate()?;
+    let path = memory_path(&header.id);
+    let (parsed, events) = parse_lines(&path, bytes)?;
+    if parsed != *header {
+        return Err(SessionError::Header(format!(
+            "in-memory session header id {} does not match the provided header id {}",
+            parsed.id, header.id
+        )));
+    }
+    Ok(LoadedSession {
+        header: parsed,
+        events,
+        path,
+    })
+}
+
+/// 解析一段日志字节：第 1 行是 header，其后是事件，逐行校验。
+fn parse_lines(path: &Path, bytes: &[u8]) -> Result<(SessionHeader, Vec<Event>)> {
     if bytes.is_empty() {
-        return Err(SessionError::Empty(path));
+        return Err(SessionError::Empty(path.to_path_buf()));
     }
     if bytes.starts_with(&UTF8_BOM) {
-        return Err(bom_error(&path));
+        return Err(bom_error(path));
     }
 
     let mut lines: Vec<&[u8]> = bytes.split(|byte| *byte == b'\n').collect();
@@ -58,8 +99,8 @@ pub fn read_session(dir: &Path, id: SessionId) -> Result<LoadedSession> {
     let mut lines = lines.into_iter();
     let header_bytes = lines
         .next()
-        .ok_or_else(|| SessionError::Empty(path.clone()))?;
-    let header = parse_header(header_bytes, &path)?;
+        .ok_or_else(|| SessionError::Empty(path.to_path_buf()))?;
+    let header = parse_header(header_bytes, path)?;
 
     let mut events = Vec::new();
     let mut previous_seq = 0u64;
@@ -87,11 +128,7 @@ pub fn read_session(dir: &Path, id: SessionId) -> Result<LoadedSession> {
         events.push(event);
     }
 
-    Ok(LoadedSession {
-        header,
-        events,
-        path,
-    })
+    Ok((header, events))
 }
 
 /// 只读取并校验 header 行。

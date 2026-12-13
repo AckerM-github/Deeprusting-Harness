@@ -60,19 +60,21 @@ function prettyArguments(raw: string): string {
 /* 工具卡片：对齐旧 paintToolCard 的 DOM 与状态推导；结果文本优先 content（旧版还有 text 兜底，类型里没有）。 */
 /** 工具卡片。 */
 export function ToolCard({ tool, defaultOpen }: { tool: ToolState; defaultOpen?: boolean }) {
-  /* 旧 paintToolCard 在构建时就把错误卡片展开；初始值直接带上，避免首帧闪一下。 */
-  const [open, setOpen] = useState(defaultOpen === true || (tool.status !== "running" && tool.isError));
+  /* 修复占位的语义是「用户停了」而不是「工具坏了」：不自动展开，也不画成失败。 */
+  const stopped = !!tool.repair && tool.isError;
+  /* 真正的错误卡片在构建时就展开；初始值直接带上，避免首帧闪一下。 */
+  const [open, setOpen] = useState(defaultOpen === true || (tool.status !== "running" && tool.isError && !stopped));
   /* 用户手动折叠过之后，后续状态更新不再自动展开，否则会跟用户抢控制权。 */
   const userToggled = useRef(false);
-  const state = tool.status === "running" ? "running" : tool.isError ? "error" : "done";
+  const state = tool.status === "running" ? "running" : stopped ? "stopped" : tool.isError ? "error" : "done";
   const summary = summarizeArguments(tool.arguments);
   const argsText = prettyArguments(tool.arguments);
   const resultText = tool.content != null ? String(tool.content) : "";
   const hasResult = resultText !== "";
 
   useEffect(() => {
-    if (!userToggled.current && tool.status !== "running" && tool.isError) setOpen(true);
-  }, [tool.status, tool.isError]);
+    if (!userToggled.current && tool.status !== "running" && tool.isError && !stopped) setOpen(true);
+  }, [tool.status, tool.isError, stopped]);
 
   function toggle(): void {
     userToggled.current = true;
@@ -94,6 +96,11 @@ export function ToolCard({ tool, defaultOpen }: { tool: ToolState; defaultOpen?:
             <>
               <span className="spinner" />
               运行中
+            </>
+          ) : state === "stopped" ? (
+            <>
+              <Icon name="stop" />
+              已停止
             </>
           ) : state === "error" ? (
             <>
@@ -122,7 +129,9 @@ export function ToolCard({ tool, defaultOpen }: { tool: ToolState; defaultOpen?:
             data-error={state === "error" ? "true" : "false"}
             data-empty={hasResult ? "false" : "true"}
           >
-            <div className="tool-section-label">{state === "error" ? "错误" : "结果"}</div>
+            <div className="tool-section-label">
+              {state === "stopped" ? "说明" : state === "error" ? "错误" : "结果"}
+            </div>
             <pre className="tool-pre" hidden={!hasResult}>
               {resultText}
             </pre>

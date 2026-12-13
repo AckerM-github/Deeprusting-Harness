@@ -87,9 +87,12 @@ pub struct HeadlessConfig {
     /// 谁来回答 `ask_user_question`；`None` 表示无人可问，工具以
     /// `question_unavailable` fail closed。
     pub asker: Option<Arc<dyn drust_agent::QuestionAsker>>,
-    /// Whether每一轮前后对工作区做一次 git 快照，并把改动写成
+    /// 每一轮前后是否对工作区做一次 git 快照，并把改动写成
     /// `workspace.changed` 事件（非 git 目录自动跳过）。
     pub workspace_diff: bool,
+    /// 是否把工具执行换成 PTC：模型只能调 `run_code`，程序里的工具调用再经
+    /// 宿主注册表执行。默认关闭，因为需要本机有 node。
+    pub ptc: bool,
     /// 每次工具调用使用的 OS 级隔离。
     ///
     /// `danger-full-access`（默认）行为与过去完全一致；其它模式把命令交给平台
@@ -121,6 +124,7 @@ impl std::fmt::Debug for HeadlessConfig {
             .field("approver", &self.approver.as_ref().map(|_| "<approver>"))
             .field("asker", &self.asker.as_ref().map(|_| "<asker>"))
             .field("workspace_diff", &self.workspace_diff)
+            .field("ptc", &self.ptc)
             .field("sandbox", &self.sandbox)
             .finish()
     }
@@ -152,6 +156,7 @@ impl HeadlessConfig {
             approver: None,
             asker: None,
             workspace_diff: true,
+            ptc: false,
             sandbox: SandboxMode::DangerFullAccess,
         })
     }

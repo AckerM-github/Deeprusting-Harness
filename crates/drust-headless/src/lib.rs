@@ -8,6 +8,7 @@
 
 mod config;
 mod error;
+mod manage;
 mod paths;
 mod run;
 mod search;
@@ -28,6 +29,8 @@ pub use drust_runtime::drust_session::{RunStatus, TurnReason};
 pub use drust_runtime::{FanoutHooks, OutputHooks, OutputMode, TelemetryHooks};
 /// headless 的错误类型与结果别名。
 pub use error::{HeadlessError, Result};
+/// 会话的删除与重命名。
+pub use manage::{delete_session, rename_session};
 /// 数据目录 / 会话目录的解析与创建。
 pub use paths::{data_dir, ensure_sessions_dir, sessions_dir};
 /// 跑一轮、流式跑一轮、跑定时任务、续跑，以及取消句柄与产出结构。

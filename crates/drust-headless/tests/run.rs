@@ -133,6 +133,7 @@ fn config(root: &Path, base_url: &str) -> HeadlessConfig {
         asker: None,
         sandbox: drust_headless::SandboxMode::DangerFullAccess,
         workspace_diff: false,
+        ptc: false,
     }
 }
 
@@ -577,4 +578,29 @@ async fn an_unknown_provider_kind_is_refused_with_the_known_kinds() {
     assert!(matches!(error, HeadlessError::Provider(_)));
     assert!(server.request_bodies().await.is_empty(), "nothing is sent");
     assert!(!dir.path().join("sessions").exists(), "nothing is written");
+}
+
+// PTC 模式把模型可见的工具压到只剩 run_code：其它工具由程序内的 JSON 协议
+// 回灌给宿主执行，所以请求体里不该再出现 list_dir 之类的名字。
+#[tokio::test]
+async fn ptc_mode_offers_only_run_code_to_the_model() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = FakeServer::start(HELLO_BODY).await;
+    let mut config = config(dir.path(), &server.base_url);
+    config.ptc = true;
+
+    let outcome = run_turn(&config, "say hello", None).await.expect("turn");
+    assert_eq!(outcome.text, "hello world");
+
+    let bodies = server.request_bodies().await;
+    assert_eq!(bodies.len(), 1, "one model call");
+    let json = bodies[0].split("\r\n\r\n").nth(1).expect("request body");
+    let body: serde_json::Value = serde_json::from_str(json).expect("json body");
+    let names: Vec<&str> = body["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().expect("tool name"))
+        .collect();
+    assert_eq!(names, vec!["run_code"], "ptc hides every other tool");
 }

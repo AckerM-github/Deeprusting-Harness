@@ -10,6 +10,8 @@ import { estimateTokens, initialState, reduce } from "./store";
 import type {
   ApprovalRequestPayload,
   ErrorBar,
+  PluginInventory,
+  PluginPatch,
   QuestionAnswerPayload,
   QuestionAsked,
   SessionLoad,
@@ -115,6 +117,8 @@ export default function App() {
   const [usageState, setUsageState] = useState("正在读取…");
   const [schedules, setSchedules] = useState<ScheduleEntry[]>([]);
   const [schedulesState, setSchedulesState] = useState("正在读取…");
+  const [plugins, setPlugins] = useState<PluginInventory | null>(null);
+  const [pluginsState, setPluginsState] = useState("正在读取…");
   const [taskPanelOpen, setTaskPanelOpen] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorVisible, setInspectorVisible] = useState(false);
@@ -611,16 +615,49 @@ export default function App() {
     [bridge, refreshSchedules, showToast],
   );
 
+  const refreshPlugins = useCallback(() => {
+    setPluginsState("正在读取…");
+    bridge
+      .pluginsGet()
+      .then((next) => {
+        setPlugins(next);
+        setPluginsState(next.rows.length ? "" : "没有可配置的插件");
+      })
+      .catch((err: unknown) => setPluginsState("插件清单读取失败：" + messageOf(err)));
+  }, [bridge]);
+
+  /* 保存后重读一次：Rust 会把改动合并进 plugins.toml，并重新装配给出新的报告。 */
+  const savePlugins = useCallback(
+    (patches: PluginPatch[]): Promise<boolean> => {
+      if (patches.length === 0) {
+        showToast("插件配置没有改动", "info");
+        return Promise.resolve(true);
+      }
+      return bridge
+        .pluginsSet(patches)
+        .then((next) => {
+          setPlugins(next);
+          showToast("插件配置已保存，下一轮对话生效", "info");
+          return true;
+        })
+        .catch((err: unknown) => {
+          showToast("插件配置保存失败：" + messageOf(err), "error");
+          return false;
+        });
+    },
+    [bridge, showToast],
+  );
   const openSettings = useCallback(() => {
     setUsage(null);
     setUsageState("正在读取…");
     setSettingsOpen(true);
     refreshSchedules();
+    refreshPlugins();
     bridge
       .usageSummary()
       .then((summary) => setUsage(summary))
       .catch((err: unknown) => setUsageState("用量读取失败：" + messageOf(err)));
-  }, [bridge, refreshSchedules]);
+  }, [bridge, refreshPlugins, refreshSchedules]);
 
   const saveSettings = useCallback(
     (patch: SettingsPatch) => {
@@ -989,6 +1026,9 @@ export default function App() {
           onScheduleCreate={createSchedule}
           onScheduleToggle={toggleSchedule}
           onScheduleDelete={deleteSchedule}
+          plugins={plugins}
+          pluginsState={pluginsState}
+          onPluginsSave={savePlugins}
           onClose={() => setSettingsOpen(false)}
           onSave={saveSettings}
           onThemeChange={(nextDark) => applyTheme(nextDark)}

@@ -51,6 +51,8 @@ pub fn run() {
             commands::session_delete,
             commands::session_rename,
             commands::usage_summary,
+            commands::plugins_get,
+            commands::plugins_set,
             commands::session_search,
             commands::schedule_list,
             commands::schedule_create,

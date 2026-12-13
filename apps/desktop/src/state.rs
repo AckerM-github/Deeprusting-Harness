@@ -240,10 +240,18 @@ fn build_config(
         // 窗口负责画进度；stdout 必须保持干净。
         mode: OutputMode::Quiet,
         // 长会话按 loop 的默认阈值压缩，而不是一直增长到 provider 拒绝 prompt。
-        compaction: Some(CompactionPolicy::default()),
+        // 阈值、保留条数与最小条数都来自设置；阈值 0 表示彻底关闭自动压缩。
+        compaction: Some(CompactionPolicy {
+            threshold_tokens: settings.compact_threshold,
+            keep_recent: settings.compact_keep_recent,
+            min_messages: settings.compact_min_messages,
+            // 预算模式（按 token 选块）留给 CLI；窗口只暴露条数口径的三个参数。
+            target_tokens: None,
+        }),
         // 给会话命名会在其首次运行后花一次小模型调用，而这正是侧边栏显示标题、
         // 而不是派生首行的原因。
-        auto_title: true,
+        // 用户可以在设置里关掉这次额外请求；关掉后侧边栏改用首条用户消息推导标题。
+        auto_title: settings.auto_title,
         // 挂上窗口的确认对话框后，需要审批的工具都以它为准。没有对话框时（运行中的应用
         // 不会出现，但测试里可能）headless 默认保持 Allow。
         approval: if settings.ask_shell {
@@ -272,6 +280,7 @@ fn build_config(
         price_output: None,
         // 窗口正是值得展示 diff 卡片的地方，所以保留按 turn 的工作区快照。
         workspace_diff: true,
+        ptc: false,
     })
 }
 

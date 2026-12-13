@@ -19,6 +19,12 @@ pub enum KernelError {
     /// 两个条目的 id 相同。
     #[error("plugin {0} is mounted twice")]
     Duplicate(String),
+    /// 要热重载的插件没有在内核里应用过。
+    #[error("plugin {id} is not applied")]
+    UnknownPlugin {
+        /// 未在内核里找到的插件 id。
+        id: String,
+    },
     /// 插件的 `apply` 失败。
     #[error("plugin {id} failed to apply: {source}")]
     Apply {

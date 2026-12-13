@@ -33,7 +33,7 @@ cargo clippy --offline --all-targets -- -D warnings
 `DRUST_BASE_URL` / `DRUST_MODEL` / `DRUST_API_KEY` 优先于设置文件：`settings_get` 回的是
 **本轮实际生效的值**，来自环境的那几行带「环境变量」标记；在弹窗里保存不会覆盖环境。
 
-## Tauri 命令（共 20 个，均返回 `Result<_, String>`）
+## Tauri 命令（共 22 个，均返回 `Result<_, String>`）
 
 | 分组 | 命令 |
 |---|---|
@@ -43,6 +43,7 @@ cargo clippy --offline --all-targets -- -D warnings
 | 交互 | `approval_decide` / `question_answer` |
 | 查询 | `usage_summary` / `session_search` |
 | 计划任务 | `schedule_list` / `schedule_create` / `schedule_toggle` / `schedule_delete` |
+| 插件 | `plugins_get` / `plugins_set`（读预设清单、写用户层 `plugins.toml`） |
 | 窗口 | `window_control` / `window_is_maximized` / `window_start_drag` |
 
 ## 窗口与外观
@@ -130,8 +131,14 @@ cargo clippy --offline --all-targets -- -D warnings
 ## 设置弹窗
 
 API 地址、模型、系统提示、API Key（只显示「已配置/未配置」，不回填明文）、文件与命令权限
-（只读 / 工作区可写 / 完全访问）、执行命令前是否确认、异步委派、计划模式、计划任务面板，
-以及累计用量（模型不在价目表内时提示「其中 N 次运行未计价，成本按 0 计」）。
+（只读 / 工作区可写 / 完全访问）、执行命令前是否确认、异步委派、计划模式、自动起标题、
+上下文压缩三个阈值（阈值 0 = 关闭）、计划任务面板，以及累计用量（模型不在价目表内时提示
+「其中 N 次运行未计价，成本按 0 计」）。
+
+最底下一节是**预设插件**：`plugins_get` 返回合并后的每一行（id、plugin、工具/运行时、是否必选、
+当前配置、JSON Schema）与一次装配的 applied/skipped/failed；工具行按 schema 渲染布尔/数字/文本/
+枚举/数组字段，没有 schema 的行退到 JSON 文本框。保存只把改过的行写成用户层补丁，内置预设不动，
+下一轮对话才生效。刻意不提供「立刻重载」按钮：装配是整轮的，热替换会让依赖方拿到旧 `Arc`。
 
 计划任务存在 `<data>/schedules.json`（原子写），ticker 每 30 秒检查；到点用
 `origin=schedule` 开新会话后台跑，并向该会话追加 `schedule.fired`。窗口关闭即停，停机期间
@@ -142,6 +149,16 @@ API 地址、模型、系统提示、API Key（只显示「已配置/未配置�
 `ui/dist` 是普通静态页（`base: "./"`），可以直接 `file://` 打开。此时 bridge 落到内存 mock：
 用 `file:///.../apps/desktop/ui/dist/index.html?mock=chat` 能直接看一段示例对话。mock 实现了
 bridge 暴露的全部命令，停止、设置、重命名/删除、用量、搜索离线都能点。
+
+mock 分支不只有 tsc：`mock-e2e.mjs` 用 Edge headless + CDP 真开一遍页面（`?mock=chat`），
+发一轮、开设置、读插件页/计划任务面板，断言没有 JS 错误并截图。
+
+```powershell
+cd apps/desktop/ui; npm run preview -- --port 5181 --strictPort   # 另一个窗口
+cd apps/desktop; node mock-e2e.mjs                                 # 退出码 0 才算过
+```
+
+纯函数有单元测试（vitest）：投影解析、markdown 边界、切轮规则，`cd apps/desktop/ui && npm test`。
 
 ## 本地假 provider
 

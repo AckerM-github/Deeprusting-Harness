@@ -61,6 +61,32 @@ export function projectionWorkspace(
 /** 合法的子代理任务状态；不在表内的未知状态一律降级成 pending。 */
 const TASK_STATUSES: SubagentTaskStatus[] = ["running", "completed", "failed", "cancelled", "pending"];
 
+/** 待办行的三态；与 Rust todo 投影里的 status 字符串一一对应。 */
+export type TodoStatus = "completed" | "in_progress" | "pending";
+
+/** 渲染用的一条待办；content 允许空串（模型可能写下空条目）。 */
+export interface TodoRow {
+  status: TodoStatus;
+  content: string;
+}
+
+/** 待办状态收窄；未知值一律 pending（宁可显示未完成，也不误标完成）。 */
+export function todoStatusOf(value: unknown): TodoStatus {
+  if (value === "completed" || value === "in_progress") return value;
+  return "pending";
+}
+
+/** projections.todos → 待办行；文档形状是 {items:[{content,status}]}。
+ * 空投影、旧会话、非对象条目都降级成空行/空数组，组件不必判空。 */
+export function projectionTodos(
+  projections: Record<string, unknown> | undefined | null,
+): TodoRow[] {
+  return listOf(recordOf(recordOf(projections)?.todos)?.items).map((raw) => {
+    const item = recordOf(raw) ?? {};
+    return { status: todoStatusOf(item.status), content: textOf(item.content) };
+  });
+}
+
 /** 任务状态 → 中文标签；与 types.ts 的 SubagentTaskStatus 一一对应。 */
 export const SUBAGENT_STATUS_LABEL: Record<SubagentTaskStatus, string> = {
   running: "运行中",

@@ -18,6 +18,8 @@
 pub mod error;
 /// 共享工具宿主服务：工具插件都往这里注册。
 pub mod host;
+/// 插件清单与用户层补丁的读写。
+pub mod inventory;
 /// 预设的叠层、加载与 kernel 装配。
 pub mod preset;
 /// 内置工具插件组及其工厂。
@@ -27,6 +29,10 @@ pub mod tools;
 pub use error::PresetError;
 /// 持有共享工具表的 kernel 服务。
 pub use host::ToolHost;
+/// 宿主展示插件清单、写回用户层补丁用的类型与入口。
+pub use inventory::{
+    inventory, save_plugin_patch, PluginInventory, PluginPatch, PluginReport, PluginRow,
+};
 /// 预设加载入口与结果类型。
 pub use preset::{builtin_names, layers, load, load_with, Preset, PresetOptions};
 /// 本 crate 内置的工具插件组。

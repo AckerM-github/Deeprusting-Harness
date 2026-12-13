@@ -118,6 +118,18 @@ core ← session ← kernel / llm / tools ← agent ← runtime / presets ← he
 模型只能调 `exit_plan_mode`（effect 写 `plan.mode = execute`）开门。目标同理：`goal` 工具由循环代答
 （`resolve_goal`），不会真的执行。
 
+**B19 PTC 不内嵌 JS**：`--ptc` 只把工具表换成 `run_code`、执行器换成 `PtcExecutor`（node 子进程，逐行
+JSON 回灌宿主注册表），审批与沙箱仍逐次生效；不把 JS 运行时嵌进进程，也不让 `run_code` 绕过 `Registry`、
+`ApprovalPolicy` 或 `Sandbox`。默认关。
+
+**B20 插件页只写用户层**：设置里的插件编辑只写 `<data>/plugins.toml`（同 id `merge_patch`，未改的行不写），
+内置 `presets/*.toml` 不在运行时被改；保存后下一轮重建 runtime 才生效。不要为了「立刻生效」在装配期
+热替换工具表——`Kernel::reload` 只替换目标插件的服务，依赖方手里的旧 `Arc` 不会被改写。
+
+**B21 存储后端不影响日志语义**：`SessionWriter` 的 `Backing` 只有文件与内存两种，两者共用同一套行解析与
+锁语义；`MemorySessionStore` 用于测试与嵌入，不是「云后端」。加真后端前先定租约、同步与冲突合并，
+不要在 writer 里塞分支。
+
 ## 6. 代码规范
 
 **语言**：注释、文档、提交说明用中文；标识符、协议名、crate 名、事件名保持英文（`fold`、`turn`、`tool.call` 不译）。

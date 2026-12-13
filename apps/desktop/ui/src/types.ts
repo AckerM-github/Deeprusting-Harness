@@ -35,6 +35,8 @@ export interface WireMessage {
   /** 工具名；主要给独立 tool 消息（找不到 owner 时）展示。 */
   name?: string;
   isError?: boolean;
+  /** fold 补出来的修复占位（该调用没有留下结果）；渲染成中性的「已停止」。 */
+  repair?: boolean;
   /** 事件时间戳，秒或毫秒由 store.toMillis 归一。 */
   createdAt?: number;
   /** 会话内消息序号，用于把压缩标记插到正确位置。 */
@@ -127,6 +129,14 @@ export interface SettingsView {
   /** 是否启用异步子代理。 */
   asyncAgents: boolean;
   planMode: boolean;
+  /** 新会话首次回复后是否让模型顺手起标题。 */
+  autoTitle: boolean;
+  /** 自动压缩的触发阈值（token）；0 表示关闭。 */
+  compactThreshold: number;
+  /** 压缩时保留的最近消息条数。 */
+  compactKeepRecent: number;
+  /** 少于这么多条消息就不压缩。 */
+  compactMinMessages: number;
   /** baseUrl 是否来自环境变量：来自环境时只能提示、不能直接用 UI 覆盖。 */
   baseUrlFromEnv: boolean;
   modelFromEnv: boolean;
@@ -142,8 +152,47 @@ export interface SettingsPatch {
   sandbox?: SandboxLevel;
   asyncAgents?: boolean;
   planMode?: boolean;
+  autoTitle?: boolean;
+  /** 0 表示关闭自动压缩。 */
+  compactThreshold?: number;
+  compactKeepRecent?: number;
+  compactMinMessages?: number;
 }
 
+
+/* ------------------------------------------------------------ 插件 -- */
+
+/** 一条插件行：来自预设合并后的层，工具行带 JSON Schema。 */
+export interface PluginRow {
+  id: string;
+  plugin: string;
+  /** tool / runtime。 */
+  kind: string;
+  critical: boolean;
+  config: unknown;
+  /** 工具行的配置 schema；运行时行为 null。 */
+  schema: unknown;
+}
+
+/** 工具行的装配预检：哪些应用了、哪些跳过了、失败原因。 */
+export interface PluginReport {
+  applied: string[];
+  skipped: string[];
+  error: string | null;
+}
+
+/** plugins_get 的返回。 */
+export interface PluginInventory {
+  preset: string;
+  rows: PluginRow[];
+  report: PluginReport;
+}
+
+/** 一条待写回的插件补丁。 */
+export interface PluginPatch {
+  id: string;
+  config: unknown;
+}
 /** 一条定时提示词，由桌面外壳持久化；所有时间都是 epoch 秒。 */
 export interface ScheduleEntry {
   id: string;
@@ -335,6 +384,9 @@ export interface Bridge {
   scheduleCreate(input: ScheduleInput): Promise<ScheduleEntry>;
   scheduleToggle(id: string, paused?: boolean | null): Promise<ScheduleEntry>;
   scheduleDelete(id: string): Promise<boolean>;
+  pluginsGet(): Promise<PluginInventory>;
+  /** 提交改过的插件配置；返回写回之后的新清单。 */
+  pluginsSet(patches: PluginPatch[]): Promise<PluginInventory>;
 }
 
 /* ---------------------------------------------------------- 视图状态 -- */
@@ -360,6 +412,8 @@ export interface ToolState {
   isError: boolean;
   durationMs: number | null;
   status: "running" | "done" | "error";
+  /** 这条结果来自 fold 的修复消息（用户中途停止、工具没来得及记录结果）。 */
+  repair?: boolean;
 }
 
 /** 渲染好的 assistant 块：正文 + 思维链 + 工具列表 + 本轮汇总。 */

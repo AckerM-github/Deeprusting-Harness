@@ -40,6 +40,8 @@ drust run --session <ID> --resume   # 续跑上次中断的 run（不带新 prom
 drust usage                         # token 与成本汇总（按天/按模型/按会话）
 drust search "关键字"                # 扫会话正文，命中带会话 id 与事件 seq
 drust fork <ID> [--at <SEQ>]        # 从某个完整 turn 边界分叉出新会话（源日志只加一条记录）
+drust delete <ID>                   # 删除会话日志（正在写入时拒绝）
+drust rename <ID> "新标题"          # 追加一条 session.title 事件，不改会话头
 drust eval --cases cases.json --recordings run.jsonl   # 离线回放录制的模型回复，跑断言
 drust --mode json run ...           # 每行一个 JSON 事件，便于管道处理
 ```
@@ -65,6 +67,7 @@ drust --mode json run ...           # 每行一个 JSON 事件，便于管道处
 | `--goal-rounds <N>` | 1 | 会话里有 active 目标时自动续跑，最多 N 轮（每轮都是新的 run） |
 | `--price-in` / `--price-out` | 内置价目表 | 覆盖当前模型每百万 token 的输入/输出单价（美元）；未覆盖的模型按内置表查 |
 | `--no-workspace-diff` | 开 | 关掉每轮前后的 git 快照；关掉后不再写 `workspace.changed` |
+| `--ptc` | 关 | PTC 执行：模型只看到 `run_code`，程序里的工具调用由宿主执行（需要本机 node） |
 
 预设是配置而不是代码分支：`presets/standard.toml` 内嵌在二进制里，运行时可被
 `<data-dir>/presets/<name>.toml` 与 `<data-dir>/plugins.toml` 两层补丁覆盖（同 `id` 即 patch）。
@@ -101,6 +104,13 @@ drust --goal-rounds 5 run "把仓库里的 TODO 清空"  # 有 active 目标就�
 drust --price-in 0.27 --price-out 1.10 run "..."  # 覆盖当前模型单价（美元/百万 token）
 ```
 
+PTC 把「工具调用」换成「写一段程序」：模型只看到一个 `run_code`，程序里再按逐行 JSON 调
+宿主注册的工具（审批与沙箱仍逐次生效，不内嵌 JS 运行时，需要本机 node）：
+
+```powershell
+drust --ptc run "统计每个 crate 的测试数量，打印一张表"
+```
+
 ## 数据目录
 
 ```
@@ -134,13 +144,15 @@ cargo build --offline          # 独立 workspace，不参与根 workspace 的�
   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=9222'
   Start-Process .\target\debug\drust-desktop.exe
   node e2e.mjs "列一下当前目录" apps/desktop/e2e
-  # 八个场景一起跑（假 provider 就够，不需要真模型）：
-  node e2e.mjs --scenario normal,approval,abort,rename,search,settings,usage,tasks
+  # 十个场景一起跑（假 provider 就够，不需要真模型）：
+  node e2e.mjs --scenario normal,approval,abort,rename,search,settings,usage,tasks,team,question
   ```
 
   `e2e.mjs` 用 `Runtime.evaluate` 填输入框、点发送、轮询状态，再用 `Page.captureScreenshot`
-  把九个场景（normal/approval/abort/rename/search/settings/usage/tasks/team）的截图写进
+  把十个场景（normal/approval/abort/rename/search/settings/usage/tasks/team/question）的截图写进
   `apps/desktop/shots/`，最后打印一段 JSON（每步的 title/model/status/tokens 与 JS 侧 error）。
+- mock 分支也有端到端：`npm run preview` 后在 `apps/desktop` 跑 `node mock-e2e.mjs`，它用 Edge
+  headless + CDP 打开 `?mock=chat`，真发一轮、开设置、读插件页与计划任务，断言没有 JS 错误。
 - 字体是一套阶梯：latin 用打包进 exe 的 **Inter Variable**（`npm run fonts` 只拷 latin
   子集），等宽用 **JetBrains Mono Variable**；中文走系统的 **Noto Sans SC**（排在 YaHei
   之前，避免 YaHei 的拉丁字形与数字混进来）。字号全走 `--dr-fs-*` 变量，数字 `tabular-nums`。
@@ -167,7 +179,9 @@ cargo build --offline          # 独立 workspace，不参与根 workspace 的�
 - 窗口里能做的事：发送 / **停止本轮**（独立停止按钮或 Esc）、行内**改名**（追加 `session.title` 事件）、
   **删除**会话（锁被占用时拒绝）、侧栏**搜索**（高亮片段）、设置里改 API 地址/模型/系统提示词/API Key
   （来自环境变量的字段带徽标且保存时不发送）、**文件与命令权限**（只读 / 工作区可写 / 完全访问，默认工作区可写）、
-  **异步委派**开关（`spawn_agent` 那组工具）、设置底部看**累计用量**。
+  **异步委派**开关（`spawn_agent` 那组工具）、**自动起标题**、**上下文压缩**三个阈值、设置底部看**累计用量**。
+  另有一页**预设插件**：按 schema 渲染每个插件的可编辑字段（工具行才真有字段），保存写
+  `<data>/plugins.toml` 用户层补丁，下一轮对话生效；运行时插件只显示「没有可编辑配置」。
   一轮进行中可以把 `run.finished` 落成 `cancelled`：取消是每 100ms 轮询的，模型不出字也能停。
 - 设置里还有**计划任务**（`schedules.json` + 30 秒 ticker）：到点用 `origin=schedule` 开一个新会话跑，
   机停期间错过多次只补一次，随窗口退出而停止。
@@ -183,6 +197,7 @@ cargo build --offline          # 独立 workspace，不参与根 workspace 的�
   `ask_user_question` / `web_fetch` / `exit_plan_mode` / `goal`（后两个由循环代答，不真执行）。`web_fetch` 只做 GET：30 秒、重定向 ≤5、512 KiB 截断、HTML 去噪。`shell_persistent` 让同一个解释器跨调用保留 `$x`/`cd`，挂 OS 沙箱时拒绝执行。
   外加 MCP 服务器与委派工具（`subagent` 单个、`team` 并行多任务）。`ask_user_question` 由循环代答：
   桌面端弹框问人，没有 UI 的一方一律失败关闭；`edit_file` 只替换命中字节，CRLF 原样保留。
+  开 `--ptc` 时工具表换成单个 `run_code`（由 `drust-ptc` 的 node 子进程执行，程序内的调用再回灌宿主）。
   工具想改状态时返回 `ToolEffect`，由 loop 写成 `todo.written` / `deliverable.presented` / `task.state`
   事件（工具从不自己写日志）。`jobs` 是进程级后台命令表（start/list/output/kill），`skill` 读
   `<cwd>/.drust/skills/*/SKILL.md`，`memory` 读写 `<cwd>/.drust/MEMORY.md`。

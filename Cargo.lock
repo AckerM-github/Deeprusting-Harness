@@ -320,6 +320,7 @@ version = "0.1.0"
 dependencies = [
  "drust-agent",
  "drust-core",
+ "drust-ptc",
  "drust-runtime",
  "serde",
  "serde_json",
@@ -450,6 +451,21 @@ name = "drust-prompt"
 version = "0.1.0"
 dependencies = [
  "tempfile",
+]
+
+[[package]]
+name = "drust-ptc"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "drust-agent",
+ "drust-core",
+ "drust-llm",
+ "drust-tools",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

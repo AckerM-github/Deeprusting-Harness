@@ -3,8 +3,9 @@
 //! 服务按 `TypeId` 存放在类型表里，插件只能取到自己显式请求的类型；另一张按
 //! 字符串索引的裸 JSON 表（[`Ctx::provide_raw`]）让第三方插件共享
 //! `serde_json::Value` 而无需导出 Rust 类型。每个上下文还持有一个 [`Scope`]：
-//! [`Ctx::effect`] 注册的清理回调在作用域释放时按注册逆序各执行一次，这是
-//! 插件卸载与热重载的基础。本文件不做依赖排序与配置校验。
+//! [`Ctx::effect`] 注册的清理回调在作用域释放时按注册逆序各执行一次，服务注册
+//! （类型化服务的 `TypeId`/类型名与裸服务 key）也记在所属作用域上。两者叠加
+//! 起来才能以插件为单位卸载或热重载。本文件不做依赖排序与配置校验。
 
 use std::any::{type_name, Any, TypeId};
 use std::collections::HashMap;
@@ -86,10 +87,79 @@ impl Services {
         drop(typed);
         drop(raw);
     }
+
+    /// 复制当前两张表。值都是共享指针或小型 JSON，克隆很便宜。
+    pub(crate) fn snapshot(&self) -> ServicesSnapshot {
+        ServicesSnapshot {
+            map: self.map.read().clone(),
+            raw: self.raw.read().clone(),
+        }
+    }
+
+    /// 用快照替换当前两张表。
+    ///
+    /// 热重载失败时用它把服务表恢复到重载前：新 apply 期间写入的任何服务（包括
+    /// 覆盖旧值的条目）都会被撤销。被换下来的旧值先移出锁再析构，避免服务析构时
+    /// 与表互相死锁。
+    pub(crate) fn restore(&self, snapshot: ServicesSnapshot) {
+        let typed = std::mem::replace(&mut *self.map.write(), snapshot.map);
+        let raw = std::mem::replace(&mut *self.raw.write(), snapshot.raw);
+        drop(typed);
+        drop(raw);
+    }
+
+    /// 按作用域登记过的标识移除服务。
+    ///
+    /// 这是热重载里“旧实例退场”的一步：类型化服务按 [`TypeId`] 移除，裸服务按
+    /// key 移除。服务表是 last-writer-wins 的、不记录来源，因此若别的插件后来
+    /// 覆盖过同名服务，那次覆盖也会被移除。
+    pub(crate) fn remove_registered(&self, scope: &Scope) {
+        for (type_id, type_name) in scope.typed_registrations() {
+            if self.map.write().remove(&type_id).is_some() {
+                tracing::trace!(service = type_name, "removed typed service on reload");
+            }
+        }
+        for name in scope.raw_registrations() {
+            self.raw.write().remove(&name);
+        }
+    }
+}
+
+/// 服务表的一份快照：热重载失败时用来整表回滚。
+pub(crate) struct ServicesSnapshot {
+    map: HashMap<TypeId, Service>,
+    raw: HashMap<String, Value>,
+}
+
+/// 一个作用域上登记过的服务贡献，用于热重载时按插件撤销。
+///
+/// 只记录标识——类型化服务记 [`TypeId`] 与类型名，裸服务记 key——不保留服务值。
+/// 同一标识在一个作用域里只记录一次。
+#[derive(Default)]
+struct Registrations {
+    typed: Mutex<Vec<(TypeId, &'static str)>>,
+    raw: Mutex<Vec<String>>,
+}
+
+impl Registrations {
+    fn record_typed<T: 'static>(&self) {
+        let mut typed = self.typed.lock();
+        if !typed.iter().any(|(id, _)| *id == TypeId::of::<T>()) {
+            typed.push((TypeId::of::<T>(), type_name::<T>()));
+        }
+    }
+
+    fn record_raw(&self, name: &str) {
+        let mut raw = self.raw.lock();
+        if !raw.iter().any(|known| known == name) {
+            raw.push(name.to_string());
+        }
+    }
 }
 
 struct ScopeState {
     effects: Mutex<Vec<Effect>>,
+    registrations: Registrations,
     disposed: AtomicBool,
 }
 
@@ -97,6 +167,7 @@ impl ScopeState {
     fn new() -> Self {
         Self {
             effects: Mutex::new(Vec::new()),
+            registrations: Registrations::default(),
             disposed: AtomicBool::new(false),
         }
     }
@@ -162,6 +233,26 @@ impl Scope {
         effects.push(Box::new(cleanup));
     }
 
+    /// 记录一次类型化服务注册；由 [`Ctx`] 的 `provide` 系列调用。
+    pub(crate) fn record_typed<T: 'static>(&self) {
+        self.state.registrations.record_typed::<T>();
+    }
+
+    /// 记录一次裸服务注册；由 [`Ctx::provide_raw`] 调用。
+    pub(crate) fn record_raw(&self, name: &str) {
+        self.state.registrations.record_raw(name);
+    }
+
+    /// 本作用域登记过的类型化服务（`TypeId` 与类型名），按首次注册顺序。
+    pub(crate) fn typed_registrations(&self) -> Vec<(TypeId, &'static str)> {
+        self.state.registrations.typed.lock().clone()
+    }
+
+    /// 本作用域登记过的裸服务 key，按首次注册顺序。
+    pub(crate) fn raw_registrations(&self) -> Vec<String> {
+        self.state.registrations.raw.lock().clone()
+    }
+
     /// 仍在等待执行的回调数量。
     pub fn len(&self) -> usize {
         self.state.effects.lock().len()
@@ -204,7 +295,7 @@ impl Ctx {
         }
     }
 
-    /// 创建一个把清理回调登记到既有作用域上的句柄。
+    /// 创建一个把清理回调与服务登记都记到既有作用域上的句柄。
     pub(crate) fn with_scope(
         services: Arc<Services>,
         plugin_id: &'static str,
@@ -236,12 +327,16 @@ impl Ctx {
     }
 
     /// 注册一个其他插件可以请求的服务。
+    ///
+    /// 注册同时记到本句柄的作用域上，内核重载该插件时按登记撤销服务。
     pub fn provide<T: Send + Sync + 'static>(&self, value: T) {
+        self.scope.record_typed::<T>();
         self.services.provide(value);
     }
 
     /// 注册一个供调用方共享的服务。
     pub fn provide_arc<T: Send + Sync + 'static>(&self, value: Arc<T>) {
+        self.scope.record_typed::<T>();
         self.services.provide_arc(value);
     }
 
@@ -267,6 +362,7 @@ impl Ctx {
     /// 裸服务让插件用字符串 key 共享任意 JSON 值，不必导出 Rust 类型。它和
     /// [`Ctx::provide`] 写入的类型化服务分属两张表，永远不会冲突。
     pub fn provide_raw(&self, name: &str, value: Value) {
+        self.scope.record_raw(name);
         self.services.provide_raw(name, value);
     }
 
