@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::config::{ApprovalMode, RuntimeConfig, RuntimeError};
-use crate::mcp::McpPlugin;
+use crate::mcp::{McpPlugin, McpRuntime, McpService};
 use crate::plugin::{
     PolicyPlugin, ProjectionPlugin, PromptPlugin, ProviderPlugin, SessionPlugin, TelemetryPlugin,
     ToolsPlugin, MCP_PLUGIN_ID, POLICY_PLUGIN_ID, PROJECTION_PLUGIN_ID, PROMPT_PLUGIN_ID,
@@ -325,6 +325,10 @@ impl RuntimeFactory for McpFactory {
         _env: &BuildEnv,
         _config: &Value,
     ) -> Result<Box<dyn Plugin>, RuntimeError> {
-        Ok(Box::new(McpPlugin::build()))
+        // 真正的 host 由 runtime-tools 行连接并 provide；本行只是兜底：
+        // 单独挂 runtime-mcp 时也能拿到一个 server_count=0 的空服务，
+        // 而 apply 不会覆盖已有的 McpService。
+        let empty = McpService(Arc::new(McpRuntime::empty()));
+        Ok(Box::new(McpPlugin::build(empty)))
     }
 }

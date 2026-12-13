@@ -105,6 +105,25 @@ export interface SettingsPatch {
   planMode?: boolean;
 }
 
+/** One scheduled prompt, as the desktop shell persists it. Times are epoch seconds. */
+export interface ScheduleEntry {
+  id: string;
+  prompt: string;
+  /** Repeat interval in seconds; null when this is a daily `at` schedule. */
+  everySecs: number | null;
+  /** UTC `HH:MM` for a daily schedule; null for an interval. */
+  at: string | null;
+  paused: boolean;
+  lastFired: number | null;
+  nextAt: number | null;
+}
+
+export interface ScheduleInput {
+  prompt: string;
+  everySecs?: number | null;
+  at?: string | null;
+}
+
 export interface UsageTotals {
   runs: number;
   input_tokens: number;
@@ -251,6 +270,10 @@ export interface Bridge {
   windowControl(action: "minimize" | "toggle-maximize" | "close"): Promise<boolean>;
   windowIsMaximized(): Promise<boolean>;
   windowStartDrag(): Promise<void>;
+  scheduleList(): Promise<ScheduleEntry[]>;
+  scheduleCreate(input: ScheduleInput): Promise<ScheduleEntry>;
+  scheduleToggle(id: string, paused?: boolean | null): Promise<ScheduleEntry>;
+  scheduleDelete(id: string): Promise<boolean>;
 }
 
 /* ---------------------------------------------------------- view state -- */

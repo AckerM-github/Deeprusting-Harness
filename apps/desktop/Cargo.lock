@@ -779,19 +779,11 @@ version = "0.1.0"
 dependencies = [
  "drust-agent",
  "drust-core",
- "drust-llm",
- "drust-llm-openai",
- "drust-projection",
  "drust-runtime",
- "drust-sandbox",
- "drust-session",
- "drust-telemetry",
- "drust-tools",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -915,6 +907,7 @@ version = "0.1.0"
 name = "drust-runtime"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "drust-agent",
  "drust-core",
  "drust-kernel",
@@ -923,12 +916,16 @@ dependencies = [
  "drust-llm-deepseek",
  "drust-mcp",
  "drust-presets",
+ "drust-projection",
  "drust-prompt",
  "drust-sandbox",
  "drust-sandbox-windows",
+ "drust-session",
  "drust-team",
+ "drust-telemetry",
  "drust-tools",
  "drust-tools-builtin",
+ "drust-workspace",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1022,6 +1019,10 @@ dependencies = [
  "tokio",
  "tracing",
 ]
+
+[[package]]
+name = "drust-workspace"
+version = "0.1.0"
 
 [[package]]
 name = "dtoa"

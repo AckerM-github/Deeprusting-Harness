@@ -24,6 +24,7 @@ drust-team = { path = "../drust-team" }
 drust-telemetry = { path = "../drust-telemetry" }
 drust-tools = { path = "../drust-tools" }
 drust-tools-builtin = { path = "../drust-tools-builtin" }
+drust-workspace = { path = "../drust-workspace" }
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true

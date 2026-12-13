@@ -20,13 +20,14 @@ pub use error::{Result, SessionError};
 pub use event::{
     is_question_id, new_question_id, question_id_for, AbortBy, ApprovalDecidedData,
     ApprovalOutcome, ApprovalRecord, ApprovalRequestedData, AssistantMessageData, Budgets,
-    Correlation, CwdChangedData, Empty, EventKind, FinishReason, HookDeniedData, MessageData,
-    ModelSelectedData, QuestionAnsweredBy, QuestionAnsweredData, QuestionRequestedData,
-    RunCheckpointData, RunFinishedData, RunStartedData, RunStatus, SessionForkedData, TodoData,
-    TodoWrittenData, ToolCallData, ToolCallRecord, ToolCallStatus, ToolResultData, TurnEndedData,
-    TurnReason,
+    Correlation, CwdChangedData, Empty, EventKind, FinishReason, HookDeniedData, McpServerData,
+    MessageData, ModelSelectedData, QuestionAnsweredBy, QuestionAnsweredData,
+    QuestionRequestedData, RunCheckpointData, RunFinishedData, RunStartedData, RunStatus,
+    ScheduleFiredData, SessionForkedData, TodoData, TodoWrittenData, ToolCallData, ToolCallRecord,
+    ToolCallStatus, ToolResultData, TurnEndedData, TurnReason, WorkspaceChangedData,
+    WorkspaceFileData,
 };
-pub use fold::{fold, GoalState, SessionView};
+pub use fold::{fold, GoalState, SessionView, WorkspaceDiff, WorkspaceFile};
 pub use fork::{fork, ForkError};
 pub use header::{Origin, SessionHeader, SCHEMA};
 pub use reader::{read_session, LoadedSession};

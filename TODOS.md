@@ -79,17 +79,19 @@ CLI `--provider deepseek|anthropic|openai`、`DRUST_PROVIDER`；未知 kind 报�
 删 `runtime-session` 行报 `MissingService { service: "SessionService" }`。
 见 ARCHITECTURE §2.27。
 
-### B3 插件契约补全 · 待做（P0）
-- 可选依赖：`requires` 区分「缺失则跳过」与「缺失即硬失败」两种语义；
-- `schema()` 用 schemars 出 JSON Schema，并在 apply 前真正校验 config；
-- `provide` 除工具外可提供任意服务；`Services` 查询要能区分「未提供」与「提供者失败」；
-- 失败可恢复：单插件 apply 失败不应炸掉整个 build（DSH 有 failed/overridden 状态）。
-约 1–2 天。
+### B3 插件契约补全 · 已完成
+`Plugin` 增加 `optional_requires()` / `provides()`（additive，旧插件不改）；optional 缺失即
+skip 并级联，硬 `requires` 缺失仍是错误。`Builder::validate_config(true)` 用自研 JSON-Schema
+子集（type/required/properties/additionalProperties/enum/minimum/maximum，错误带 plugin id 与
+JSON Pointer，约 120 行、零依赖）；`Ctx::provide_raw/get_raw` 提供字符串键的松散通道；
+`fail_fast(false)` + `build_report()` 返回 applied/skipped/failed。kernel 测试 40 → 56。
+见 ARCHITECTURE §2.28。
 
-### B4 事件总线 + hook veto · 待做（P1）
-现在 `RunHooks` 直调，插件无法「观察/否决」工具调用。最小实现：`EventBus` 的
-`emit` + `waterfall('tool.call')`（返回可拦下调用，日志记 `hook.denied`），
-先只接 `tool.call` 与 `assistant.message` 两个点。约 1–2 天。
+### B4 事件总线 + hook veto · 已完成
+`drust_agent::events` 的 `EventBus` + `ToolCallHandler`（`Verdict::{Allow,Deny{reason}}`）；
+veto 在审批之后、执行之前，Deny 仍写配对的失败 `tool.result`（`error_code=hook_denied`）
+并追加 step 级 `hook.denied` 事件（fold 不投影）。`AgentLoop::with_event_bus`。
+12 个新测试。
 
 ### B5 MCP 管理面 · 待做（P1）
 静态 `mcp.toml` → 动态增删 + `resources` + 账户级配置；每个 server 走「进程句柄」：
@@ -109,11 +111,17 @@ revert 用「fork + 继续」表达，源日志永不修改。见 ARCHITECTURE �
 `web_fetch` 工具（仅 GET、30s、redirect≤5、512 KiB 截断、HTML 去噪、8 个实体解码）；
 标准预设以 `tool-web`（`critical=false`）挂入，可一行关闭。11 个单测。
 
-### B9 workspace 变更卡 / diff · 待做（P2）
-turn 前后 git 快照 + 文件捕获，事件推 UI。约 2 天。
+### B9 workspace 变更卡 / diff · 已完成
+新 crate `drust-workspace`（git CLI 快照 + `changed_since`）；`drust_runtime::WorkspaceWatch`
+在每轮（与每个 goal 轮）前后各拍一次，有差异写一条 `workspace.changed` 事件（free、fold 替换
+上一轮），无差异不写。投影 `workspace` 给 `{files, additions, deletions}`，桌面检查器渲染
+「工作区改动」。CLI `--no-workspace-diff` 可关。见 ARCHITECTURE §2.29。
 
-### B10 schedule 宿主 · 待定（P2，关联 N8）
-与 N8 同一条：先拍板「桌面常驻 ticker」，否则不做。
+### B10 schedule 宿主 · 已完成（桌面 ticker，无守护进程）
+`<data>/schedules.json` + 30s ticker：`take_due` 先落盘 `last_fired` 再跑（崩溃最多重复一次），
+停机错过多次只补一次（`missed` 计数）。到点的轮走 `drust_headless::run_scheduled_turn`，
+会话 `origin=schedule`、首事件 `schedule.fired`。设置页有面板；随窗口退出而停。
+见 ARCHITECTURE §2.30。
 
 ## 运行时
 

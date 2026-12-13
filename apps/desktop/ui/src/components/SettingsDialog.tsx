@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import type { SandboxLevel, SettingsPatch, SettingsView, UsageSummary } from "../types";
+import type { SandboxLevel, ScheduleEntry, ScheduleInput, SettingsPatch, SettingsView, UsageSummary } from "../types";
+import { SchedulePanel } from "./SchedulePanel";
 
 export interface SettingsDialogProps {
   open: boolean;
@@ -10,6 +11,11 @@ export interface SettingsDialogProps {
   onClose(): void;
   onSave(patch: SettingsPatch): void;
   onThemeChange(dark: boolean): void;
+  schedules: ScheduleEntry[];
+  schedulesState: string;
+  onScheduleCreate(input: ScheduleInput): Promise<boolean>;
+  onScheduleToggle(id: string, paused: boolean): Promise<void>;
+  onScheduleDelete(id: string): Promise<void>;
 }
 
 function formatTokens(count: number): string {
@@ -62,7 +68,21 @@ function sandboxRisk(level: SandboxLevel): string {
 
 /* 设置弹窗：受控表单，open 时从 view 重置字段，保存时只发改动过的值。 */
 export function SettingsDialog(props: SettingsDialogProps) {
-  const { open, view, usage, usageState, dark, onClose, onSave, onThemeChange } = props;
+  const {
+    open,
+    view,
+    usage,
+    usageState,
+    dark,
+    onClose,
+    onSave,
+    onThemeChange,
+    schedules,
+    schedulesState,
+    onScheduleCreate,
+    onScheduleToggle,
+    onScheduleDelete,
+  } = props;
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const baselineRef = useRef<SettingsView | null>(null);
   const [baseUrl, setBaseUrl] = useState("");
@@ -287,6 +307,14 @@ export function SettingsDialog(props: SettingsDialogProps) {
             <p className="settings-hint">计划模式下只能读文件、搜索和更新待办；想要直接动手就保持关闭。</p>
           </div>
         </div>
+
+        <SchedulePanel
+          schedules={schedules}
+          state={schedulesState}
+          onCreate={onScheduleCreate}
+          onToggle={onScheduleToggle}
+          onDelete={onScheduleDelete}
+        />
 
         <div className="settings-theme">
           <span className="settings-theme-label">主题</span>

@@ -64,6 +64,7 @@ drust --mode json run ...           # 每行一个 JSON 事件，便于管道处
 | `--plan` | 关 | 新一轮从只读计划开始：只能读/搜索/改待办，`exit_plan_mode` 之后才允许写文件与执行命令 |
 | `--goal-rounds <N>` | 1 | 会话里有 active 目标时自动续跑，最多 N 轮（每轮都是新的 run） |
 | `--price-in` / `--price-out` | 内置价目表 | 覆盖当前模型每百万 token 的输入/输出单价（美元）；未覆盖的模型按内置表查 |
+| `--no-workspace-diff` | 开 | 关掉每轮前后的 git 快照；关掉后不再写 `workspace.changed` |
 
 预设是配置而不是代码分支：`presets/standard.toml` 内嵌在二进制里，运行时可被
 `<data-dir>/presets/<name>.toml` 与 `<data-dir>/plugins.toml` 两层补丁覆盖（同 `id` 即 patch）。
@@ -155,7 +156,8 @@ cargo build --offline          # 独立 workspace，不参与根 workspace 的�
   环境（标题右侧就是 cwd，点一下复制；正文模型/接口/数据目录/执行模式/界面）、
   会话（状态/会话 id/消息/工具调用/上下文/待办）、
   子智能体（每个 `task.state` 一行：标题、短 id、状态、handoff 结果；**点一行打开那个子会话**，
-  子会话不出现在侧栏）、后台任务（运行中的工具 + 最近四条完成记录）。前三节来自内存投影，
+  子会话不出现在侧栏）、**工作区改动**（本轮 `workspace.changed` 的文件数、逐文件状态与增删行）、
+  后台任务（运行中的工具 + 最近四条完成记录）。前四节来自内存投影，
   子智能体读最近一次 `session_load` 的 `tasks` 投影。
 - 顶栏标题与侧栏标题是**投影**：日志里没有 `session.title` 时，取首条 user 消息的第一行
   （去掉引号/括号、折叠空白、30 字截断加省略号），读的时候算，不落盘。
@@ -167,6 +169,8 @@ cargo build --offline          # 独立 workspace，不参与根 workspace 的�
   （来自环境变量的字段带徽标且保存时不发送）、**文件与命令权限**（只读 / 工作区可写 / 完全访问，默认工作区可写）、
   **异步委派**开关（`spawn_agent` 那组工具）、设置底部看**累计用量**。
   一轮进行中可以把 `run.finished` 落成 `cancelled`：取消是每 100ms 轮询的，模型不出字也能停。
+- 设置里还有**计划任务**（`schedules.json` + 30 秒 ticker）：到点用 `origin=schedule` 开一个新会话跑，
+  机停期间错过多次只补一次，随窗口退出而停止。
 - `settings_get` 回报的是**本轮实际生效**的值（文件 + 环境变量），标了「环境变量」的字段
   来自进程环境 —— 早期版本只报文件值，窗口于是显示 `deepseek-chat` 而实际用的是 `DRUST_MODEL`。
 
@@ -174,17 +178,17 @@ cargo build --offline          # 独立 workspace，不参与根 workspace 的�
 
 - **会话**：JSONL 追加、单写者锁、`fold` 投影、续跑（`--resume`）、标题投影与模型起标题、关键词搜索。
 - **循环**：预算（步数/时长/token/成本）、上下文计划、压缩、并行工具批次、取消。
-- **工具**：十四个内置工具——`read_file` / `write_file` / `edit_file` / `list_dir` / `shell` /
+- **工具**：十六个内置工具——`read_file` / `write_file` / `edit_file` / `list_dir` / `shell` /
   `shell_persistent` / `working_directory` / `skill` / `memory` / `jobs` / `todo_write` / `present` /
-  `ask_user_question`。`shell_persistent` 让同一个解释器跨调用保留 `$x`/`cd`，挂 OS 沙箱时拒绝执行。
+  `ask_user_question` / `web_fetch` / `exit_plan_mode` / `goal`（后两个由循环代答，不真执行）。`web_fetch` 只做 GET：30 秒、重定向 ≤5、512 KiB 截断、HTML 去噪。`shell_persistent` 让同一个解释器跨调用保留 `$x`/`cd`，挂 OS 沙箱时拒绝执行。
   外加 MCP 服务器与委派工具（`subagent` 单个、`team` 并行多任务）。`ask_user_question` 由循环代答：
   桌面端弹框问人，没有 UI 的一方一律失败关闭；`edit_file` 只替换命中字节，CRLF 原样保留。
   工具想改状态时返回 `ToolEffect`，由 loop 写成 `todo.written` / `deliverable.presented` / `task.state`
   事件（工具从不自己写日志）。`jobs` 是进程级后台命令表（start/list/output/kill），`skill` 读
   `<cwd>/.drust/skills/*/SKILL.md`，`memory` 读写 `<cwd>/.drust/MEMORY.md`。
 - **界面投影**：`drust-projection` 的注册表把 fold 结果算成
-  `transcript/todos/approvals/deliverables/session/goal/planMode/tasks/questions` 九份文档，
-  桌面端直接渲染（输入框上方消费 `todos`/`goal`，检查器消费 `tasks`）。
+  `transcript/todos/approvals/deliverables/session/goal/planMode/tasks/questions/workspace` 十份文档，
+  桌面端直接渲染（输入框上方消费 `todos`/`goal`，检查器消费 `tasks`/`workspace`）。
 - **沙箱**：`--sandbox workspace-write` 用 Windows 受限 token + 合成 workspace SID 真的挡住越界写入，
   `read-only` 连读也按策略拒绝。
 - **评测**：`drust-eval` 录制模型回复并离线回放（`drust eval`），无需网络即可断言一次对话的行为。
@@ -201,7 +205,9 @@ command = "npx"
 args = ["-y", "@modelcontextprotocol/server-filesystem", "D:/work"]
 ```
 
-工具名会变成 `mcp__filesystem__<tool>`。
+工具名会变成 `mcp__filesystem__<tool>`；`startup = "warn"`（默认）让坏 server 只记状态，
+`startup = "fail"` 让装配直接失败。进程外管理用 `drust mcp status` 与 `drust mcp restart <name>`
+（读同一份 `mcp.toml`，不创建会话），装配期的 server 表在下一轮生效。
 
 ## 待办
 
@@ -221,8 +227,9 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "D:/work"]
 | `drust-kernel` | 类型化 DI 与插件装配（bundle / patch） |
 | `drust-runtime` | 运行时装配：provider / tools / policy / prompt 四个插件 + `assemble`，headless 与桌面共用 |
 | `drust-presets` | bundle 预设：内置 TOML + 两层用户补丁 → 工具注册表 |
-| `drust-mcp` | MCP 子进程客户端与工具适配 |
-| `drust-team` | 子代理与团队宿主（独立会话、深度上限、并发上限、继承沙箱/审批、取消传导） |
+| `drust-mcp` | MCP 子进程客户端、host（连接/状态/重启）与工具适配 |
+| `drust-team` | 子代理与团队宿主（独立会话、深度上限、并发上限、继承沙箱/审批、取消传导、进度广播） |
+| `drust-workspace` | 工作区快照：git `status`/`diff` 的薄封装，给每轮 diff 用 |
 | `drust-projection` | 界面投影注册表（日志 → 前端要的形状） |
 | `drust-prompt` | 系统提示装配（人格/环境/AGENTS.md/追加段） |
 | `drust-eval` | 录制与离线回放（`drust eval`） |

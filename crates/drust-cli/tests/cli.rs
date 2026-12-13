@@ -351,3 +351,69 @@ fn fork_is_discoverable_and_names_the_unknown_session() {
         stderr(&malformed)
     );
 }
+
+#[test]
+fn mcp_is_discoverable_and_lists_both_subcommands() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let help = drust(&["--help"], dir.path());
+    assert!(help.status.success(), "{}", stderr(&help));
+    assert!(stdout(&help).contains("mcp"), "{}", stdout(&help));
+
+    let mcp = drust(&["mcp", "--help"], dir.path());
+    assert!(mcp.status.success(), "{}", stderr(&mcp));
+    let body = stdout(&mcp);
+    assert!(body.contains("status"), "{body}");
+    assert!(body.contains("restart"), "{body}");
+}
+
+#[test]
+fn mcp_status_without_a_config_is_empty_but_ok() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let text = drust(&["mcp", "status"], dir.path());
+    assert!(text.status.success(), "{}", stderr(&text));
+    assert!(stdout(&text).contains("no mcp.toml"), "{}", stdout(&text));
+
+    let json = drust(&["mcp", "status", "--json"], dir.path());
+    assert!(json.status.success(), "{}", stderr(&json));
+    let body = stdout(&json);
+    assert!(body.contains("\"mcp_toml\": false"), "{body}");
+}
+
+#[test]
+fn mcp_restart_without_a_config_fails() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let output = drust(&["mcp", "restart", "nope"], dir.path());
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("no mcp.toml"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn mcp_status_reports_a_failed_server_without_failing_the_command() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("mcp.toml"),
+        "[[servers]]\nname = \"broken\"\ncommand = \"drust-no-such-binary-8f3a\"\n",
+    )
+    .expect("write mcp.toml");
+
+    let output = drust(&["mcp", "status"], dir.path());
+    assert!(output.status.success(), "{}", stderr(&output));
+    let body = stdout(&output);
+    assert!(body.contains("broken"), "{body}");
+    assert!(body.contains("failed"), "{body}");
+    assert!(body.contains("tools=0"), "{body}");
+}
+
+#[test]
+fn mcp_status_rejects_an_unknown_startup_policy() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("mcp.toml"), "startup = \"yolo\"\n").expect("write mcp.toml");
+
+    let output = drust(&["mcp", "status"], dir.path());
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("startup"), "{}", stderr(&output));
+}

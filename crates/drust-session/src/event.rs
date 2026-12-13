@@ -548,6 +548,52 @@ pub struct DeliverablePresentedData {
     pub files: Vec<DeliverableData>,
 }
 
+/// Payload of `workspace.changed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceChangedData {
+    /// Files the turn touched, relative to the repository root.
+    pub files: Vec<WorkspaceFileData>,
+}
+
+/// One file inside `workspace.changed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceFileData {
+    /// Path relative to the repository root.
+    pub path: String,
+    /// One of added / modified / deleted / renamed / untracked.
+    pub status: String,
+    /// Lines added, 0 when git does not say.
+    pub additions: u64,
+    /// Lines removed, 0 when git does not say.
+    pub deletions: u64,
+}
+
+/// Payload of `schedule.fired`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleFiredData {
+    /// Id of the schedule that fired.
+    pub schedule: String,
+    /// When the run was due, UTC epoch seconds.
+    pub scheduled_for: i64,
+    /// Occurrences skipped because the app was not running.
+    pub missed: u32,
+}
+
+/// Payload of `mcp.server`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServerData {
+    /// Server name from mcp.toml.
+    pub server: String,
+    /// One of starting / ready / failed / stopped.
+    pub state: String,
+    /// Reason or stderr tail, when the state has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
 /// Payload of `task.state`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -700,6 +746,15 @@ pub enum EventKind {
     /// Files were presented.
     #[serde(rename = "deliverable.presented")]
     DeliverablePresented(DeliverablePresentedData),
+    /// The turn changed files in the working tree.
+    #[serde(rename = "workspace.changed")]
+    WorkspaceChanged(WorkspaceChangedData),
+    /// A schedule fired and started this session.
+    #[serde(rename = "schedule.fired")]
+    ScheduleFired(ScheduleFiredData),
+    /// An MCP server changed state.
+    #[serde(rename = "mcp.server")]
+    McpServer(McpServerData),
     /// A task's state was recorded.
     #[serde(rename = "task.state")]
     TaskState(TaskStateData),
@@ -746,6 +801,9 @@ impl EventKind {
             EventKind::PlanMode(_) => "plan.mode",
             EventKind::TodoWritten(_) => "todo.written",
             EventKind::DeliverablePresented(_) => "deliverable.presented",
+            EventKind::WorkspaceChanged(_) => "workspace.changed",
+            EventKind::ScheduleFired(_) => "schedule.fired",
+            EventKind::McpServer(_) => "mcp.server",
             EventKind::TaskState(_) => "task.state",
             EventKind::TaskHandoff(_) => "task.handoff",
             EventKind::TaskHandoffResult(_) => "task.handoff.result",
@@ -787,7 +845,10 @@ impl EventKind {
             | EventKind::TaskHandoff(_)
             | EventKind::TaskHandoffResult(_)
             | EventKind::QuestionRequested(_)
-            | EventKind::QuestionAnswered(_) => Correlation::Free,
+            | EventKind::QuestionAnswered(_)
+            | EventKind::WorkspaceChanged(_)
+            | EventKind::ScheduleFired(_) => Correlation::Free,
+            EventKind::McpServer(_) => Correlation::Free,
         }
     }
 
@@ -894,6 +955,36 @@ mod tests {
         assert!(json.contains(r#""type":"task.handoff.result""#), "{json}");
         let back: EventKind = serde_json::from_str(&json).unwrap();
         assert_eq!(back, result);
+    }
+
+    #[test]
+    fn workspace_and_schedule_events_round_trip_through_the_wire() {
+        let changed = EventKind::WorkspaceChanged(WorkspaceChangedData {
+            files: vec![WorkspaceFileData {
+                path: "src/lib.rs".to_string(),
+                status: "modified".to_string(),
+                additions: 12,
+                deletions: 3,
+            }],
+        });
+        let json = serde_json::to_string(&changed).unwrap();
+        assert!(json.contains(r#""type":"workspace.changed""#), "{json}");
+        let back: EventKind = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, changed);
+        assert_eq!(changed.name(), "workspace.changed");
+        assert_eq!(changed.correlation(), Correlation::Free);
+
+        let fired = EventKind::ScheduleFired(ScheduleFiredData {
+            schedule: "sch_0123456789abcdef".to_string(),
+            scheduled_for: 1_700_000_000,
+            missed: 2,
+        });
+        let json = serde_json::to_string(&fired).unwrap();
+        assert!(json.contains(r#""type":"schedule.fired""#), "{json}");
+        let back: EventKind = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, fired);
+        assert_eq!(fired.name(), "schedule.fired");
+        assert_eq!(fired.correlation(), Correlation::Free);
     }
 
     #[test]

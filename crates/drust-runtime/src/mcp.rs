@@ -1,83 +1,129 @@
-//! 读取 `<data_dir>/mcp.toml` 并连接 MCP server。
+//! MCP host：连接 server、暴露状态、手动重启，并把工具注册进 registry。
 //!
 //! 连接必须在调用方最终的 tokio 运行时上完成：`StdioTransport` 连接后没有
 //! 后台任务，所有往返读写都在工具调用时 inline `await`，若在临时运行时里
 //! 连接，子进程句柄会随该运行时一起失效。
+//!
+//! 生命周期边界：工具表是每轮装配的一次性快照，所以 `mcp.toml` 的改动与
+//! [`McpRuntime::restart`] 都在**下一轮**生效；in-turn 动态增删明确不做。
 
 use std::sync::Arc;
 
 use drust_kernel::{Ctx, Plugin};
-use drust_mcp::{connect_all, McpSettings};
-use drust_tools::{Registry, Tool};
+use drust_mcp::{McpHost, McpServerStatus, McpSettings};
+use drust_tools::Registry;
 use serde_json::Value;
 
 use crate::config::{RuntimeConfig, RuntimeError};
 use crate::plugin::MCP_PLUGIN_ID;
 
-/// 按配置连接 MCP，返回适配成工具的对象。
-///
-/// 没有开启 MCP、或数据目录里没有 `mcp.toml` 时返回空列表。
-pub(crate) async fn connect(config: &RuntimeConfig) -> Result<Vec<Arc<dyn Tool>>, RuntimeError> {
-    if !config.mcp {
-        return Ok(Vec::new());
-    }
-    let path = config.data_dir.join("mcp.toml");
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let text = std::fs::read_to_string(&path)?;
-    let settings = McpSettings::parse(&text)
-        .map_err(|error| RuntimeError::Mcp(format!("{}: {error}", path.display())))?;
-    let mut registry = Registry::new();
-    connect_all(&settings, &mut registry)
-        .await
-        .map_err(|error| RuntimeError::Mcp(format!("{}: {error}", path.display())))?;
-    let names: Vec<String> = registry.names().into_iter().map(str::to_string).collect();
-    Ok(names
-        .into_iter()
-        .filter_map(|name| registry.get(&name))
-        .collect())
+/// MCP 宿主：一个进程里只建一次，状态与重连对调用方可见。
+pub struct McpRuntime {
+    /// `config.mcp = false` 或没有 `mcp.toml` 时为 `None`，此时所有操作都是空操作。
+    host: Option<Arc<McpHost>>,
+    /// 已解析的 `mcp.toml`（空 runtime 时为缺省值），用于诊断 `startup`。
+    settings: McpSettings,
 }
 
-/// MCP server 表的占位实现。
-///
-/// B5 会把已连接 server 的生命周期放进来（连接、重连、列工具）；在那之前
-/// McpService 只需要存在，让插件行与 kernel 服务表先定型。
-#[derive(Debug, Default)]
-pub struct McpHost {
-    servers: usize,
-}
-
-impl McpHost {
-    /// 空 host。
-    pub fn new() -> Self {
-        Self::default()
+impl McpRuntime {
+    /// 读 `<data_dir>/mcp.toml`，按 `startup`（缺省 warn）选择策略并连接所有 server。
+    ///
+    /// 没有开启 MCP、或数据目录里没有 `mcp.toml` 时得到空 runtime
+    /// （[`McpRuntime::server_count`] 为 0），这不算错误：配置缺省就是没有 MCP。
+    /// `startup = "warn"` 时连接失败的 server 记 `Failed` 状态后跳过；
+    /// `"fail"` 时见 [`drust_mcp::McpStartupPolicy::Fail`]。
+    pub async fn start(config: &RuntimeConfig) -> Result<Self, RuntimeError> {
+        if !config.mcp {
+            return Ok(Self::empty());
+        }
+        let path = config.data_dir.join("mcp.toml");
+        if !path.exists() {
+            return Ok(Self::empty());
+        }
+        let text = std::fs::read_to_string(&path)?;
+        let settings = McpSettings::parse(&text)
+            .map_err(|error| RuntimeError::Mcp(format!("{}: {error}", path.display())))?;
+        let host = McpHost::start(&settings, settings.startup_policy()).await;
+        Ok(Self {
+            host: Some(Arc::new(host)),
+            settings,
+        })
     }
 
-    /// 当前 host 里的 server 数量；B5 之前恒为 0。
-    pub fn servers(&self) -> usize {
-        self.servers
+    /// 不连接任何 server 的空 runtime；装配层拿不到配置时用它兜底。
+    pub fn empty() -> Self {
+        Self {
+            host: None,
+            settings: McpSettings::default(),
+        }
+    }
+
+    /// 当前所有已配置 server 的状态快照（失败与就绪都算），按名字排序。
+    pub fn status(&self) -> Vec<McpServerStatus> {
+        self.host
+            .as_ref()
+            .map(|host| host.status())
+            .unwrap_or_default()
+    }
+
+    /// 重新拉起一个 server，并重新握手、列工具；状态在下一轮装配里生效。
+    ///
+    /// 未知名字或没有 host 时报 [`RuntimeError::Mcp`]。
+    pub async fn restart(&self, name: &str) -> Result<(), RuntimeError> {
+        let host = self.host.as_ref().ok_or_else(|| {
+            RuntimeError::Mcp(format!(
+                "unknown mcp server `{name}` (no mcp.toml or MCP disabled)"
+            ))
+        })?;
+        host.restart(name)
+            .await
+            .map_err(|error| RuntimeError::Mcp(error.to_string()))
+    }
+
+    /// 把当前 `Ready` server 的工具注册进 registry，返回注册的工具名。
+    ///
+    /// 失败的 server 不会让这里失败（沿用 `connect_all` 的语义），它的状态
+    /// 留在 [`McpRuntime::status`] 里。
+    pub async fn register_tools(&self, tools: &mut Registry) -> Result<Vec<String>, RuntimeError> {
+        let Some(host) = self.host.as_ref() else {
+            return Ok(Vec::new());
+        };
+        host.register_tools(tools)
+            .await
+            .map_err(|error| RuntimeError::Mcp(error.to_string()))
+    }
+
+    /// host 里的 server 数量（失败与就绪都算）。
+    pub fn server_count(&self) -> usize {
+        self.status().len()
     }
 }
 
-/// 类型化服务：MCP host。
+impl std::fmt::Debug for McpRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpRuntime")
+            .field("servers", &self.server_count())
+            .field("startup", &self.settings.startup)
+            .finish()
+    }
+}
+
+/// 类型化服务：MCP 宿主。
 #[derive(Clone, Debug)]
 pub struct McpService(
-    /// 共享的 host。
-    pub Arc<McpHost>,
+    /// 共享的宿主。
+    pub Arc<McpRuntime>,
 );
 
-/// MCP 插件：把 host 放进 kernel 服务表。
+/// MCP 插件：把宿主放进 kernel 服务表。
 pub struct McpPlugin {
     service: McpService,
 }
 
 impl McpPlugin {
-    /// 构造一个空 host 插件。
-    pub fn build() -> Self {
-        Self {
-            service: McpService(Arc::new(McpHost::new())),
-        }
+    /// 用已经连接好的宿主构建插件。
+    pub fn build(mcp: McpService) -> Self {
+        Self { service: mcp }
     }
 }
 
@@ -87,7 +133,11 @@ impl Plugin for McpPlugin {
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
-        ctx.provide(self.service.clone());
+        // `runtime-tools` 先 apply 并 provide 真正连好的 McpService；本行自带的
+        // 空宿主只是兜底（单独挂 runtime-mcp 行时），绝不能覆盖已有服务。
+        if !ctx.has::<McpService>() {
+            ctx.provide(self.service.clone());
+        }
         Ok(())
     }
 }

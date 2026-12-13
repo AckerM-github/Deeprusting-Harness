@@ -7,6 +7,7 @@
 mod approval;
 mod commands;
 mod question;
+mod schedule;
 mod settings;
 mod state;
 
@@ -34,6 +35,10 @@ pub fn run() {
             // 提问器同样需要窗口句柄；挂上之后 ask_user_question 才有回答的人。
             let asker = std::sync::Arc::new(question::TauriAsker::new(app.handle().clone()));
             app.state::<AppState>().set_asker(asker);
+            // The schedule ticker starts with the window and stops on exit;
+            // schedules only fire while the app is running.
+            app.state::<AppState>()
+                .start_scheduler(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -47,6 +52,10 @@ pub fn run() {
             commands::session_rename,
             commands::usage_summary,
             commands::session_search,
+            commands::schedule_list,
+            commands::schedule_create,
+            commands::schedule_toggle,
+            commands::schedule_delete,
             commands::turn_submit,
             commands::turn_abort,
             commands::turn_status,
@@ -57,7 +66,11 @@ pub fn run() {
         .build(tauri::generate_context!());
 
     match app {
-        Ok(app) => app.run(|_handle, _event| {}),
+        Ok(app) => app.run(|handle, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                handle.state::<AppState>().stop_scheduler();
+            }
+        }),
         Err(err) => {
             eprintln!("[drust-desktop] failed to build tauri app: {err}");
             std::process::exit(1);

@@ -21,6 +21,8 @@ pub enum Origin {
     Subagent,
     /// Forked from another session.
     Fork,
+    /// Started by a schedule firing in the background.
+    Schedule,
 }
 
 /// First line of a session log.

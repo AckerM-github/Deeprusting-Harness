@@ -11,7 +11,7 @@
 //! - runtime-session：提供 SessionService（会话打开、读取、折叠）；
 //! - runtime-telemetry：提供 TelemetryService（遥测 + 调用方 observer 的 fanout）；
 //! - runtime-projection：提供 ProjectionService（结构化会话视图）；
-//! - runtime-mcp：提供 McpService（B5 之前的占位）。
+//! - runtime-mcp：提供 McpService（MCP 宿主；真正的连接在 runtime-tools 行）。
 //!
 //! 会话服务是必需能力，遥测与 MCP 是可选的：删掉 runtime-telemetry 行仍能跑，
 //! 删掉 runtime-session 行装配会报缺服务。
@@ -34,6 +34,7 @@ mod runtime;
 mod session;
 mod telemetry;
 mod tz;
+mod workspace;
 
 pub use config::{ApprovalMode, OutputMode, RuntimeConfig, RuntimeError, APPROVAL_TIMEOUT};
 // provider 的声明式选择与注册表；embedder 直接构造 spec 交给 runtime。
@@ -42,7 +43,7 @@ pub use drust_llm::{ProviderRegistry, ProviderSpec};
 pub use drust_team::HooksFactory;
 pub use factory::{BuildEnv, FactoryRegistry, RuntimeFactory};
 pub use hooks::{FanoutHooks, OutputHooks};
-pub use mcp::{McpHost, McpPlugin, McpService};
+pub use mcp::{McpPlugin, McpRuntime, McpService};
 pub use plugin::{
     default_provider_registry, LlmService, PolicyPlugin, PolicyService, ProjectionPlugin,
     PromptPlugin, PromptService, ProviderPlugin, SessionPlugin, TelemetryPlugin, ToolsPlugin,
@@ -54,11 +55,14 @@ pub use prompt::DEFAULT_PERSONA;
 pub use runtime::{assemble, Runtime};
 pub use session::{FsSessionStore, SessionService, SessionStore};
 pub use telemetry::{TelemetryHooks, TelemetryService};
+pub use workspace::WorkspaceWatch;
 
 // 依赖 crate 的统一出口：headless 等下游只依赖本 crate，就能拿到这些类型。
+pub use drust_core;
 pub use drust_llm;
 pub use drust_projection;
 pub use drust_sandbox;
 pub use drust_session;
+pub use drust_team;
 pub use drust_telemetry;
 pub use drust_tools;

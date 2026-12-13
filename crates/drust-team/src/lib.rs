@@ -16,6 +16,7 @@
 
 mod error;
 mod host;
+mod progress;
 mod runtime;
 mod team_tool;
 mod tool;
@@ -30,6 +31,9 @@ use drust_session::RunStatus;
 
 pub use error::{Result, TeamError};
 pub use host::{HooksFactory, SubagentHost};
+pub use progress::{
+    AgentProgress, ProgressHooks, ProgressReceiver, ProgressState, ProgressTx, PROGRESS_CAPACITY,
+};
 pub use runtime::{AgentHandle, SpawnedAgent, TeamRuntime, ToolKind};
 pub use team_tool::TeamTool;
 pub use tool::SubagentTool;

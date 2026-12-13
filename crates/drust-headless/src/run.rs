@@ -8,8 +8,10 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use drust_agent::{AgentLoop, RunHooks};
 use drust_core::SessionId;
-use drust_runtime::drust_session::{GoalState, RunStatus, SessionWriter, TurnReason};
-use drust_runtime::FanoutHooks;
+use drust_runtime::drust_session::{
+    EventIds, EventKind, GoalState, Origin, RunStatus, ScheduleFiredData, SessionWriter, TurnReason,
+};
+use drust_runtime::{FanoutHooks, WorkspaceWatch};
 
 use crate::config::HeadlessConfig;
 use crate::error::{HeadlessError, Result};
@@ -134,8 +136,10 @@ pub async fn run_turn_with(
     let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
     let hooks = runtime.hooks().or(observer);
     let agent = build_agent(config, &runtime, hooks);
+    let mut watch = workspace_watch(config);
     let result = agent.run(&mut writer, prompt).await?;
-    let result = drive_goal(config, &runtime, &agent, &mut writer, result).await?;
+    watch.record(&mut writer)?;
+    let result = drive_goal(config, &runtime, &agent, &mut writer, &mut watch, result).await?;
     Ok(outcome(&writer, result))
 }
 
@@ -151,18 +155,46 @@ pub async fn run_turn_streaming(
     cancel: CancelToken,
 ) -> Result<TurnOutcome> {
     check(config, Some(prompt), session)?;
-    let mut runtime = build_runtime(config, session, None).await?;
+    // One bus per turn: a child spawned by this turn relays its live progress
+    // into it, and the pump below turns that into turn events. The log keeps
+    // only terminal task.state effects; nothing here is ever persisted.
+    let (bus, mut progress_events) =
+        tokio::sync::broadcast::channel::<drust_runtime::drust_team::AgentProgress>(128);
+    let mut runtime = build_runtime_with_bus(config, session, None, Some(bus)).await?;
     let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
+    let progress_tx = tx.clone();
     let stream = Arc::new(StreamHooks::new(writer.session_id().as_str(), tx));
+    let progress_pump = tokio::spawn(async move {
+        loop {
+            match progress_events.recv().await {
+                Ok(progress) => {
+                    let _ = progress_tx.send(TurnEvent::from_agent_progress(&progress));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                    let _ = progress_tx.send(TurnEvent::Error {
+                        message: format!("subagent progress lagged by {missed}"),
+                    });
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
     let observer: Arc<dyn RunHooks> = stream.clone();
     let hooks = combine_hooks(runtime.hooks(), Some(observer));
     let agent = build_agent(config, &runtime, hooks);
     cancel.bind(agent.cancel_handle());
+    let mut watch = workspace_watch(config);
     let first = agent.run(&mut writer, prompt).await;
     let result = match first {
-        Ok(result) => drive_goal(config, &runtime, &agent, &mut writer, result).await,
+        Ok(result) => {
+            watch.record(&mut writer)?;
+            drive_goal(config, &runtime, &agent, &mut writer, &mut watch, result).await
+        }
         Err(err) => Err(err.into()),
     };
+    // The turn is over; a child that outlives it must not keep feeding events
+    // to a channel nobody reads.
+    progress_pump.abort();
     match result {
         Ok(result) => {
             stream.finished(result.status, &result.final_text, &result.reason);
@@ -173,6 +205,53 @@ pub async fn run_turn_streaming(
             Err(err)
         }
     }
+}
+
+/// Run one turn that a schedule fired.
+///
+/// The session is fresh and its header says `origin = schedule`; the log opens
+/// with a `schedule.fired` record so a later reader can tell why the user never
+/// typed this prompt. Everything else is the ordinary turn path, including the
+/// workspace diff.
+pub async fn run_scheduled_turn(
+    config: &HeadlessConfig,
+    prompt: &str,
+    schedule: &str,
+    scheduled_for: i64,
+    missed: u32,
+) -> Result<TurnOutcome> {
+    check(config, Some(prompt), None)?;
+    let runtime_config =
+        config.runtime_config_with_origin(config.provider(), None, Origin::Schedule);
+    let mut runtime = drust_runtime::Runtime::build(&runtime_config)
+        .await
+        .map_err(runtime_error)?;
+    let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
+    writer.append(
+        EventIds::default(),
+        EventKind::ScheduleFired(ScheduleFiredData {
+            schedule: schedule.to_string(),
+            scheduled_for,
+            missed,
+        }),
+    )?;
+    let hooks = runtime.hooks();
+    let agent = build_agent(config, &runtime, hooks);
+    let mut watch = workspace_watch(config);
+    let result = agent.run(&mut writer, prompt).await?;
+    watch.record(&mut writer)?;
+    let result = drive_goal(config, &runtime, &agent, &mut writer, &mut watch, result).await?;
+    Ok(outcome(&writer, result))
+}
+
+/// Watch the process working directory; a non-git cwd or a disabled config
+/// simply records nothing.
+fn workspace_watch(config: &HeadlessConfig) -> WorkspaceWatch {
+    if !config.workspace_diff {
+        return WorkspaceWatch::disabled();
+    }
+    let root = std::env::current_dir().unwrap_or_else(|_| config.data_dir.clone());
+    WorkspaceWatch::new(root)
 }
 
 /// A session id is checked before anything else so a typo is reported as a
@@ -213,7 +292,9 @@ pub async fn resume_turn_with(
     let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
     let hooks = runtime.hooks().or(observer);
     let agent = build_agent(config, &runtime, hooks);
+    let mut watch = workspace_watch(config);
     let result = agent.resume(&mut writer).await?;
+    watch.record(&mut writer)?;
     Ok(outcome(&writer, result))
 }
 
@@ -226,8 +307,19 @@ async fn build_runtime(
     session: Option<&str>,
     observer: Option<Arc<dyn RunHooks>>,
 ) -> Result<drust_runtime::Runtime> {
+    build_runtime_with_bus(config, session, observer, None).await
+}
+
+/// 与 [build_runtime] 相同，另外把子代理进度总线装进运行时配置。
+async fn build_runtime_with_bus(
+    config: &HeadlessConfig,
+    session: Option<&str>,
+    observer: Option<Arc<dyn RunHooks>>,
+    subagent_progress: Option<drust_runtime::drust_team::ProgressTx>,
+) -> Result<drust_runtime::Runtime> {
     let mut runtime_config = config.runtime_config(config.provider(), session);
     runtime_config.observer = observer;
+    runtime_config.subagent_progress = subagent_progress;
     drust_runtime::Runtime::build(&runtime_config)
         .await
         .map_err(runtime_error)
@@ -260,6 +352,7 @@ async fn drive_goal(
     runtime: &drust_runtime::Runtime,
     agent: &AgentLoop,
     writer: &mut SessionWriter,
+    watch: &mut WorkspaceWatch,
     mut result: drust_agent::RunResult,
 ) -> Result<drust_agent::RunResult> {
     let max_rounds = config.goal_rounds;
@@ -271,6 +364,7 @@ async fn drive_goal(
         rounds += 1;
         let prompt = continuation_prompt(&goal, rounds, max_rounds);
         result = agent.run(writer, &prompt).await?;
+        watch.record(writer)?;
     }
     Ok(result)
 }

@@ -10,6 +10,7 @@ use drust_headless::{CancelToken, CompactionPolicy, HeadlessConfig, OutputMode};
 
 use crate::approval::TauriApprover;
 use crate::question::{Reply, TauriAsker};
+use crate::schedule::ScheduleHost;
 use crate::settings::{SandboxLevel, Settings};
 
 /// Everything a command needs, held for the life of the window.
@@ -21,6 +22,7 @@ pub struct AppState {
     running: AtomicBool,
     approver: Mutex<Option<Arc<TauriApprover>>>,
     asker: Mutex<Option<Arc<TauriAsker>>>,
+    schedules: ScheduleHost,
 }
 
 impl AppState {
@@ -30,6 +32,7 @@ impl AppState {
         let settings = Settings::load(&data_dir);
         let config = build_config(&data_dir, &settings, None, None)?;
         Ok(Self {
+            schedules: ScheduleHost::new(&data_dir),
             data_dir,
             settings: Mutex::new(settings),
             config: Mutex::new(config),
@@ -43,6 +46,21 @@ impl AppState {
     /// Root data directory.
     pub fn data_dir(&self) -> &PathBuf {
         &self.data_dir
+    }
+
+    /// The schedule table and its ticker.
+    pub fn schedules(&self) -> &ScheduleHost {
+        &self.schedules
+    }
+
+    /// Start the schedule ticker for this window.
+    pub fn start_scheduler(&self, app: tauri::AppHandle) {
+        self.schedules.start(app);
+    }
+
+    /// Stop the schedule ticker on window exit.
+    pub fn stop_scheduler(&self) {
+        self.schedules.stop();
     }
 
     /// The current settings.
@@ -257,6 +275,9 @@ fn build_config(
         // editor yet, and an unknown model simply records the run as unpriced.
         price_input: None,
         price_output: None,
+        // The window is the place where a diff card is worth showing, so it
+        // keeps the per-turn workspace snapshot on.
+        workspace_diff: true,
     })
 }
 

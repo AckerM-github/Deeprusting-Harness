@@ -2947,6 +2947,65 @@ button.inspector-value:hover {
   color: var(--dr-danger);
 }
 
+/* 工作区改动：一轮结束后 git 报出来的文件与行数。 */
+.inspector-files {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.inspector-file {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 3px 0;
+  font-size: var(--dr-fs-sm);
+}
+
+.inspector-file-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--dr-font-mono);
+  font-size: var(--dr-fs-xs);
+  color: var(--dr-fg);
+}
+
+.inspector-file-add,
+.inspector-file-del {
+  flex: none;
+  font-family: var(--dr-font-mono);
+  font-size: var(--dr-fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.inspector-file-add {
+  color: var(--dr-success);
+}
+
+.inspector-file-del {
+  color: var(--dr-danger);
+}
+
+.inspector-file-status {
+  margin-left: auto;
+  flex: none;
+  font-size: var(--dr-fs-xs);
+  color: var(--dr-muted);
+}
+
+.inspector-file-total {
+  margin: 6px 0 0;
+  font-family: var(--dr-font-mono);
+  font-size: var(--dr-fs-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--dr-muted);
+}
+
 /* 子代理：每行是一个子会话，handoff 的 note / resultDetail 折在行下方。 */
 .inspector-subagents {
   gap: 6px;

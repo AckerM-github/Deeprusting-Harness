@@ -4,12 +4,14 @@
 //! that reads one JSON object per line on stdin and writes one per line on
 //! stdout.
 
+use std::collections::VecDeque;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
@@ -20,6 +22,41 @@ use crate::McpServerConfig;
 /// Default time to wait for a server response.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How many bytes of each server's stderr are kept for failure reports.
+pub(crate) const STDERR_TAIL_LIMIT: usize = 8 * 1024;
+
+/// A ring buffer that keeps the most recent stderr bytes of one child process.
+#[derive(Debug, Default)]
+pub(crate) struct StderrTail {
+    bytes: VecDeque<u8>,
+}
+
+impl StderrTail {
+    /// Append `chunk`, dropping the oldest bytes beyond [`STDERR_TAIL_LIMIT`].
+    pub(crate) fn push(&mut self, chunk: &[u8]) {
+        if chunk.len() >= STDERR_TAIL_LIMIT {
+            self.bytes.clear();
+            self.bytes
+                .extend(chunk[chunk.len() - STDERR_TAIL_LIMIT..].iter().copied());
+            return;
+        }
+        let overflow = (self.bytes.len() + chunk.len()).saturating_sub(STDERR_TAIL_LIMIT);
+        for _ in 0..overflow {
+            self.bytes.pop_front();
+        }
+        self.bytes.extend(chunk.iter().copied());
+    }
+
+    /// Decode the buffered bytes lossily as UTF-8.
+    pub(crate) fn text(&self) -> String {
+        let (front, back) = self.bytes.as_slices();
+        let mut bytes = Vec::with_capacity(self.bytes.len());
+        bytes.extend_from_slice(front);
+        bytes.extend_from_slice(back);
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
 /// A bidirectional channel that can carry JSON-RPC traffic to one server.
 #[async_trait]
 pub trait McpTransport: Send + Sync {
@@ -29,11 +66,20 @@ pub trait McpTransport: Send + Sync {
 
     /// Send one JSON-RPC notification, which expects no response.
     async fn send(&self, notification: Value) -> Result<(), McpError>;
+
+    /// The most recent stderr output captured from the server process.
+    ///
+    /// Transports that do not capture stderr, such as in-memory test
+    /// transports, return an empty string.
+    fn stderr_tail(&self) -> String {
+        String::new()
+    }
 }
 
 /// The stdio transport: a child process spoken to through pipes.
 pub struct StdioTransport {
     session: Mutex<Session>,
+    stderr: Arc<StdMutex<StderrTail>>,
     timeout: Duration,
     child: Child,
 }
@@ -47,8 +93,10 @@ struct Session {
 impl StdioTransport {
     /// Launch `config.command` and open a transport to it.
     ///
-    /// The child inherits stderr so server logs stay visible, and it is killed
-    /// when the transport is dropped.
+    /// The child's stderr is piped and drained by a background task into a
+    /// bounded [`StderrTail`] ring buffer, and the child is killed when the
+    /// transport is dropped. Must be called from within a Tokio runtime, so the
+    /// stderr drain task has somewhere to run.
     pub fn spawn(config: &McpServerConfig) -> Result<Self, McpError> {
         let mut command = Command::new(&config.command);
         command
@@ -56,7 +104,7 @@ impl StdioTransport {
             .envs(&config.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         let mut child = command.spawn().map_err(|error| McpError::Spawn {
             command: config.command.clone(),
@@ -70,11 +118,30 @@ impl StdioTransport {
             .stdout
             .take()
             .ok_or_else(|| McpError::Protocol("server process has no stdout pipe".into()))?;
+        let stderr = child.stderr.take();
+        let stderr_tail = Arc::new(StdMutex::new(StderrTail::default()));
+        if let Some(mut stderr) = stderr {
+            let tail = Arc::clone(&stderr_tail);
+            tokio::spawn(async move {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match stderr.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => {
+                            if let Ok(mut tail) = tail.lock() {
+                                tail.push(&chunk[..read]);
+                            }
+                        }
+                    }
+                }
+            });
+        }
         Ok(Self {
             session: Mutex::new(Session {
                 stdin,
                 stdout: BufReader::new(stdout),
             }),
+            stderr: stderr_tail,
             timeout: DEFAULT_TIMEOUT,
             child,
         })
@@ -113,6 +180,13 @@ impl McpTransport for StdioTransport {
             Ok(result) => result,
             Err(_) => Err(McpError::Timeout),
         }
+    }
+
+    fn stderr_tail(&self) -> String {
+        self.stderr
+            .lock()
+            .map(|tail| tail.text())
+            .unwrap_or_default()
     }
 }
 

@@ -131,6 +131,7 @@ fn config(root: &Path, base_url: &str) -> HeadlessConfig {
         approver: None,
         asker: None,
         sandbox: drust_headless::SandboxMode::DangerFullAccess,
+        workspace_diff: false,
     }
 }
 

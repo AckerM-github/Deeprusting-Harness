@@ -15,11 +15,12 @@ use drust_llm::{LlmProvider, ProviderRegistry, ProviderSpec};
 use drust_llm_anthropic::AnthropicFactory;
 use drust_llm_deepseek::DeepSeekFactory;
 use drust_sandbox::{Sandbox, SandboxMode};
-use drust_team::{ParentInfo, SubagentHost, TeamRuntime};
+use drust_team::{ParentInfo, ProgressTx, SubagentHost, TeamRuntime};
 use drust_tools::Registry;
 use serde_json::Value;
 
 use crate::config::{RuntimeConfig, RuntimeError};
+use crate::mcp::{McpRuntime, McpService};
 use crate::projection::ProjectionService;
 use crate::prompt;
 use crate::session::SessionService;
@@ -127,6 +128,9 @@ impl Plugin for ProviderPlugin {
 /// 工具插件：把 base registry、MCP 工具、subagent 工具合成一张最终表。
 pub struct ToolsPlugin {
     tools: Registry,
+    /// MCP 宿主；ToolsPlugin 是真正连接 MCP 的地方，所以也由它提供
+    /// McpService，runtime-mcp 行只做兜底。
+    mcp: McpService,
 }
 
 impl ToolsPlugin {
@@ -151,8 +155,9 @@ impl ToolsPlugin {
         hooks: Option<drust_team::HooksFactory>,
     ) -> Result<Self, RuntimeError> {
         let mut tools = base_tools(config)?;
-        let mcp_tools = crate::mcp::connect(config).await?;
-        tools.register_all(mcp_tools)?;
+        // 先连 MCP 再注册：连接失败要么按 startup 策略失败，要么进 status。
+        let mcp = McpService(Arc::new(McpRuntime::start(config).await?));
+        mcp.0.register_tools(&mut tools).await?;
         if config.subagents {
             let session_id = config
                 .session_id
@@ -185,7 +190,12 @@ impl ToolsPlugin {
             if config.async_agents {
                 // 异步委派：每一轮装配都要共享同一个运行时，否则上一轮 spawn 的
                 // 子代理在下一轮的 list/wait 里就消失了。
-                let runtime = team_runtime(session_id, Arc::clone(&host), info.clone())?;
+                let runtime = team_runtime(
+                    session_id,
+                    Arc::clone(&host),
+                    info.clone(),
+                    config.subagent_progress.clone(),
+                )?;
                 for tool in runtime.tools() {
                     tools.register(tool)?;
                 }
@@ -194,7 +204,7 @@ impl ToolsPlugin {
             }
             tools.register(host.team_tool(info))?;
         }
-        Ok(Self { tools })
+        Ok(Self { tools, mcp })
     }
 }
 
@@ -209,6 +219,7 @@ impl Plugin for ToolsPlugin {
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
         ctx.provide(ToolsService(self.tools.clone()));
+        ctx.provide(self.mcp.clone());
         Ok(())
     }
 }
@@ -395,6 +406,7 @@ fn team_runtime(
     session_id: &str,
     host: Arc<SubagentHost>,
     info: ParentInfo,
+    bus: Option<ProgressTx>,
 ) -> Result<Arc<TeamRuntime>, RuntimeError> {
     static RUNTIMES: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, Arc<TeamRuntime>>>,
@@ -403,11 +415,17 @@ fn team_runtime(
     let mut table = table
         .lock()
         .map_err(|_| RuntimeError::Sandbox("the team runtime table is poisoned".to_string()))?;
-    Ok(Arc::clone(
-        table
-            .entry(session_id.to_string())
-            .or_insert_with(|| TeamRuntime::new(host, info)),
-    ))
+    if let Some(runtime) = table.get(session_id) {
+        // 进程级缓存：运行时按父会话复用，已有条目时忽略本次的 bus，不重建
+        // 运行时（重建会丢掉已 spawn 的子代理，也让本轮的进度总线错过它们）。
+        return Ok(Arc::clone(runtime));
+    }
+    let runtime = match bus {
+        Some(bus) => TeamRuntime::with_progress_bus(host, info, bus),
+        None => TeamRuntime::new(host, info),
+    };
+    table.insert(session_id.to_string(), Arc::clone(&runtime));
+    Ok(runtime)
 }
 
 /// 基础工具表：preset 的工具，或内置四组。

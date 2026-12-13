@@ -1,0 +1,166 @@
+/* 定时任务面板：SglyBot 的单色卡面，只用 tokens 里的变量，不引额外依赖。 */
+
+.panel {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--dr-hairline);
+}
+
+.head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--dr-fg);
+}
+
+.state {
+  font-size: 12px;
+  color: var(--dr-muted-fg);
+  overflow-wrap: anywhere;
+}
+
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--dr-border);
+  border-radius: 8px;
+  background: var(--dr-surface-2);
+}
+
+.prompt {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--dr-fg);
+  overflow-wrap: anywhere;
+}
+
+.meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 12px;
+  color: var(--dr-muted-fg);
+}
+
+.actions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.action {
+  padding: 3px 10px;
+  border: 1px solid var(--dr-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dr-muted-fg);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.action:hover {
+  border-color: var(--dr-border-strong);
+  color: var(--dr-fg);
+  background: var(--dr-hover);
+}
+
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--dr-muted-fg);
+}
+
+.textarea,
+.input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 9px;
+  border: 1px solid var(--dr-border);
+  border-radius: 6px;
+  background: var(--dr-surface);
+  color: var(--dr-fg);
+  font: inherit;
+  font-size: 13px;
+  resize: vertical;
+}
+
+.textarea:focus,
+.input:focus {
+  outline: none;
+  border-color: var(--dr-accent);
+}
+
+.inputs {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+}
+
+.foot {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.create {
+  flex: none;
+  padding: 6px 12px;
+  border: 1px solid var(--dr-accent);
+  border-radius: 6px;
+  background: var(--dr-accent);
+  color: var(--dr-accent-fg);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.create:hover {
+  opacity: 0.9;
+}
+
+.hint {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--dr-faint);
+}
+
+@media (max-width: 720px) {
+  .inputs {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

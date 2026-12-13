@@ -55,7 +55,7 @@ pub struct Runtime {
     pub telemetry: Option<TelemetryService>,
     /// 投影服务：把折叠后的会话渲染成结构化视图。
     pub projection: ProjectionService,
-    /// MCP 服务；B5 之前只是占位。
+    /// MCP 服务：已连接的 host，状态与手动重连都从这里走。
     pub mcp: Option<McpService>,
     /// 本次装配打开的会话写入器；由调用方通过 take_session_writer 取走。
     writer: Option<SessionWriter>,
@@ -154,6 +154,11 @@ impl Runtime {
     /// 统一遥测 hooks；删掉 runtime-telemetry 行后返回 None。
     pub fn hooks(&self) -> Option<Arc<dyn RunHooks>> {
         self.telemetry.as_ref().map(|telemetry| telemetry.hooks())
+    }
+
+    /// 装配期连好的 MCP 宿主；没有 mcp.toml 时是 server_count=0 的空 host。
+    pub fn mcp_host(&self) -> Option<McpService> {
+        self.mcp.clone()
     }
 
     /// 取走本次装配打开的会话写入器。

@@ -15,6 +15,7 @@ use tauri::ipc::Channel;
 use tauri::State;
 
 use crate::question::Reply;
+use crate::schedule::Schedule;
 use crate::settings::{SandboxLevel, SettingsView};
 use crate::state::AppState;
 
@@ -232,6 +233,39 @@ pub fn session_search(
     limit: Option<usize>,
 ) -> Result<SearchResults, String> {
     search_sessions(state.data_dir(), &query, limit).map_err(|err| err.to_string())
+}
+
+/// Schedules, in insertion order.
+#[tauri::command]
+pub fn schedule_list(state: State<'_, AppState>) -> Result<Vec<Schedule>, String> {
+    Ok(state.schedules().list())
+}
+
+/// Add a schedule. `every_secs` and `at` (a UTC `HH:MM`) are exclusive.
+#[tauri::command]
+pub fn schedule_create(
+    state: State<'_, AppState>,
+    prompt: String,
+    every_secs: Option<u64>,
+    at: Option<String>,
+) -> Result<Schedule, String> {
+    state.schedules().create(&prompt, every_secs, at)
+}
+
+/// Pause or resume one schedule; omitting `paused` flips the current state.
+#[tauri::command]
+pub fn schedule_toggle(
+    state: State<'_, AppState>,
+    id: String,
+    paused: Option<bool>,
+) -> Result<Schedule, String> {
+    state.schedules().toggle(&id, paused)
+}
+
+/// Delete one schedule. Returns whether the id existed.
+#[tauri::command]
+pub fn schedule_delete(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    state.schedules().delete(&id)
 }
 
 /// Run one turn, streaming progress to the window.

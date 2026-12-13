@@ -5,6 +5,8 @@
 import type {
   Bridge,
   CompactionMarker,
+  ScheduleEntry,
+  ScheduleInput,
   SearchHit,
   SearchResults,
   SessionLoad,
@@ -80,6 +82,20 @@ function draftSession(id?: string): DraftSession {
 
 function mockNowSeconds(): number {
   return Math.floor(Date.now() / 1000);
+}
+
+/* 下一次触发：有 at 就找最近的 UTC 时刻，否则从现在起算一个间隔。 */
+function mockNextAt(everySecs: number | null, at: string | null, base: number): number {
+  if (at) {
+    const parts = at.split(":");
+    const hour = Math.min(23, Math.max(0, Number(parts[0]) || 0));
+    const minute = Math.min(59, Math.max(0, Number(parts[1]) || 0));
+    const offset = hour * 3600 + minute * 60;
+    const dayStart = base - (((base % 86400) + 86400) % 86400);
+    const candidate = dayStart + offset;
+    return candidate > base ? candidate : candidate + 86400;
+  }
+  return base + (everySecs && everySecs > 0 ? everySecs : 3600);
 }
 
 function mockSnippet(text: string, query: string): string {
@@ -460,6 +476,29 @@ export function createMockBridge(): Bridge {
     };
   }
 
+  /* 预览里的定时任务表：与 Rust 侧一样存 UTC 秒，给一个新的每日任务和一个已暂停的间隔任务。 */
+  let scheduleCounter = 0;
+  let schedules: ScheduleEntry[] = [
+    {
+      id: "sch-mock-daily",
+      prompt: "总结昨天的工作区改动，并列出今天要跟进的三件事。",
+      everySecs: null,
+      at: "21:30",
+      paused: false,
+      lastFired: null,
+      nextAt: mockNextAt(null, "21:30", mockNowSeconds()),
+    },
+    {
+      id: "sch-mock-hourly",
+      prompt: "检查后台测试是否全部通过，失败就报告失败用例。",
+      everySecs: 3600,
+      at: null,
+      paused: true,
+      lastFired: mockNowSeconds() - 3600,
+      nextAt: null,
+    },
+  ];
+
   function findSession(id: string): MockSession | null {
     for (const session of store.sessions) {
       if (session.id === id) return session;
@@ -697,6 +736,50 @@ export function createMockBridge(): Bridge {
 
     settingsGet(): Promise<SettingsView> {
       return Promise.resolve(settingsCopy());
+    },
+
+    scheduleList(): Promise<ScheduleEntry[]> {
+      return Promise.resolve(schedules.map((schedule) => ({ ...schedule })));
+    },
+
+    scheduleCreate(input: ScheduleInput): Promise<ScheduleEntry> {
+      const prompt = String(input.prompt ?? "").trim();
+      if (!prompt) return Promise.reject(new Error("a schedule needs a prompt"));
+      const everySecs = input.everySecs == null ? null : Number(input.everySecs);
+      const at = input.at == null || String(input.at).trim() === "" ? null : String(input.at).trim();
+      if (everySecs == null && at == null) {
+        return Promise.reject(new Error("a schedule needs an interval or a time of day"));
+      }
+      if (everySecs != null && (!Number.isFinite(everySecs) || everySecs <= 0)) {
+        return Promise.reject(new Error("the interval must be a positive number of seconds"));
+      }
+      scheduleCounter += 1;
+      const anchor = mockNowSeconds();
+      const entry: ScheduleEntry = {
+        id: "sch-mock-" + scheduleCounter,
+        prompt,
+        everySecs,
+        at,
+        paused: false,
+        lastFired: null,
+        nextAt: mockNextAt(everySecs, at, anchor),
+      };
+      schedules.push(entry);
+      return Promise.resolve({ ...entry });
+    },
+
+    scheduleToggle(id: string, paused?: boolean | null): Promise<ScheduleEntry> {
+      const entry = schedules.find((schedule) => schedule.id === id);
+      if (!entry) return Promise.reject(new Error("unknown schedule"));
+      entry.paused = typeof paused === "boolean" ? paused : !entry.paused;
+      entry.nextAt = entry.paused ? null : mockNextAt(entry.everySecs, entry.at, mockNowSeconds());
+      return Promise.resolve({ ...entry });
+    },
+
+    scheduleDelete(id: string): Promise<boolean> {
+      const before = schedules.length;
+      schedules = schedules.filter((schedule) => schedule.id !== id);
+      return Promise.resolve(schedules.length !== before);
     },
 
     sessionList(): Promise<SessionSummary[]> {

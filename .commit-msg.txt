@@ -1,0 +1,26 @@
+feat(mcp,team,workspace,schedule): management surface, subagent progress, workspace diff, scheduled tasks
+
+B5 MCP management: McpRuntime/McpService install a real McpHost chosen by the
+preset file, honour mcp.toml startup = warn|fail (5s handshake and list, stderr
+tail in status), and expose `drust mcp status [--json]` / `drust mcp restart
+<name>` without opening a session. Changes apply from the next turn.
+
+B6 subagent progress: TeamRuntime can fan a subagent's tool/text/status events
+into a broadcast bus; the streaming API forwards them as TurnEvent::
+SubagentProgress, and list_agents reports progress=<n>. Progress is transient and
+never written to the session log.
+
+B9 workspace diff: drust-workspace snapshots the git worktree around a turn and
+writes workspace.changed; fold keeps the latest diff, the workspace projection and
+the desktop inspector show file-by-file additions/deletions, and
+--no-workspace-diff turns it off.
+
+B10 scheduled tasks: the desktop keeps schedules.json plus a 30s ticker, fires
+due tasks into a new session (origin=schedule, first event schedule.fired), persists
+before running and catches up at most once, and stops with the window. The
+settings dialog gains a schedule panel.
+
+Also: ARCHITECTURE 2.28-2.31, README and TODOS updates, packaging note refresh,
+refreshed e2e screenshots.
+
+Gates: cargo fmt/clippy clean, cargo test --workspace = 665 passed.

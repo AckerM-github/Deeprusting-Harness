@@ -7,6 +7,8 @@ import type {
   QuestionAnswerPayload,
   QuestionAsked,
   SearchResults,
+  ScheduleEntry,
+  ScheduleInput,
   SessionLoad,
   SessionSummary,
   SettingsPatch,
@@ -195,6 +197,27 @@ export function createTauriBridge(invoke: TauriInvoke, Channel: ChannelCtor<unkn
       const args: Record<string, unknown> = { query };
       if (limit != null) args.limit = limit;
       return (await invoke("session_search", args)) as SearchResults;
+    },
+
+    async scheduleList(): Promise<ScheduleEntry[]> {
+      const list = await invoke("schedule_list");
+      return Array.isArray(list) ? (list as ScheduleEntry[]) : [];
+    },
+
+    async scheduleCreate(input: ScheduleInput): Promise<ScheduleEntry> {
+      return (await invoke("schedule_create", {
+        prompt: input.prompt,
+        everySecs: input.everySecs ?? null,
+        at: input.at ?? null,
+      })) as ScheduleEntry;
+    },
+
+    async scheduleToggle(id: string, paused?: boolean | null): Promise<ScheduleEntry> {
+      return (await invoke("schedule_toggle", { id, paused: paused ?? null })) as ScheduleEntry;
+    },
+
+    async scheduleDelete(id: string): Promise<boolean> {
+      return (await invoke("schedule_delete", { id })) as boolean;
     },
 
     async windowControl(action: "minimize" | "toggle-maximize" | "close"): Promise<boolean> {

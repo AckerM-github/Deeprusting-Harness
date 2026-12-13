@@ -12,6 +12,7 @@ use drust_headless::{
     TurnOutcome,
 };
 use drust_llm::LlmProvider;
+use drust_mcp::{McpHost, McpServerStatus, McpSettings, ServerState};
 use drust_telemetry::UsageSummary;
 
 #[derive(Parser)]
@@ -91,6 +92,9 @@ struct Cli {
     /// USD per million output tokens; overrides the built-in price table.
     #[arg(long, global = true, value_name = "USD")]
     price_out: Option<f64>,
+    /// Do not record a git snapshot of the working tree around each turn.
+    #[arg(long, global = true)]
+    no_workspace_diff: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -168,6 +172,30 @@ enum Command {
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
         /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect or restart the MCP servers configured in mcp.toml.
+    Mcp {
+        #[command(subcommand)]
+        command: McpCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpCommand {
+    /// Show every configured server with its state and tool count.
+    Status {
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start one server again and report its new state.
+    Restart {
+        /// Configured server name.
+        #[arg(value_name = "NAME")]
+        name: String,
+        /// Emit JSON instead of a line.
         #[arg(long)]
         json: bool,
     },
@@ -269,6 +297,7 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
     config.goal_rounds = cli.goal_rounds;
     config.price_input = cli.price_in;
     config.price_output = cli.price_out;
+    config.workspace_diff = !cli.no_workspace_diff;
     config.compaction = Some(CompactionPolicy {
         threshold_tokens: cli.compact_threshold,
         keep_recent: cli.compact_keep_recent,
@@ -455,7 +484,157 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
             );
             Ok(ExitCode::SUCCESS)
         }
+        Command::Mcp { command } => {
+            // 管理面是进程外的：直接读 mcp.toml、起 host、打印状态，不建会话。
+            let path = config.data_dir.join("mcp.toml");
+            match command {
+                McpCommand::Status { json } => {
+                    let json = json || cli.mode == Mode::Json;
+                    let Some(settings) = read_mcp_settings(&path)? else {
+                        if json {
+                            let payload = serde_json::json!({"mcp_toml": false, "servers": []});
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&payload)
+                                    .unwrap_or_else(|_| "{}".into())
+                            );
+                        } else {
+                            println!("no mcp.toml");
+                        }
+                        return Ok(ExitCode::SUCCESS);
+                    };
+                    let host = McpHost::start(&settings, settings.startup_policy()).await;
+                    let status = host.status();
+                    if json {
+                        let servers: Vec<serde_json::Value> =
+                            status.iter().map(mcp_status_json).collect();
+                        let payload = serde_json::json!({"mcp_toml": true, "servers": servers});
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        for server in &status {
+                            println!("{}", mcp_status_line(server));
+                        }
+                        eprintln!("{} mcp server(s) from {}", status.len(), path.display());
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                McpCommand::Restart { name, json } => {
+                    let json = json || cli.mode == Mode::Json;
+                    let Some(settings) = read_mcp_settings(&path)? else {
+                        return Err(HeadlessError::BadUsage(format!(
+                            "no mcp.toml in {}; nothing to restart",
+                            config.data_dir.display()
+                        )));
+                    };
+                    if !settings.servers.iter().any(|server| server.name == name) {
+                        let known: Vec<&str> = settings
+                            .servers
+                            .iter()
+                            .map(|server| server.name.as_str())
+                            .collect();
+                        let hint = if known.is_empty() {
+                            "mcp.toml has no servers".to_string()
+                        } else {
+                            format!("configured: {}", known.join(", "))
+                        };
+                        return Err(HeadlessError::BadUsage(format!(
+                            "unknown mcp server {name:?}; {hint}"
+                        )));
+                    }
+                    // 独立进程里没有前一个 host，restart 等价于重新 start 这一个。
+                    let host = McpHost::start(&settings, settings.startup_policy()).await;
+                    let restart = host.restart(&name).await;
+                    if let Some(status) =
+                        host.status().into_iter().find(|server| server.name == name)
+                    {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&mcp_status_json(&status))
+                                    .unwrap_or_else(|_| "{}".into())
+                            );
+                        } else {
+                            println!("{}", mcp_status_line(&status));
+                        }
+                    }
+                    restart.map_err(|error| {
+                        HeadlessError::BadUsage(format!(
+                            "mcp server {name:?} failed to restart: {error}"
+                        ))
+                    })?;
+                    Ok(ExitCode::SUCCESS)
+                }
+            }
+        }
     }
+}
+
+/// Read mcp.toml from the data dir; None means the file does not exist.
+fn read_mcp_settings(path: &std::path::Path) -> Result<Option<McpSettings>, HeadlessError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        HeadlessError::BadUsage(format!("could not read {}: {error}", path.display()))
+    })?;
+    McpSettings::parse(&text)
+        .map(Some)
+        .map_err(|error| HeadlessError::BadUsage(format!("{}: {error}", path.display())))
+}
+
+fn mcp_state_name(state: &ServerState) -> &'static str {
+    match state {
+        ServerState::Starting => "starting",
+        ServerState::Ready => "ready",
+        ServerState::Failed { .. } => "failed",
+    }
+}
+
+/// One table row: name, state, tool count and start time; failures add the reason
+/// and the captured stderr tail.
+fn mcp_status_line(status: &McpServerStatus) -> String {
+    let mut line = format!(
+        "{}  {}  tools={}  started_at={}",
+        status.name,
+        mcp_state_name(&status.state),
+        status.tool_count,
+        status.started_at
+    );
+    if let ServerState::Failed {
+        reason,
+        stderr_tail,
+    } = &status.state
+    {
+        line.push_str(&format!("  reason={reason}"));
+        let tail = stderr_tail.trim();
+        if !tail.is_empty() {
+            line.push_str(&format!("  stderr_tail={tail}"));
+        }
+    }
+    line
+}
+
+fn mcp_status_json(status: &McpServerStatus) -> serde_json::Value {
+    let (state, reason, stderr_tail) = match &status.state {
+        ServerState::Starting => ("starting", None, None),
+        ServerState::Ready => ("ready", None, None),
+        ServerState::Failed {
+            reason,
+            stderr_tail,
+        } => ("failed", Some(reason.clone()), Some(stderr_tail.clone())),
+    };
+    serde_json::json!({
+        "name": status.name,
+        "state": state,
+        "tool_count": status.tool_count,
+        "started_at": status.started_at,
+        "last_error_at": status.last_error_at,
+        "reason": reason,
+        "stderr_tail": stderr_tail,
+    })
 }
 
 fn print_usage(summary: &UsageSummary) {

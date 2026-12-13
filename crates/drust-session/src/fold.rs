@@ -103,6 +103,28 @@ pub struct SessionState {
     pub goal: Option<GoalState>,
     /// Questions the log shows as asked but not answered, in ask order.
     pub pending_questions: Vec<PendingQuestion>,
+    /// Files the last turn changed, as git reported them.
+    pub workspace: Option<WorkspaceDiff>,
+}
+
+/// The working-tree diff one turn left behind.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceDiff {
+    /// Files, in the order git listed them.
+    pub files: Vec<WorkspaceFile>,
+}
+
+/// One changed file inside [WorkspaceDiff].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceFile {
+    /// Path relative to the repository root.
+    pub path: String,
+    /// One of added / modified / deleted / renamed / untracked.
+    pub status: String,
+    /// Lines added.
+    pub additions: u64,
+    /// Lines removed.
+    pub deletions: u64,
 }
 
 /// An approval the log shows as requested but not decided.
@@ -330,6 +352,20 @@ pub fn fold(header: &SessionHeader, events: &[Event]) -> SessionView {
             EventKind::PlanMode(data) => {
                 view.state.plan_mode = Some(data.mode.clone());
             }
+            EventKind::WorkspaceChanged(data) => {
+                view.state.workspace = Some(WorkspaceDiff {
+                    files: data
+                        .files
+                        .iter()
+                        .map(|file| WorkspaceFile {
+                            path: file.path.clone(),
+                            status: file.status.clone(),
+                            additions: file.additions,
+                            deletions: file.deletions,
+                        })
+                        .collect(),
+                });
+            }
             EventKind::RunStarted(_)
             | EventKind::RunCheckpoint(_)
             | EventKind::RunFinished(_)
@@ -339,7 +375,9 @@ pub fn fold(header: &SessionHeader, events: &[Event]) -> SessionView {
             | EventKind::HookDenied(_)
             | EventKind::PresetSelected(_)
             | EventKind::PermissionPolicy(_)
-            | EventKind::SandboxMode(_) => {}
+            | EventKind::SandboxMode(_)
+            | EventKind::ScheduleFired(_)
+            | EventKind::McpServer(_) => {}
             // A fork marker only describes lineage; it changes no projected state.
             EventKind::SessionForked(_) => {}
         }
@@ -614,6 +652,7 @@ mod tests {
     use crate::event::{
         AssistantMessageData, FinishReason, GoalChangedData, GoalData, MessageData, PlanModeData,
         QuestionAnsweredBy, QuestionAnsweredData, QuestionRequestedData, TurnEndedData,
+        WorkspaceChangedData, WorkspaceFileData,
     };
     use crate::event::{HookDeniedData, ToolCallData, ToolResultData};
     use crate::header::{Origin, SessionHeader};
@@ -1154,6 +1193,47 @@ mod tests {
 
         let view = fold(&header, &events);
         assert_eq!(view.state.plan_mode.as_deref(), Some("execute"));
+    }
+
+    #[test]
+    fn workspace_changes_replace_the_previous_diff() {
+        let header = header();
+        let events = vec![
+            Event::new(
+                1,
+                10,
+                EventIds::default(),
+                EventKind::WorkspaceChanged(WorkspaceChangedData {
+                    files: vec![WorkspaceFileData {
+                        path: "src/lib.rs".to_string(),
+                        status: "modified".to_string(),
+                        additions: 2,
+                        deletions: 1,
+                    }],
+                }),
+            ),
+            Event::new(
+                2,
+                11,
+                EventIds::default(),
+                EventKind::WorkspaceChanged(WorkspaceChangedData {
+                    files: vec![WorkspaceFileData {
+                        path: "notes.md".to_string(),
+                        status: "added".to_string(),
+                        additions: 5,
+                        deletions: 0,
+                    }],
+                }),
+            ),
+        ];
+
+        let view = fold(&header, &events);
+        assert!(view.issues.is_empty(), "issues: {:?}", view.issues);
+        let diff = view.state.workspace.expect("workspace diff");
+        assert_eq!(diff.files.len(), 1);
+        assert_eq!(diff.files[0].path, "notes.md");
+        assert_eq!(diff.files[0].status, "added");
+        assert_eq!(diff.files[0].additions, 5);
     }
 
     #[test]

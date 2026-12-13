@@ -82,7 +82,7 @@ impl Registry {
 }
 
 /// A registry with every projection this crate ships: approvals, deliverables,
-/// goal, planMode, questions, session, tasks, todos, and transcript.
+/// goal, planMode, questions, session, tasks, todos, transcript, and workspace.
 pub fn builtin() -> Registry {
     let mut registry = Registry::new();
     builtin::register(&mut registry);
@@ -248,7 +248,8 @@ mod tests {
                 "session",
                 "tasks",
                 "todos",
-                "transcript"
+                "transcript",
+                "workspace"
             ]
         );
         assert_eq!(
@@ -283,7 +284,8 @@ mod tests {
                 "session",
                 "tasks",
                 "todos",
-                "transcript"
+                "transcript",
+                "workspace"
             ]
         );
     }
@@ -567,6 +569,40 @@ mod tests {
     }
 
     #[test]
+    fn workspace_projects_the_diff_and_its_totals() {
+        let mut view = view();
+        view.state.workspace = Some(drust_session::WorkspaceDiff {
+            files: vec![
+                drust_session::WorkspaceFile {
+                    path: "src/lib.rs".to_owned(),
+                    status: "modified".to_owned(),
+                    additions: 4,
+                    deletions: 2,
+                },
+                drust_session::WorkspaceFile {
+                    path: "notes.md".to_owned(),
+                    status: "added".to_owned(),
+                    additions: 3,
+                    deletions: 0,
+                },
+            ],
+        });
+        let projected = builtin().project("workspace", &view).expect("workspace");
+        assert_eq!(projected["additions"], json!(7));
+        assert_eq!(projected["deletions"], json!(2));
+        assert_eq!(projected["files"][0]["path"], json!("src/lib.rs"));
+        assert_eq!(projected["files"][0]["status"], json!("modified"));
+        assert_eq!(projected["files"][1]["additions"], json!(3));
+    }
+
+    #[test]
+    fn workspace_without_a_diff_projects_an_empty_list() {
+        let projected = builtin().project("workspace", &view()).expect("workspace");
+        assert_eq!(projected["files"], json!([]));
+        assert_eq!(projected["additions"], json!(0));
+    }
+
+    #[test]
     fn a_host_can_override_a_builtin_by_registering_the_same_key() {
         let mut registry = builtin();
         assert_eq!(
@@ -576,7 +612,7 @@ mod tests {
 
         registry.register(Marker);
 
-        assert_eq!(registry.keys().len(), 9);
+        assert_eq!(registry.keys().len(), 10);
         assert_eq!(
             registry.get("todos").map(|projection| projection.version()),
             Some(2)

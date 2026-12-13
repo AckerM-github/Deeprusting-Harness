@@ -103,6 +103,11 @@ pub struct RuntimeConfig {
     pub plan_mode: bool,
     /// 子会话的 hooks 工厂；由 embedder 提供，让子 agent 的遥测落到同一账本。
     pub subagent_hooks: Option<drust_team::HooksFactory>,
+    /// 子代理进行中进度的会话级总线；None 表示没人观察（只留终态日志）。
+    ///
+    /// 有值时，异步委派运行时会把每个子代理的瞬时进度转发进这条总线，父会话
+    /// 据此在子代理运行期间展示工具与文本。总线不落日志。
+    pub subagent_progress: Option<drust_team::ProgressTx>,
     /// 每轮固定的附加上下文。
     pub turn_context: Option<String>,
     /// 已构造好的 provider；给了它就不看 provider_spec（实例优先）。
@@ -149,6 +154,7 @@ impl RuntimeConfig {
             auto_title: None,
             plan_mode: false,
             subagent_hooks: None,
+            subagent_progress: None,
             turn_context: None,
             provider: None,
             provider_spec: None,
@@ -226,6 +232,7 @@ impl fmt::Debug for RuntimeConfig {
             .field("auto_title", &self.auto_title)
             .field("plan_mode", &self.plan_mode)
             .field("subagent_hooks", &self.subagent_hooks.is_some())
+            .field("subagent_progress", &self.subagent_progress.is_some())
             .field("turn_context", &self.turn_context)
             .field(
                 "provider",

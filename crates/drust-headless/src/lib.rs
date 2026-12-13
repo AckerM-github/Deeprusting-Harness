@@ -23,8 +23,8 @@ pub use drust_runtime::{FanoutHooks, OutputHooks, OutputMode, TelemetryHooks};
 pub use error::{HeadlessError, Result};
 pub use paths::{data_dir, ensure_sessions_dir, sessions_dir};
 pub use run::{
-    resume_turn, resume_turn_with, run_turn, run_turn_streaming, run_turn_with, CancelToken,
-    TurnOutcome,
+    resume_turn, resume_turn_with, run_scheduled_turn, run_turn, run_turn_streaming, run_turn_with,
+    CancelToken, TurnOutcome,
 };
 pub use search::{search_session, search_sessions, SearchHit, SearchResults};
 pub use session_store::{fork_session, list_sessions, session_path, SessionSummary};

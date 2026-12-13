@@ -344,3 +344,38 @@ async fn a_broken_mcp_file_is_reported_with_its_path() {
         other => panic!("unexpected error: {other}"),
     }
 }
+
+#[tokio::test]
+async fn without_an_mcp_file_the_host_exists_with_no_servers() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = assemble(&base_config(dir.path())).await.unwrap();
+
+    let mcp = runtime
+        .mcp_host()
+        .expect("the standard preset provides an McpService");
+    assert_eq!(mcp.0.server_count(), 0);
+    assert!(mcp.0.status().is_empty());
+}
+
+#[tokio::test]
+async fn an_mcp_server_that_cannot_start_is_visible_but_does_not_fail_assembly() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("mcp.toml"),
+        "startup = \"warn\"\n[[servers]]\nname = \"broken\"\ncommand = \"drust-no-such-binary-8f3a\"\n",
+    )
+    .unwrap();
+
+    let runtime = assemble(&base_config(dir.path())).await.unwrap();
+
+    let mcp = runtime.mcp_host().expect("mcp service");
+    let status = mcp.0.status();
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0].name, "broken");
+    assert_eq!(status[0].tool_count, 0);
+    assert!(
+        !matches!(status[0].state, drust_mcp::ServerState::Ready),
+        "a missing binary must not be ready: {:?}",
+        status[0].state
+    );
+}

@@ -85,6 +85,9 @@ pub struct HeadlessConfig {
     /// Who answers `ask_user_question`. `None` means nobody, so the tool
     /// fails closed with `question_unavailable`.
     pub asker: Option<Arc<dyn drust_agent::QuestionAsker>>,
+    /// Whether每一轮前后对工作区做一次 git 快照，并把改动写成
+    /// `workspace.changed` 事件（非 git 目录自动跳过）。
+    pub workspace_diff: bool,
     /// OS-level confinement for every tool call.
     ///
     /// `danger-full-access` (the default) runs exactly as before; the other
@@ -115,6 +118,7 @@ impl std::fmt::Debug for HeadlessConfig {
             .field("preset", &self.preset)
             .field("approver", &self.approver.as_ref().map(|_| "<approver>"))
             .field("asker", &self.asker.as_ref().map(|_| "<asker>"))
+            .field("workspace_diff", &self.workspace_diff)
             .field("sandbox", &self.sandbox)
             .finish()
     }
@@ -146,6 +150,7 @@ impl HeadlessConfig {
             preset: None,
             approver: None,
             asker: None,
+            workspace_diff: true,
             sandbox: SandboxMode::DangerFullAccess,
         })
     }
@@ -224,6 +229,24 @@ impl HeadlessConfig {
         provider: ProviderSpec,
         session: Option<&str>,
     ) -> drust_runtime::RuntimeConfig {
+        self.runtime_config_with_origin(
+            provider,
+            session,
+            drust_runtime::drust_session::Origin::Headless,
+        )
+    }
+
+    /// Same as [`Self::runtime_config`], with the session origin spelled out.
+    ///
+    /// Scheduled turns open a fresh session whose header must say
+    /// `origin = schedule`, so the caller picks the origin instead of inheriting
+    /// the headless default.
+    pub fn runtime_config_with_origin(
+        &self,
+        provider: ProviderSpec,
+        session: Option<&str>,
+        origin: drust_runtime::drust_session::Origin,
+    ) -> drust_runtime::RuntimeConfig {
         drust_runtime::RuntimeConfig {
             data_dir: self.data_dir.clone(),
             sessions_dir: Some(self.sessions_dir()),
@@ -246,6 +269,7 @@ impl HeadlessConfig {
             async_agents: self.async_agents,
             plan_mode: self.plan_mode,
             subagent_hooks: None,
+            subagent_progress: None,
             mcp: self.mcp,
             compaction: self.compaction,
             prune: drust_agent::PrunePolicy::default(),
@@ -258,7 +282,7 @@ impl HeadlessConfig {
             observer: None,
             price_input: self.price_input,
             price_output: self.price_output,
-            session_origin: drust_runtime::drust_session::Origin::Headless,
+            session_origin: origin,
         }
     }
 

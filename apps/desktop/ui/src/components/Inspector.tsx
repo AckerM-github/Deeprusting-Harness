@@ -1,6 +1,12 @@
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
-import { SUBAGENT_STATUS_LABEL, openSubagentSession, projectionTasks, shortSessionId } from "../lib/projections";
+import {
+  SUBAGENT_STATUS_LABEL,
+  openSubagentSession,
+  projectionTasks,
+  projectionWorkspace,
+  shortSessionId,
+} from "../lib/projections";
 import type { ToolState, TurnStatus } from "../types";
 
 export interface InspectorProps {
@@ -37,7 +43,15 @@ const STATUS_TEXT: Record<TurnStatus, string> = {
   error: "出错",
 };
 
-type SectionId = "env" | "session" | "subagents" | "jobs";
+type SectionId = "env" | "session" | "subagents" | "files" | "jobs";
+
+const FILE_STATUS_LABEL: Record<string, string> = {
+  added: "新增",
+  modified: "修改",
+  deleted: "删除",
+  renamed: "重命名",
+  untracked: "未跟踪",
+};
 
 function copyText(text: string): void {
   if (!text) return;
@@ -170,6 +184,7 @@ export function Inspector({
     session: true,
     subagents: true,
     jobs: true,
+    files: true,
   });
   const toggle = (id: SectionId) => setSections((current) => ({ ...current, [id]: !current[id] }));
 
@@ -180,8 +195,10 @@ export function Inspector({
   const hasSession = Boolean(sessionId || messages > 0 || status !== "idle");
   const subagents = projectionTasks(projections);
   const hasSubagents = subagents.length > 0;
+  const workspace = projectionWorkspace(projections);
+  const hasWorkspace = workspace.files.length > 0;
   const hasJobs = runningTools.length > 0 || recentTools.length > 0;
-  const visible = open && (hasEnv || hasSession || hasSubagents || hasJobs);
+  const visible = open && (hasEnv || hasSession || hasSubagents || hasWorkspace || hasJobs);
 
   useEffect(() => {
     onVisibleChange?.(visible);
@@ -275,6 +292,30 @@ export function Inspector({
                 );
               })}
             </ul>
+          </Section>
+        ) : null}
+
+        {hasWorkspace ? (
+          <Section
+            id="inspectFiles"
+            title="工作区改动"
+            value={workspace.files.length + " 个文件"}
+            open={sections.files}
+            onToggle={() => toggle("files")}
+          >
+            <ul className="inspector-files" id="inspectFilesList">
+              {workspace.files.map((file) => (
+                <li className="inspector-file" key={file.path} data-status={file.status}>
+                  <span className="inspector-file-path" title={file.path}>{file.path}</span>
+                  {file.additions ? <span className="inspector-file-add">{"+" + file.additions}</span> : null}
+                  {file.deletions ? <span className="inspector-file-del">{"−" + file.deletions}</span> : null}
+                  <span className="inspector-file-status">{FILE_STATUS_LABEL[file.status] || file.status}</span>
+                </li>
+              ))}
+            </ul>
+            <p className="inspector-file-total">
+              {"合计 +" + workspace.additions + " / −" + workspace.deletions}
+            </p>
           </Section>
         ) : null}
 

@@ -318,7 +318,29 @@ headless 不再自己决定工具集、MCP、委派、沙箱、提示词。`drus
   记 `running`；第一次看见某个子代理进入终态的 `wait_agent` / `list_agents` 调用会补一条
   `task.state{status:completed|failed|cancelled}`（每行只报一次，`AgentRuntime` 里 `reported` 位去重）。
   事件时间等于观测时间，不是完成时间——这一点写在这里，免得以后把 `ts` 当成完成时刻。
- 子会话 JSONL 仍是完整记录，文本快照同时给模型。
+  子会话 JSONL 仍是完整记录，文本快照同时给模型。
+
+### 2.20.1 子代理进行中进度：瞬时广播，不进日志
+
+子代理在跑的时候父会话看不到它正在做什么，只能等 `wait_agent`——那就退化回同步委派了。
+所以异步委派旁边挂一条只读旁路，让「进行中」可观察：
+
+- 每个子代理有一份 `ProgressState`（`crates/drust-team/src/progress.rs`），`ProgressHooks`
+  把 `tool_call_started` / `tool_call_finished` / `text_delta` / `run_finished` 转成
+  `AgentProgress` 发进 `broadcast` 频道。容量 `PROGRESS_CAPACITY = 128`；跟不上的接收者
+  丢最旧事件并计数（`AgentHandle::progress_lagged`），广播永不反压子代理。
+- 运行时可选地由 `TeamRuntime::with_progress_bus` 挂一条**会话级**总线：每次 spawn 后 fork
+  一个转发任务，把该子代理的事件并进总线。`list_agents` 每行在 tokens 之后追加
+  `progress=<n>`（`AgentHandle::progress_count`），即这个子代理已发布的事件数——它是不是
+  真在动，一眼能看出来，不必等终态。
+- headless 的流式 turn 建一条 `broadcast::channel(128)`，通过
+  `RuntimeConfig.subagent_progress` 交给运行时；`TurnEvent::SubagentProgress{agent,kind,…}`
+  是唯一上报格式（`kind = tool_started|tool_finished|text_delta|finished`），`--json`
+  里就是一行 `{"type":"subagent_progress",…}`。总线 `Lagged` 只发一条
+  `error: subagent progress lagged by N` 告警，不补发、不重试。
+- **进度是瞬时的，绝不写 SessionWriter**：日志仍然只有终态 `task.state`（见 2.20），
+  子代理崩了也不会留下半截进度记录。装配层按父会话缓存运行时，缓存命中时忽略新总线
+  （不重建运行时，否则会丢掉已 spawn 的子代理）。
 
 ### 2.21 成本计价：价目表 + 子代理各自的账
 
@@ -434,6 +456,87 @@ projection / telemetry / mcp）。`drust_kernel::PluginKind{Tool, Runtime}` 挂�
 `TelemetryService`（内含 `TelemetryHooks`）、`ProjectionService`、`McpService`。
 headless 仍是 turn driver 的宿主（B2a 的决定），但不再知道这些服务怎么造。
 
+### 2.28 插件契约：可选依赖、能力声明、配置校验、降级报告
+
+`Plugin` 多了三个 additive 的默认实现，旧插件一行不改：
+
+- `optional_requires()`：缺失时该插件被 skip 并记进报告，而不是 build 失败；
+  满足规则是「活跃插件 id」或「活跃插件 `provides()` 里的名字」。skip 用不动点
+  迭代，provider 被 skip 会级联 skip 依赖它的插件。
+- `provides()`：声明自己提供的能力名，供 `optional_requires` 匹配与排序使用。
+- `requires()` 仍是硬依赖：缺失即 `MissingRequirement`，且「mount 了但被 skip」也算缺失。
+
+`Kernel::builder()` 多了两个开关与一个报告入口：
+
+```rust
+builder.validate_config(true)   // 默认 false
+builder.fail_fast(false)        // 默认 true
+let (result, report) = builder.build_report();
+```
+
+`validate_config` 用自研的 JSON-Schema 子集（约 120 行，无第三方依赖、无 unsafe）：
+`type`（含类型数组与 integer/number 区分）、`required`、`properties`、
+`additionalProperties: false`、`enum`、`minimum`/`maximum`。错误带 plugin id 与
+JSON Pointer（`/plugins/3/config/model`，`~` 与 `/` 按 RFC 6901 转义），`null` 配置视作 `{}`。
+
+`fail_fast(false)` 让一台插件失败后继续装配，`build_report()` 返回
+`BuildReport { applied, skipped: [{id, missing}], failed: [{id, error}] }`；
+一个都没成功时才是 `NothingApplied`（全部被 optional skip 仍算成功）。
+
+`Ctx::provide_raw(name, Value)` / `get_raw(name)` 是字符串键的松散通道，与类型化服务表
+是两个命名空间，互不覆盖——用于插件间传「不想为它定义一个 struct」的配置/结果。
+
+### 2.29 工作区改动：每轮前后各拍一次 git 快照
+
+`drust-workspace` 用 git CLI（`status --porcelain=v2 -z` + `diff --numstat -z HEAD`）拍快照，
+`Snapshot::changed_since(&before)` 给出 `FileChange{path, status, additions, deletions}`，
+`ChangeStatus` 是 added/modified/deleted/renamed/untracked。非 git 仓库或没装 git 时返回 None，
+整条链静默降级（不是错误）。
+
+`drust_runtime::WorkspaceWatch` 把它接到 turn 上：`new(root)` 先拍首个快照，
+`record(&mut writer)` 在一轮结束后拍第二个，有差异就写一条
+`workspace.changed`（free 关联、fold 替换上一轮的 diff），没有差异什么都不写。
+headless 在 `agent.run` 之后与每个 goal 轮之后调用它；CLI 用 `--no-workspace-diff`、
+配置用 `workspace_diff = false` 关掉（headless 测试关掉，避免脏仓库让事件数不确定）。
+
+投影 `workspace` 把它变成 `{files, additions, deletions}`；桌面检查器里是「工作区改动」
+小节（文件数、增删行、逐文件状态），不写回日志——日志里只有事件本身。
+
+### 2.30 计划任务：桌面常驻 ticker 到点开新会话
+
+`<data>/schedules.json`（原子写、无 BOM、坏文件当空）存
+`Schedule { id, prompt, every_secs, at, paused, last_fired, next_at }`。桌面的
+`ScheduleHost` 每 30s tick 一次：`take_due` 先把 `last_fired` 落盘再返回，所以进程崩在
+「取任务」与「跑任务」之间最多重复一次、不会丢；停机期间错过多次只补一次（`missed` 计数）。
+
+到点的轮用 `drust_headless::run_scheduled_turn` 跑：会话头 `origin = "schedule"`，
+会话里第一条事件是 `schedule.fired { schedule, scheduled_for, missed }`，然后才是普通的
+`run.started`…；桌面另在 `<data>/schedule-fires.jsonl` 记一行
+`{type:"schedule.fired", schedule, session, scheduledFor, missed, firedAt, error?}` 便于对账。
+ticker 随窗口退出而停（不做后台守护进程）。
+
+### 2.31 MCP 管理面：宿主、状态与进程外重连
+
+MCP 不再是「启动时一次性握手」：`drust-mcp` 的 `McpHost` 为每个 server 保留句柄与状态
+（`Starting` / `Ready` / `Failed { reason, stderr_tail }`），`McpServerStatus` 另带
+`tool_count`、`started_at`、`last_error_at`。握手与 `tools/list` 各 5s 超时，子进程 stderr
+用环形缓冲保留最近 8 KiB，失败时这段尾巴随状态一起可见。工具仍在装配期一次性快照
+（`register_tools` 只注册 `Ready` server 的缓存工具列表），所以 `mcp.toml` 的改动与手动
+重连都是**下一轮生效**；in-turn 动态增删明确不做（记入未来）。
+
+`mcp.toml` 顶层新增可选 `startup = "warn" | "fail"`：缺省 `warn`（连接失败的 server 记
+`Failed` 后跳过，装配继续），`fail` 让装配在第一个失败处停下；其它值在解析时报
+`McpError::Config` 并带上出错位置（toml 的行列）。`drust-runtime` 的 `runtime-tools` 行读
+配置、按策略建 `McpRuntime`（`Arc<McpHost>` + 解析后的 settings），注册工具后把
+`McpService` 放进服务表；`runtime-mcp` 行只兜底一个 `server_count = 0` 的空宿主，`apply`
+不会覆盖已有服务。`Runtime::mcp_host()` 是调用方拿 `McpService` 的地方。
+
+管理面是进程外的：`drust mcp status` 直接读 `<data_dir>/mcp.toml`、起 host、每个 server
+打印一行 `name  state  tools=N  started_at=…`（失败行追加 reason 与 stderr 尾巴，`--json`
+输出同名字段），没有 `mcp.toml` 时打印 `no mcp.toml` 并退出 0；
+`drust mcp restart <NAME>` 在独立进程里重新连这个 server，未配置的名字退出 1。两者都不
+建会话，也不经过 `Runtime::build`。
+
 ## 3. 事件与关联
 
 - envelope：`seq / ts / run_id? / turn_id? / step_id? / trace_id?` + `type` + `data`。
@@ -525,6 +628,7 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
    `tool-fs` / `tool-shell` / `tool-agent` 三个插件组分别注册，组可单独禁用。
 2. **MCP**（`config.mcp` 且 `<data_dir>/mcp.toml` 存在）：`drust-mcp` 拉起 stdio 服务器、
    握手、`tools/list`，每个上游工具适配成 `mcp__<server>__<tool>`（名字超 64 字符截断）。
+   宿主、状态尾巴与重连见 §2.31（`drust mcp status` / `restart <NAME>`）。
 3. **委派**（`config.subagents`）：`drust-team` 注册两个工具，**都拿注册前的 registry 快照**，
    所以子代理能用全部普通工具，却永远拿不到 `subagent` / `team`——嵌套深度由宿主 `with_max_depth` 兜底。
    - `subagent {prompt, system?}`：一次一个子任务，返回最终文本；

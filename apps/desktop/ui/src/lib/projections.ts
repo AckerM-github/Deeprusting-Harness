@@ -3,6 +3,49 @@
 
 import type { SubagentHandoff, SubagentTask, SubagentTaskStatus } from "../types";
 
+export interface WorkspaceFileChange {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+}
+
+export interface WorkspaceDiff {
+  files: WorkspaceFileChange[];
+  additions: number;
+  deletions: number;
+}
+
+function countOf(value: unknown): number {
+  const n = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+}
+
+/** projections.workspace → 最近一轮的 git 改动；空对象表示这一轮没改文件。 */
+export function projectionWorkspace(
+  projections: Record<string, unknown> | undefined | null,
+): WorkspaceDiff {
+  const doc = recordOf(recordOf(projections)?.workspace) ?? {};
+  const files: WorkspaceFileChange[] = [];
+  listOf(doc.files).forEach((raw) => {
+    const item = recordOf(raw);
+    if (!item) return;
+    const path = textOf(item.path);
+    if (!path) return;
+    files.push({
+      path,
+      status: textOf(item.status) || "modified",
+      additions: countOf(item.additions),
+      deletions: countOf(item.deletions),
+    });
+  });
+  return {
+    files,
+    additions: files.length ? files.reduce((sum, file) => sum + file.additions, 0) : countOf(doc.additions),
+    deletions: files.length ? files.reduce((sum, file) => sum + file.deletions, 0) : countOf(doc.deletions),
+  };
+}
+
 const TASK_STATUSES: SubagentTaskStatus[] = ["running", "completed", "failed", "cancelled", "pending"];
 
 export const SUBAGENT_STATUS_LABEL: Record<SubagentTaskStatus, string> = {

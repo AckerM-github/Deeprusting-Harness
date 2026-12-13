@@ -179,7 +179,7 @@ fn parse_status(raw: &[u8]) -> BTreeMap<String, Entry> {
         if text.starts_with("! ") {
             continue;
         }
-        let head = text.splitn(2, ' ').next().unwrap_or_default();
+        let head = text.split(' ').next().unwrap_or_default();
         if head == "1" {
             let mut parts = text.splitn(9, ' ');
             let _kind = parts.next();

@@ -22,6 +22,7 @@ pub(crate) fn register(registry: &mut Registry) {
         .register(Session)
         .register(Goal)
         .register(PlanMode)
+        .register(Workspace)
         .register(Questions);
 }
 
@@ -311,6 +312,55 @@ impl Projection for PlanMode {
 
 /// The questions still waiting for an answer.
 pub(crate) struct Questions;
+
+/// The working-tree diff the last turn left behind.
+pub(crate) struct Workspace;
+
+impl Projection for Workspace {
+    fn key(&self) -> &'static str {
+        "workspace"
+    }
+
+    fn project(&self, view: &SessionView) -> Value {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct File<'a> {
+            path: &'a str,
+            status: &'a str,
+            additions: u64,
+            deletions: u64,
+        }
+
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Document<'a> {
+            files: Vec<File<'a>>,
+            additions: u64,
+            deletions: u64,
+        }
+
+        let empty: &[drust_session::fold::WorkspaceFile] = &[];
+        let files = view
+            .state
+            .workspace
+            .as_ref()
+            .map(|diff| diff.files.as_slice())
+            .unwrap_or(empty);
+        to_json(&Document {
+            files: files
+                .iter()
+                .map(|file| File {
+                    path: &file.path,
+                    status: &file.status,
+                    additions: file.additions,
+                    deletions: file.deletions,
+                })
+                .collect(),
+            additions: files.iter().map(|file| file.additions).sum(),
+            deletions: files.iter().map(|file| file.deletions).sum(),
+        })
+    }
+}
 
 impl Projection for Questions {
     fn key(&self) -> &'static str {

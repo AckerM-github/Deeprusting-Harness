@@ -7,6 +7,7 @@
 
 mod client;
 mod error;
+mod host;
 mod protocol;
 mod tool;
 mod transport;
@@ -19,6 +20,7 @@ use serde::Deserialize;
 
 pub use client::McpClient;
 pub use error::McpError;
+pub use host::{McpHost, McpServerStatus, McpStartupPolicy, ServerState};
 pub use protocol::{CallToolResult, McpContent, McpTool};
 pub use tool::{tool_name, McpToolAdapter, MAX_DESCRIPTION_CHARS, MAX_TOOL_NAME_LEN};
 pub use transport::{McpTransport, StdioTransport};
@@ -46,12 +48,46 @@ pub struct McpSettings {
     /// Servers to connect to.
     #[serde(default)]
     pub servers: Vec<McpServerConfig>,
+    /// What to do when a server fails to start or handshake: `"warn"` keeps it
+    /// in `Failed` state and skips its tools, `"fail"` fails the assembly.
+    ///
+    /// Missing means `"warn"`. The value is validated while parsing, so a typo
+    /// is a config error at the offending line instead of a silent fallback.
+    #[serde(default, deserialize_with = "deserialize_startup")]
+    pub startup: Option<String>,
 }
 
 impl McpSettings {
     /// Parse a TOML document with one `[[servers]]` table per server.
     pub fn parse(text: &str) -> Result<McpSettings, McpError> {
         toml::from_str(text).map_err(|error| McpError::Config(error.to_string()))
+    }
+
+    /// The host startup policy selected by the `startup` key.
+    ///
+    /// Missing values mean `Warn`: a server that fails its handshake is kept in
+    /// `Failed` state with its stderr tail and skipped, instead of failing the
+    /// whole assembly.
+    pub fn startup_policy(&self) -> McpStartupPolicy {
+        match self.startup.as_deref() {
+            Some("fail") => McpStartupPolicy::Fail,
+            _ => McpStartupPolicy::Warn,
+        }
+    }
+}
+
+/// Accept only `"warn"` or `"fail"`; the TOML error keeps the position of the
+/// offending value.
+fn deserialize_startup<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let startup = Option::<String>::deserialize(deserializer)?;
+    match startup.as_deref() {
+        None | Some("warn") | Some("fail") => Ok(startup),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "startup must be \"warn\" or \"fail\", got \"{other}\""
+        ))),
     }
 }
 

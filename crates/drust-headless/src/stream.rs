@@ -11,6 +11,7 @@ use drust_agent::{ContextPlan, RunHooks};
 use drust_core::{now_ms, CallId, Message, Part, Role, RunId};
 use drust_runtime::drust_llm::ModelReply;
 use drust_runtime::drust_session::{AbortBy, RunStatus, TurnReason};
+use drust_runtime::drust_team::AgentProgress;
 use drust_runtime::drust_tools::ToolOutcome;
 use serde::Serialize;
 use tokio::sync::mpsc::UnboundedSender;
@@ -250,6 +251,98 @@ pub enum TurnEvent {
         /// Human-readable failure.
         message: String,
     },
+    /// A running subagent reported one step (transient, never in the log).
+    ///
+    /// Only the fields that apply to the event kind are present; a front end
+    /// keys on `kind`: `tool_started`, `tool_finished`, `text_delta`, or
+    /// `finished`.
+    #[serde(rename = "subagent_progress")]
+    SubagentProgress {
+        /// Runtime name of the child, such as `agent-1`.
+        agent: String,
+        /// What happened: `tool_started`, `tool_finished`, `text_delta`,
+        /// or `finished`.
+        kind: String,
+        /// Call id shared by a tool start and its result.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        /// Tool name for a tool event.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool: Option<String>,
+        /// Whether a finished tool call failed.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ok: Option<bool>,
+        /// Appended child text for `text_delta`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        delta: Option<String>,
+        /// Terminal status for `finished`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        /// Final text or failure reason for `finished`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+impl TurnEvent {
+    /// Project one live subagent progress event into the turn stream.
+    ///
+    /// Progress is transient: this event is never written to the session log,
+    /// which keeps only the child's terminal `task.state`. The fields shared by
+    /// all kinds (agent, kind) are always present; the rest depend on `kind`.
+    pub fn from_agent_progress(progress: &AgentProgress) -> Self {
+        match progress {
+            AgentProgress::ToolStarted { agent, call, tool } => Self::SubagentProgress {
+                agent: agent.clone(),
+                kind: "tool_started".to_string(),
+                call_id: Some(call.as_str().to_string()),
+                tool: Some(tool.clone()),
+                ok: None,
+                delta: None,
+                status: None,
+                reason: None,
+            },
+            AgentProgress::ToolFinished {
+                agent,
+                call,
+                tool,
+                ok,
+            } => Self::SubagentProgress {
+                agent: agent.clone(),
+                kind: "tool_finished".to_string(),
+                call_id: Some(call.as_str().to_string()),
+                tool: Some(tool.clone()),
+                ok: Some(*ok),
+                delta: None,
+                status: None,
+                reason: None,
+            },
+            AgentProgress::TextDelta { agent, delta } => Self::SubagentProgress {
+                agent: agent.clone(),
+                kind: "text_delta".to_string(),
+                call_id: None,
+                tool: None,
+                ok: None,
+                delta: Some(delta.clone()),
+                status: None,
+                reason: None,
+            },
+            AgentProgress::Finished {
+                agent,
+                status,
+                reason,
+            } => Self::SubagentProgress {
+                agent: agent.clone(),
+                kind: "finished".to_string(),
+                call_id: None,
+                tool: None,
+                ok: None,
+                delta: None,
+                status: Some(status.clone()),
+                reason: Some(reason.clone()),
+            },
+        }
+    }
 }
 
 /// Turns loop callbacks into events on a channel.
@@ -415,4 +508,65 @@ fn status_name(status: RunStatus) -> &'static str {
 /// Seconds since the epoch, for the UI's relative timestamps.
 pub fn now_millis() -> i64 {
     now_ms()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use drust_core::CallId;
+
+    fn call() -> CallId {
+        CallId::parse("call_0123456789abcdef").expect("valid call id")
+    }
+
+    #[test]
+    fn a_tool_start_serializes_as_subagent_progress() {
+        let progress = AgentProgress::ToolStarted {
+            agent: "agent-1".to_string(),
+            call: call(),
+            tool: "read_file".to_string(),
+        };
+        let json = serde_json::to_string(&TurnEvent::from_agent_progress(&progress))
+            .expect("serialize subagent progress");
+        assert!(json.contains("\"type\":\"subagent_progress\""), "{json}");
+        assert!(json.contains("\"kind\":\"tool_started\""), "{json}");
+        assert!(json.contains("\"agent\":\"agent-1\""), "{json}");
+        assert!(
+            json.contains("\"callId\":\"call_0123456789abcdef\""),
+            "{json}"
+        );
+        assert!(json.contains("\"tool\":\"read_file\""), "{json}");
+        eprintln!("subagent_progress sample: {json}");
+    }
+
+    #[test]
+    fn every_progress_kind_maps_to_its_own_event() {
+        let tool_finished = AgentProgress::ToolFinished {
+            agent: "agent-1".to_string(),
+            call: call(),
+            tool: "sleepy".to_string(),
+            ok: false,
+        };
+        let text_delta = AgentProgress::TextDelta {
+            agent: "agent-1".to_string(),
+            delta: "hello".to_string(),
+        };
+        let finished = AgentProgress::Finished {
+            agent: "agent-1".to_string(),
+            status: "completed".to_string(),
+            reason: "all done".to_string(),
+        };
+
+        let cases = [
+            (tool_finished, "tool_finished"),
+            (text_delta, "text_delta"),
+            (finished, "finished"),
+        ];
+        for (progress, expected) in cases {
+            match TurnEvent::from_agent_progress(&progress) {
+                TurnEvent::SubagentProgress { kind, .. } => assert_eq!(kind, expected),
+                other => panic!("unexpected event for {expected}: {other:?}"),
+            }
+        }
+    }
 }

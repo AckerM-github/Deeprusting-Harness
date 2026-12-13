@@ -7,6 +7,8 @@ import type {
   QuestionAnswerPayload,
   QuestionAsked,
   SessionLoad,
+  ScheduleEntry,
+  ScheduleInput,
   SessionSummary,
   SettingsPatch,
   ToolState,
@@ -93,6 +95,8 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [usage, setUsage] = useState<UsageSummary | null>(null);
   const [usageState, setUsageState] = useState("正在读取…");
+  const [schedules, setSchedules] = useState<ScheduleEntry[]>([]);
+  const [schedulesState, setSchedulesState] = useState("正在读取…");
   const [taskPanelOpen, setTaskPanelOpen] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorVisible, setInspectorVisible] = useState(false);
@@ -502,15 +506,68 @@ export default function App() {
     [],
   );
 
+  const refreshSchedules = useCallback(() => {
+    setSchedulesState("正在读取…");
+    bridge
+      .scheduleList()
+      .then((list) => {
+        setSchedules(list);
+        setSchedulesState(list.length ? "" : "还没有定时任务");
+      })
+      .catch((err: unknown) => setSchedulesState("定时任务读取失败：" + messageOf(err)));
+  }, [bridge]);
+
+  const createSchedule = useCallback(
+    (input: ScheduleInput): Promise<boolean> =>
+      bridge
+        .scheduleCreate(input)
+        .then(() => {
+          showToast("定时任务已创建", "info");
+          refreshSchedules();
+          return true;
+        })
+        .catch((err: unknown) => {
+          showToast("创建失败：" + messageOf(err), "error");
+          return false;
+        }),
+    [bridge, refreshSchedules, showToast],
+  );
+
+  const toggleSchedule = useCallback(
+    (id: string, paused: boolean): Promise<void> =>
+      bridge
+        .scheduleToggle(id, paused)
+        .then(() => refreshSchedules())
+        .catch((err: unknown) => {
+          showToast("操作失败：" + messageOf(err), "error");
+        }),
+    [bridge, refreshSchedules, showToast],
+  );
+
+  const deleteSchedule = useCallback(
+    (id: string): Promise<void> =>
+      bridge
+        .scheduleDelete(id)
+        .then(() => {
+          showToast("定时任务已删除", "info");
+          refreshSchedules();
+        })
+        .catch((err: unknown) => {
+          showToast("删除失败：" + messageOf(err), "error");
+        }),
+    [bridge, refreshSchedules, showToast],
+  );
+
   const openSettings = useCallback(() => {
     setUsage(null);
     setUsageState("正在读取…");
     setSettingsOpen(true);
+    refreshSchedules();
     bridge
       .usageSummary()
       .then((summary) => setUsage(summary))
       .catch((err: unknown) => setUsageState("用量读取失败：" + messageOf(err)));
-  }, [bridge]);
+  }, [bridge, refreshSchedules]);
 
   const saveSettings = useCallback(
     (patch: SettingsPatch) => {
@@ -865,6 +922,11 @@ export default function App() {
           usage={usage}
           usageState={usageState}
           dark={dark}
+          schedules={schedules}
+          schedulesState={schedulesState}
+          onScheduleCreate={createSchedule}
+          onScheduleToggle={toggleSchedule}
+          onScheduleDelete={deleteSchedule}
           onClose={() => setSettingsOpen(false)}
           onSave={saveSettings}
           onThemeChange={(nextDark) => applyTheme(nextDark)}

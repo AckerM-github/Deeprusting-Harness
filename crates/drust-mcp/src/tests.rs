@@ -12,8 +12,8 @@ use crate::client::McpClient;
 use crate::protocol::McpTool;
 use crate::transport::{read_response_for, McpTransport, StdioTransport};
 use crate::{
-    connect_all_with, tool_name, McpError, McpServerConfig, McpSettings, McpToolAdapter,
-    MAX_DESCRIPTION_CHARS, MAX_TOOL_NAME_LEN,
+    connect_all_with, tool_name, McpError, McpServerConfig, McpSettings, McpStartupPolicy,
+    McpToolAdapter, MAX_DESCRIPTION_CHARS, MAX_TOOL_NAME_LEN,
 };
 
 /// A transport that replays canned responses and records what it was sent.
@@ -396,9 +396,36 @@ command = "npx"
     assert!(matches!(error, McpError::Config(_)));
 }
 
+#[test]
+fn settings_parse_reads_the_startup_policy() {
+    let failing = McpSettings::parse(r#"startup = "fail""#).expect("parse startup");
+    assert_eq!(failing.startup.as_deref(), Some("fail"));
+    assert_eq!(failing.startup_policy(), McpStartupPolicy::Fail);
+
+    let warning = McpSettings::parse(r#"startup = "warn""#).expect("parse startup");
+    assert_eq!(warning.startup_policy(), McpStartupPolicy::Warn);
+
+    let missing = McpSettings::parse("").expect("empty settings");
+    assert_eq!(missing.startup, None);
+    assert_eq!(missing.startup_policy(), McpStartupPolicy::Warn);
+}
+
+#[test]
+fn settings_parse_rejects_an_unknown_startup_policy() {
+    let error = McpSettings::parse(r#"startup = "yolo""#).expect_err("bad startup policy");
+    match error {
+        McpError::Config(message) => {
+            assert!(message.contains("startup"), "{message}");
+            assert!(message.contains("yolo"), "{message}");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn connect_all_skips_a_failing_server_and_registers_the_rest() {
     let settings = McpSettings {
+        startup: None,
         servers: vec![
             McpServerConfig {
                 name: "broken".into(),

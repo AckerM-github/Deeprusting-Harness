@@ -5,12 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use drust_agent::{AgentLoop, ApprovalPolicy, RunHooks, RunResult};
-use drust_core::{now_ms, SessionId};
-use drust_llm::LlmProvider;
+use drust_agent::{AgentLoop, ApprovalPolicy, ApprovalRequest, ContextPlan, RunHooks, RunResult};
+use drust_core::{now_ms, CallId, Message, RunId, SessionId};
+use drust_llm::{LlmProvider, ModelReply};
 use drust_sandbox::Sandbox;
 use drust_session::{Origin, RunStatus, SessionHeader, SessionWriter};
-use drust_tools::{Registry, Tool};
+use drust_tools::{Registry, Tool, ToolOutcome};
 use tokio::sync::mpsc;
 
 use crate::{ParentInfo, Result, SubagentOutcome, SubagentSpec, SubagentTool, TeamError};
@@ -195,13 +195,14 @@ impl SubagentHost {
         spec: SubagentSpec,
         cancel: Arc<AtomicBool>,
         inbox: mpsc::Receiver<String>,
+        progress: Option<Arc<dyn RunHooks>>,
     ) -> Result<SubagentOutcome> {
         if cancel.load(Ordering::SeqCst) {
             return Err(TeamError::Cancelled);
         }
         self.prepare_sessions_dir()?;
         let writer = self.open_session(session_id, parent)?;
-        self.run_turns(writer, spec, Some(cancel), Some(inbox))
+        self.run_turns(writer, spec, Some(cancel), Some(inbox), progress)
             .await
     }
 
@@ -232,7 +233,7 @@ impl SubagentHost {
             Ok(writer) => writer,
             Err(err) => return (None, Err(err)),
         };
-        match self.run_turns(writer, spec, cancel, None).await {
+        match self.run_turns(writer, spec, cancel, None, None).await {
             Ok(outcome) => (Some(outcome.session_id.clone()), Ok(outcome)),
             Err(err) => (Some(session_id), Err(err)),
         }
@@ -265,6 +266,30 @@ impl SubagentHost {
         Ok(writer)
     }
 
+    /// Hooks for one child session: the host's own sinks plus an optional extra.
+    ///
+    /// A factory builds one sink per child session; the shared sink is the
+    /// fallback only, and the factory takes precedence when both are set. An
+    /// extra sink (a progress channel, for instance) is fanned out next to
+    /// whatever the host already observes, never in place of it.
+    fn compose_hooks(
+        &self,
+        session_id: &SessionId,
+        extra: Option<Arc<dyn RunHooks>>,
+    ) -> Option<Arc<dyn RunHooks>> {
+        let base = match &self.hooks_factory {
+            Some(factory) => Some(factory(session_id)),
+            None => self.hooks.clone(),
+        };
+        match (base, extra) {
+            (None, None) => None,
+            (Some(hooks), None) | (None, Some(hooks)) => Some(hooks),
+            (Some(base), Some(extra)) => Some(Arc::new(HookFanout {
+                sinks: vec![base, extra],
+            })),
+        }
+    }
+
     /// Drive one child session through its turns.
     ///
     /// A child with an inbox keeps running while messages arrive; each message
@@ -277,6 +302,7 @@ impl SubagentHost {
         spec: SubagentSpec,
         cancel: Option<Arc<AtomicBool>>,
         mut inbox: Option<mpsc::Receiver<String>>,
+        progress: Option<Arc<dyn RunHooks>>,
     ) -> Result<SubagentOutcome> {
         let session_id = writer.session_id().clone();
         let SubagentSpec {
@@ -289,12 +315,7 @@ impl SubagentHost {
         let mut agent = AgentLoop::new(self.provider.clone(), model, self.tools.clone())
             .with_system(system)
             .with_limits(limits);
-        // A factory builds one sink per child session; the shared sink is the
-        // fallback only, and the factory takes precedence when both are set.
-        let hooks = match &self.hooks_factory {
-            Some(factory) => Some(factory(&session_id)),
-            None => self.hooks.clone(),
-        };
+        let hooks = self.compose_hooks(&session_id, progress);
         if let Some(hooks) = hooks {
             agent = agent.with_hooks(hooks);
         }
@@ -416,6 +437,96 @@ impl SubagentHost {
                 message = receiver.recv() => return message,
                 () = tokio::time::sleep(wait) => {}
             }
+        }
+    }
+}
+
+/// Fans one run's hook callbacks out to several sinks.
+///
+/// Progress must not replace the telemetry a child already has, and this crate
+/// cannot reuse the headless fanout without depending on it, so this is the
+/// crate-internal equivalent.
+struct HookFanout {
+    sinks: Vec<Arc<dyn RunHooks>>,
+}
+
+impl RunHooks for HookFanout {
+    fn run_started(&self, run: &RunId) {
+        for sink in &self.sinks {
+            sink.run_started(run);
+        }
+    }
+
+    fn step_started(&self, step: u32) {
+        for sink in &self.sinks {
+            sink.step_started(step);
+        }
+    }
+
+    fn text_delta(&self, delta: &str) {
+        for sink in &self.sinks {
+            sink.text_delta(delta);
+        }
+    }
+
+    fn reasoning_delta(&self, delta: &str) {
+        for sink in &self.sinks {
+            sink.reasoning_delta(delta);
+        }
+    }
+
+    fn assistant_message(&self, message: &Message) {
+        for sink in &self.sinks {
+            sink.assistant_message(message);
+        }
+    }
+
+    fn model_call_finished(
+        &self,
+        step: u32,
+        duration_ms: u64,
+        request: &ContextPlan,
+        reply: &ModelReply,
+    ) {
+        for sink in &self.sinks {
+            sink.model_call_finished(step, duration_ms, request, reply);
+        }
+    }
+
+    fn tool_call_started(&self, call: &CallId, name: &str, arguments: &str) {
+        for sink in &self.sinks {
+            sink.tool_call_started(call, name, arguments);
+        }
+    }
+
+    fn tool_call_finished(
+        &self,
+        call: &CallId,
+        name: &str,
+        arguments: &str,
+        outcome: &ToolOutcome,
+        duration_ms: u64,
+    ) {
+        for sink in &self.sinks {
+            sink.tool_call_finished(call, name, arguments, outcome, duration_ms);
+        }
+    }
+
+    fn approval_requested(&self, request: &ApprovalRequest) {
+        for sink in &self.sinks {
+            sink.approval_requested(request);
+        }
+    }
+
+    fn compacted(&self, id: &str, covered: usize, summary_tokens: u64) {
+        for sink in &self.sinks {
+            sink.compacted(id, covered, summary_tokens);
+        }
+    }
+
+    fn run_finished(&self, status: RunStatus, text: &str) {
+        for sink in &self.sinks {
+            sink.run_finished(status, text);
         }
     }
 }

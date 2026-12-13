@@ -23,6 +23,13 @@
 //! keeps the child loop open between turns for a short grace period, so a
 //! message sent right after spawning still lands in the child's next turn; the
 //! message becomes a normal user turn in the child's own log.
+//!
+//! # Live progress
+//!
+//! A child also reports while it runs: every spawn gets a broadcast channel,
+//! and [`AgentHandle::subscribe`] hands the caller a receiver for the child's
+//! tool calls, text deltas, and final status without waiting for it. Progress
+//! is transient and deliberately never written to the session log.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -34,6 +41,8 @@ use drust_tools::{Result as ToolResult, Tool, ToolContext, ToolError, ToolOutcom
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch};
 
+use crate::progress::PROGRESS_CAPACITY;
+use crate::progress::{finish_reason, ProgressHooks, ProgressReceiver, ProgressState, ProgressTx};
 use crate::{ParentInfo, SubagentHost, SubagentOutcome, SubagentSpec, TeamError};
 
 /// How many follow-up messages a running child may queue.
@@ -72,6 +81,37 @@ pub struct AgentHandle {
     pub output_tokens: u64,
     /// Wall-clock spawn time in milliseconds since the Unix epoch.
     pub started_ms: i64,
+    /// Live progress of this child; private so the sender stays owned here.
+    progress: Arc<ProgressState>,
+}
+
+impl AgentHandle {
+    /// Subscribe to live progress from the child run.
+    ///
+    /// Each returned receiver starts at the current position, so subscribe
+    /// before waiting on the child to observe its events. Delivery is
+    /// best-effort: a receiver that cannot keep up drops the oldest events and
+    /// counts the loss in [`AgentHandle::progress_lagged`].
+    pub fn subscribe(&self) -> ProgressReceiver {
+        self.progress.subscribe()
+    }
+
+    /// How many progress events were dropped because a receiver fell behind.
+    ///
+    /// The counter belongs to the child and is shared by every receiver it
+    /// handed out, so an idle listener can also be charged for events it
+    /// never read.
+    pub fn progress_lagged(&self) -> u64 {
+        self.progress.lagged()
+    }
+
+    /// How many progress events this child has published so far.
+    ///
+    /// An event counts once it reaches at least one receiver; a child nobody
+    /// watches can run with a count of zero and still complete normally.
+    pub fn progress_count(&self) -> u64 {
+        self.progress.emitted()
+    }
 }
 
 /// What `spawn` hands back immediately, long before the child finishes.
@@ -93,6 +133,10 @@ pub struct TeamRuntime {
     host: Arc<SubagentHost>,
     parent: ParentInfo,
     inner: Arc<Mutex<Inner>>,
+    /// Capacity of each child's progress broadcast.
+    progress_capacity: usize,
+    /// Optional session-wide sink every child's progress is relayed into.
+    bus: Option<ProgressTx>,
     changed: watch::Sender<u64>,
 }
 
@@ -120,11 +164,50 @@ impl TeamRuntime {
     /// Every child records that parent as its `parent_id`, and depth checks
     /// use that parent's depth.
     pub fn new(host: Arc<SubagentHost>, parent: ParentInfo) -> Arc<Self> {
+        Self::with_progress_capacity(host, parent, PROGRESS_CAPACITY)
+    }
+
+    /// Wrap a host and parent, sizing each child's progress buffer.
+    ///
+    /// A receiver that lags the child by more than `progress_capacity` events
+    /// loses the oldest ones instead of blocking the run. Only tests need a
+    /// size other than [`PROGRESS_CAPACITY`].
+    pub fn with_progress_capacity(
+        host: Arc<SubagentHost>,
+        parent: ParentInfo,
+        progress_capacity: usize,
+    ) -> Arc<Self> {
+        Self::with_bus(host, parent, progress_capacity, None)
+    }
+
+    /// Wrap a host and parent and relay every child's progress to one bus.
+    ///
+    /// The bus is per session, not per child: a front end subscribes once and
+    /// sees every running child through the same receiver. Each child forwards
+    /// into it from a background task, so a slow consumer can never hold up a
+    /// run; events it misses are dropped by the broadcast channel.
+    pub fn with_progress_bus(
+        host: Arc<SubagentHost>,
+        parent: ParentInfo,
+        bus: ProgressTx,
+    ) -> Arc<Self> {
+        Self::with_bus(host, parent, PROGRESS_CAPACITY, Some(bus))
+    }
+
+    /// The single constructor every public one funnels through.
+    fn with_bus(
+        host: Arc<SubagentHost>,
+        parent: ParentInfo,
+        progress_capacity: usize,
+        bus: Option<ProgressTx>,
+    ) -> Arc<Self> {
         let (changed, _receiver) = watch::channel(0u64);
         Arc::new(Self {
             host,
             parent,
             inner: Arc::new(Mutex::new(Inner::default())),
+            progress_capacity: progress_capacity.max(1),
+            bus,
             changed,
         })
     }
@@ -142,29 +225,47 @@ impl TeamRuntime {
         let cancel = Arc::new(AtomicBool::new(false));
         let task_id = session_id.as_str().to_string();
         let title = title_of(&spec.prompt);
-        let name = {
+        let (name, progress, handle) = {
             let mut inner = self.inner();
             inner.next_seq += 1;
             let name = format!("agent-{}", inner.next_seq);
+            let progress = Arc::new(ProgressState::with_capacity(
+                name.clone(),
+                self.progress_capacity,
+            ));
+            let handle = AgentHandle {
+                name: name.clone(),
+                session_id: session_id.clone(),
+                status: RunStatus::Running,
+                text: None,
+                steps: 0,
+                tool_calls: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                started_ms: now_ms(),
+                progress: Arc::clone(&progress),
+            };
             inner.slots.push(Slot {
-                handle: AgentHandle {
-                    name: name.clone(),
-                    session_id: session_id.clone(),
-                    status: RunStatus::Running,
-                    text: None,
-                    steps: 0,
-                    tool_calls: 0,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    started_ms: now_ms(),
-                },
+                handle: handle.clone(),
                 cancel: Arc::clone(&cancel),
                 inbox: Some(inbox),
                 title,
                 reported: false,
             });
-            name
+            (name, progress, handle)
         };
+
+        if let Some(bus) = self.bus.clone() {
+            // Relay this child's events into the session bus from its own task:
+            // the child never waits for a consumer, and the relay ends when the
+            // child's progress channel closes (its state is dropped).
+            let mut events = handle.subscribe();
+            tokio::spawn(async move {
+                while let Some(progress) = events.recv().await {
+                    let _ = bus.send(progress);
+                }
+            });
+        }
 
         let host = Arc::clone(&self.host);
         let parent = self.parent.clone();
@@ -174,18 +275,36 @@ impl TeamRuntime {
         let child_session = session_id.clone();
         tokio::spawn(async move {
             let result = host
-                .spawn_interactive(child_session, &parent, spec, Arc::clone(&cancel), receiver)
+                .spawn_interactive(
+                    child_session,
+                    &parent,
+                    spec,
+                    Arc::clone(&cancel),
+                    receiver,
+                    Some(Arc::new(ProgressHooks::new(Arc::clone(&progress)))),
+                )
                 .await;
-            {
+            let terminal = {
                 let mut registry = lock(&inner);
-                if let Some(slot) = registry
+                registry
                     .slots
                     .iter_mut()
                     .find(|slot| slot.handle.name == spawned_name)
-                {
-                    record(&mut slot.handle, result);
-                    slot.inbox = None;
-                }
+                    .map(|slot| {
+                        record(&mut slot.handle, result);
+                        slot.inbox = None;
+                        (slot.handle.status, slot.handle.text.clone())
+                    })
+            };
+            // The runtime's own status is authoritative and may differ from
+            // what the hooks saw (an interrupt can turn a completed run into a
+            // cancelled one). Emit a corrective event only when it differs.
+            if let Some((status, text)) = terminal {
+                let status = status_str(status);
+                progress.finish_if_changed(
+                    status,
+                    finish_reason(status, text.as_deref().unwrap_or_default()),
+                );
             }
             changed.send_modify(|version| *version += 1);
         });
@@ -440,14 +559,15 @@ fn title_of(prompt: &str) -> String {
 /// One line per agent for the `list_agents` and `wait_agent` results.
 fn format_handle(handle: &AgentHandle) -> String {
     let mut line = format!(
-        "{} {} session={} steps={} tool_calls={} tokens={}/{}",
+        "{} {} session={} steps={} tool_calls={} tokens={}/{} progress={}",
         handle.name,
         status_str(handle.status),
         handle.session_id,
         handle.steps,
         handle.tool_calls,
         handle.input_tokens,
-        handle.output_tokens
+        handle.output_tokens,
+        handle.progress_count()
     );
     if let Some(text) = &handle.text {
         let text = summarize(text, TEXT_LIMIT);
