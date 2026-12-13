@@ -1,5 +1,7 @@
-//! The plugin contract end to end: optional dependencies, config validation,
-//! raw services, and fail-fast reporting.
+//! 插件契约的端到端测试。
+//!
+//! 覆盖可选依赖的跳过与级联、配置 schema 校验（含 JSON Pointer 与转义）、
+//! 裸服务与类型化服务共存，以及 fail-fast 开关对构建报告的影响。
 
 use std::sync::{Arc, Mutex};
 
@@ -9,7 +11,7 @@ use drust_kernel::{
     Builder, Ctx, KernelError, Mounted, Plugin, PluginFailure, Result, SkippedPlugin,
 };
 
-/// A plugin defined entirely by data, so each test states only what it needs.
+/// 完全由数据定义的测试插件，每个测试只需描述自己关心的字段。
 struct TestPlugin {
     id: &'static str,
     requires: &'static [&'static str],
@@ -51,7 +53,7 @@ impl TestPlugin {
         self
     }
 
-    /// Make `apply` fail with a missing-service error naming `service`.
+    /// 让 `apply` 返回一个以 `service` 命名的缺失服务错误。
     fn failing(mut self, service: &'static str) -> Self {
         self.fail = Some(service);
         self
@@ -91,7 +93,7 @@ fn mount(plugin: TestPlugin) -> Mounted {
     Mounted::bare(plugin)
 }
 
-// -- 1. optional requirements: skip instead of fail -------------------------
+// -- 1. 可选依赖：跳过而不是失败 -------------------------------------------
 
 #[test]
 fn missing_optional_requirement_skips_the_plugin_and_records_it() {
@@ -132,7 +134,7 @@ fn satisfied_optional_requirement_orders_the_provider_first() {
     assert_eq!(kernel.applied(), &["core", "id-user"]);
 }
 
-// -- 2. hard requirements still fail --------------------------------------
+// -- 2. 硬性依赖缺失仍然报错 -------------------------------------------
 
 #[test]
 fn missing_hard_requirement_is_still_an_error() {
@@ -202,7 +204,7 @@ fn ordering_hints_at_a_skipped_plugin_are_dropped() {
     assert_eq!(kernel.applied(), &["core", "after"]);
 }
 
-// -- 3. schema validation --------------------------------------------------
+// -- 3. schema 配置校验 -------------------------------------------------
 
 fn approval_schema() -> Value {
     json!({
@@ -382,7 +384,7 @@ fn validation_is_off_by_default() {
     assert_eq!(kernel.applied(), &["approval"]);
 }
 
-// -- 4. raw services -------------------------------------------------------
+// -- 4. 裸服务（字符串 key 的 JSON 服务）----------------------------------
 
 struct RawMarker(u32);
 
@@ -455,7 +457,7 @@ fn raw_services_round_trip_and_coexist_with_typed_services() {
     assert_eq!(kernel.ctx("late").get_raw("missing"), None);
 }
 
-// -- 5./6. fail-fast reporting -------------------------------------------
+// -- 5./6. fail-fast 与构建报告 -----------------------------------------
 
 #[test]
 fn fail_fast_false_continues_after_a_failure() {

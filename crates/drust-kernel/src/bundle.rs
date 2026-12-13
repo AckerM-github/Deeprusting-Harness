@@ -1,17 +1,10 @@
-//! Bundles: declarative plugin lists that compose into a kernel.
+//! bundle：可组合成内核的声明式插件清单。
 //!
-//! A bundle is the data half of a product variant. It names plugin factories
-//! and their configuration; higher layers patch lower ones instead of branching
-//! code. The layering order is: core bundle, user bundles, explicit patches.
-//! A plugin id that appears again in a later layer is a patch: its config is
-//! merged (RFC 7386 merge patch), its critical flag is or-ed, its before/after
-//! lists are replaced only when the later layer names some, and its position
-//! stays where the id first appeared.
-//!
-//! The model mirrors the Python reference (deeppyro bundle.toml). Row fields
-//! are id, plugin, kind, config, before, after and critical; every bundle file
-//! is strict, so an unknown field is rejected with a TOML error carrying line
-//! and column information.
+//! 负责解析严格 TOML、按层合并（后层同 id 视为补丁）、实例化工厂并把 before/after
+//! 解析成排序提示；不负责插件行为、服务存储与拓扑排序（见 kernel）。补丁语义：
+//! config 按 RFC 7386 merge patch 合并，critical 取或，before/after 仅当后层写了才
+//! 替换，位置保持在 id 首次出现处。不变量：未知字段报错，跨层改 plugin 名或同层
+//! 重复 id 报错；模型对齐 Python 参考实现 deeppyro bundle.toml。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -24,63 +17,61 @@ use crate::error::{BundleError, Result};
 use crate::kernel::{valid_plugin_id, Builder, Kernel};
 use crate::plugin::{Mounted, Plugin};
 
-/// A parsed bundle file: an ordered list of plugin rows.
+/// 一个解析后的 bundle 文件：有序的插件行列表。
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Bundle {
-    /// Plugin rows, in declaration order.
+    /// 插件行，按声明顺序。
     #[serde(default)]
     pub plugins: Vec<BundleEntry>,
 }
 
-/// One plugin row in a bundle.
+/// bundle 中的一行插件。
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct BundleEntry {
-    /// Stable plugin id; also the patch key across layers.
+    /// 稳定的插件 id；也是跨层补丁的键。
     pub id: String,
-    /// Name of the registered factory that builds this plugin.
+    /// 构建该插件的已注册工厂名。
     pub plugin: String,
-    /// Which factory family this row belongs to; defaults to tool.
+    /// 该行所属的工厂族；默认是 tool。
     #[serde(default)]
     pub kind: PluginKind,
-    /// Configuration passed to the factory; patched across layers.
+    /// 传给工厂的配置；跨层会被合并。
     #[serde(default)]
     pub config: Value,
-    /// Ids this plugin must be applied before.
+    /// 本插件必须排在这些 id 之前。
     #[serde(default)]
     pub before: Vec<String>,
-    /// Ids this plugin must be applied after.
+    /// 本插件必须排在这些 id 之后。
     #[serde(default)]
     pub after: Vec<String>,
-    /// Whether a missing factory aborts assembly. Any layer can raise it.
+    /// 缺少工厂时是否中止装配；任一层都可以把它置位。
     #[serde(default)]
     pub critical: bool,
 }
 
 impl Bundle {
-    /// Parse a bundle from TOML text.
+    /// 从 TOML 文本解析一个 bundle。
     ///
     /// # Errors
     ///
-    /// Returns KernelError::Bundle with BundleError::Toml when the text is not
-    /// valid TOML or does not match the schema. The TOML message names the
-    /// offending line and column.
+    /// 文本不是合法 TOML 或不符合 schema 时返回带 `BundleError::Toml` 的
+    /// `KernelError::Bundle`；TOML 错误信息带出错行列号。
     pub fn parse(text: &str) -> Result<Bundle> {
         toml::from_str(text).map_err(|source| BundleError::Toml(source).into())
     }
 
-    /// Fold a stack of layers into one bundle: same id means patch.
+    /// 把一叠层合并成一个 bundle：同 id 视为补丁。
     ///
-    /// The result keeps the position of the first occurrence of every id and
-    /// carries the patched configuration. It is the materialized view of the
-    /// layering rules that `assemble` applies internally, exposed so hosts that
-    /// build plugins asynchronously can reuse the merge semantics.
+    /// 结果保留每个 id 首次出现的位置，并携带合并后的配置。它是 `assemble`
+    /// 内部所用分层规则的具体化视图，暴露出来是为了让异步构建插件的宿主也能
+    /// 复用同一套合并语义。
     ///
     /// # Errors
     ///
-    /// Returns KernelError::Bundle with a BundleError when a layer repeats an
-    /// id or changes the plugin name of an existing id.
+    /// 某一层重复 id，或改变了既有 id 的插件名时，返回带 `BundleError` 的
+    /// `KernelError::Bundle`。
     pub fn merged(layers: &[Bundle]) -> Result<Bundle> {
         let plugins = merge_layers(layers)?
             .into_iter()
@@ -98,23 +89,22 @@ impl Bundle {
     }
 }
 
-/// The factory family a bundle row belongs to.
+/// bundle 行所属的工厂族。
 ///
-/// Tool rows are mounted by the preset tool host; runtime rows are assembled by
-/// the runtime factory registry. The kind only selects the assembler: factories
-/// and plugin ids remain the patch key.
+/// tool 行由预设工具宿主挂载，runtime 行由运行时工厂注册表装配。kind 只选择装配器：
+/// 工厂与插件 id 始终是补丁键。
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginKind {
-    /// A tool host plugin; the default so legacy bundles keep parsing.
+    /// 工具宿主插件；作为默认值使旧 bundle 仍能解析。
     #[default]
     Tool,
-    /// A runtime service plugin.
+    /// 运行时服务插件。
     Runtime,
 }
 
 impl PluginKind {
-    /// Stable spelling used in bundle files.
+    /// 在 bundle 文件中使用的稳定拼写。
     pub fn as_str(&self) -> &'static str {
         match self {
             PluginKind::Tool => "tool",
@@ -123,13 +113,12 @@ impl PluginKind {
     }
 }
 
-/// A constructor for one plugin, keyed by the name bundles use.
+/// 一个插件的构造函数，按 bundle 使用的名字注册。
 ///
-/// The factory validates and converts its configuration section; returning an
-/// error keeps the factory's own failure as the error source.
+/// 工厂负责校验并转换自己的配置段；返回错误时，工厂自身的失败会成为错误源。
 pub type Factory = Arc<dyn Fn(&Value) -> Result<Box<dyn Plugin>> + Send + Sync>;
 
-/// Registered plugin factories, sorted by name.
+/// 已注册的插件工厂，按名字排序。
 #[derive(Clone, Default)]
 pub struct Registry {
     factories: BTreeMap<String, Factory>,
@@ -144,18 +133,17 @@ impl std::fmt::Debug for Registry {
 }
 
 impl Registry {
-    /// An empty registry.
+    /// 一个空注册表。
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Register a factory under a name bundles can reference.
+    /// 用一个 bundle 可引用的名字注册工厂。
     ///
     /// # Panics
     ///
-    /// Panics when the name is already registered. Duplicate registrations are
-    /// a host programming error and cannot come from a bundle file, so they are
-    /// not modelled as a recoverable error.
+    /// 名字已注册时 panic。重复注册属于宿主编程错误，不可能来自 bundle 文件，
+    /// 因此不建模为可恢复错误。
     pub fn register(&mut self, name: impl Into<String>, factory: Factory) {
         let name = name.into();
         assert!(
@@ -165,12 +153,12 @@ impl Registry {
         self.factories.insert(name, factory);
     }
 
-    /// Registered factory names, sorted.
+    /// 已注册的工厂名，已排序。
     pub fn names(&self) -> Vec<String> {
         self.factories.keys().cloned().collect()
     }
 
-    /// Whether a factory is registered under this name.
+    /// 该名字下是否注册了工厂。
     pub fn contains(&self, name: &str) -> bool {
         self.factories.contains_key(name)
     }
@@ -180,7 +168,7 @@ impl Registry {
     }
 }
 
-/// One entry after every layer is folded together.
+/// 所有层合并后的一行条目。
 struct Merged {
     id: String,
     plugin: String,
@@ -191,7 +179,7 @@ struct Merged {
     critical: bool,
 }
 
-/// Fold later layers into earlier ones: same id means patch.
+/// 把后层折叠进前层：同 id 即补丁。
 fn merge_layers(layers: &[Bundle]) -> Result<Vec<Merged>> {
     let mut merged: Vec<Merged> = Vec::new();
     let mut position: HashMap<String, usize> = HashMap::new();
@@ -242,14 +230,14 @@ fn merge_layers(layers: &[Bundle]) -> Result<Vec<Merged>> {
     Ok(merged)
 }
 
-/// One instantiated plugin plus the order hints it declared.
+/// 一个已实例化的插件及其声明的排序提示。
 struct Assembled {
     mounted: Mounted,
     before: Vec<&'static str>,
     after: Vec<&'static str>,
 }
 
-/// A fully assembled plugin set, ready to mount into a kernel.
+/// 已完全装配的插件集合，可直接挂载进内核。
 pub struct Assembly {
     entries: Vec<Assembled>,
 }
@@ -263,11 +251,11 @@ impl std::fmt::Debug for Assembly {
 }
 
 impl Assembly {
-    /// Mount every assembled plugin, carrying its ordering hints, and hand the
-    /// builder back for more mounts or for build.
+    /// 挂载所有已装配插件（连同排序提示），并把 builder 交还，以便继续 mount
+    /// 或直接 build。
     ///
-    /// Hints become Builder::order_hint calls, so the builder's topological
-    /// sort sees them together with requires.
+    /// 提示会变成 `Builder::order_hint` 调用，因此 builder 的拓扑排序会把它和
+    /// requires 一起考虑。
     pub fn mount_into(self, builder: Builder) -> Builder {
         let mut builder = builder;
         for entry in self.entries {
@@ -282,13 +270,13 @@ impl Assembly {
         builder
     }
 
-    /// Build the kernel from this assembly.
+    /// 用这份装配结果构建内核。
     pub fn build(self) -> Result<Kernel> {
         self.mount_into(Builder::default()).build()
     }
 
-    /// Assembled plugin ids in composition order: the order ids first appeared
-    /// across the layers, before dependency sorting. Patches keep their slot.
+    /// 按组合顺序返回已装配插件的 id：即各层中 id 首次出现的顺序，尚未做依赖
+    /// 排序；补丁保持原位置。
     pub fn ids(&self) -> Vec<&'static str> {
         self.entries
             .iter()
@@ -297,17 +285,16 @@ impl Assembly {
     }
 }
 
-/// Merge layers, instantiate factories, validate ids, and prepare ordering.
+/// 合并各层、实例化工厂、校验 id 并准备排序提示。
 ///
-/// Layers are ordered from broadest to narrowest; a later layer wins.
+/// 层从宽到窄排列，后层覆盖前层。
 ///
 /// # Errors
 ///
-/// Returns KernelError::Bundle carrying a BundleError: malformed TOML, a
-/// plugin factory change across layers, an invalid or mismatched id, a missing
-/// factory on a critical row (a missing factory on a non-critical row only
-/// warns and skips the plugin), a factory that rejected its config, or an
-/// ordering hint that names a plugin absent from the assembly.
+/// 返回携带 `BundleError` 的 `KernelError::Bundle`，覆盖：TOML 格式错误、跨层
+/// 改动插件工厂、id 非法或与工厂返回的 id 不一致、critical 行缺少工厂（非
+/// critical 行缺少工厂只告警并跳过该插件）、工厂拒绝其配置、排序提示指向装配
+/// 中不存在的插件。
 pub fn assemble(registry: &Registry, layers: &[Bundle]) -> Result<Assembly> {
     let merged = merge_layers(layers)?;
     let mut instantiated: Vec<(Mounted, Merged)> = Vec::with_capacity(merged.len());
@@ -357,8 +344,8 @@ pub fn assemble(registry: &Registry, layers: &[Bundle]) -> Result<Assembly> {
         ));
     }
 
-    // Hints may only name plugins that are actually part of the assembly; a
-    // target that was skipped or never declared is an error, not silence.
+    // 排序提示只能指向确实在装配结果里的插件；指向被跳过或从未声明的目标
+    // 属于错误，不能静默忽略。
     let mut entries = Vec::with_capacity(instantiated.len());
     for (mounted, entry) in instantiated {
         let mut before = Vec::with_capacity(entry.before.len());
@@ -397,6 +384,7 @@ pub fn assemble(registry: &Registry, layers: &[Bundle]) -> Result<Assembly> {
 
 #[cfg(test)]
 mod tests {
+    //! bundle 解析、分层补丁、工厂装配与排序提示的测试。
     use std::sync::Mutex;
 
     use serde_json::json;
@@ -463,6 +451,7 @@ mod tests {
         registry
     }
 
+    // ---- TOML 解析、默认值与分层合并 ----
     #[test]
     fn parses_rows_and_applies_defaults() {
         let bundle = parse(
@@ -593,6 +582,7 @@ plugin = "three"
         assert!(!merged.plugins[1].critical);
     }
 
+    // ---- 严格 schema 与解析错误 ----
     #[test]
     fn rejects_unknown_fields() {
         let error = Bundle::parse("[[plugins]]\nid = \"a\"\nplugin = \"a\"\nbogus = true\n")
@@ -611,6 +601,7 @@ plugin = "three"
         assert!(matches!(error, KernelError::Bundle(BundleError::Toml(_))));
     }
 
+    // ---- 跨层补丁、缺失工厂与 id 校验 ----
     #[test]
     fn later_layers_patch_config_and_keep_position() {
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -753,6 +744,7 @@ critical = true
         }
     }
 
+    // ---- 排序提示与依赖环 ----
     #[test]
     fn after_hints_override_declaration_order() {
         let registry = registry(vec![
@@ -880,6 +872,7 @@ after = ["a"]
         assert!(matches!(error, KernelError::Cycle(_)), "{error:?}");
     }
 
+    // ---- critical 取或、工厂错误包装与注册表行为 ----
     #[test]
     fn critical_is_or_ed_across_layers() {
         let core = parse("[[plugins]]\nid = \"ghost\"\nplugin = \"nowhere\"\n");

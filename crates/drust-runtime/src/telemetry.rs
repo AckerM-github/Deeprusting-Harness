@@ -1,12 +1,10 @@
-//! Traces and usage records: what was done, never what was said.
+//! 遥测：trace 与 usage 记录——只记做了什么，不记说了什么。
 //!
-//! The session log holds the conversation; these files hold hashes, counters and
-//! timings. They live apart so a session can be shared while its cost profile
-//! stays local.
+//! 会话日志保存对话，这里的文件只保存 hash、计数与时延；两者分离，会话可以共享
+//! 而成本画像留在本地。trace / usage 写失败只记 warn：遥测不是事实来源。
 //!
-//! The [`TelemetryService`] is the kernel service the `runtime-telemetry` row
-//! installs: it fans the runtime's own telemetry into the embedder's optional
-//! observer, so headless only has to ask the runtime for its hooks.
+//! [`TelemetryService`] 是 `runtime-telemetry` 行安装的 kernel 服务：把运行时自己的
+//! 遥测 fan-out 给调用方 observer，headless 只需向 runtime 要 hooks。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -41,9 +39,12 @@ impl TelemetryService {
     }
 }
 
-/// Prints progress and records the run's trace and usage.
+/// 打印进度并记录本轮 trace 与 usage 的观察者。
 ///
-/// Trace failures are never fatal: a missing trace must not lose a turn.
+/// # Invariants
+///
+/// 在 `data_dir/traces` 与 `data_dir/usage` 下追加文件；任何写入失败都只记 warn，
+/// 不改变本轮结果——缺一份 trace 绝不能丢掉一轮。
 pub struct TelemetryHooks {
     output: OutputHooks,
     traces_dir: PathBuf,
@@ -61,7 +62,7 @@ pub struct TelemetryHooks {
 }
 
 impl TelemetryHooks {
-    /// Build hooks that write under `data_dir` for one session.
+    /// 为一次会话构造 hooks；trace 与 usage 都写到 `data_dir` 下。
     pub fn new(
         output: OutputHooks,
         data_dir: &Path,
@@ -97,6 +98,7 @@ impl TelemetryHooks {
     }
 
     fn with_trace(&self, action: impl FnOnce(&mut TraceWriter)) {
+        // 遥测是尽力而为：锁中毒或 writer 尚未就绪时静默跳过，不把错误带回 loop。
         let Ok(mut state) = self.state.lock() else {
             return;
         };
@@ -107,6 +109,7 @@ impl TelemetryHooks {
 }
 
 #[derive(Default)]
+/// trace 写入器的可变状态：一轮开始时创建，轮内共享。
 struct TraceState {
     writer: Option<TraceWriter>,
     run_id: Option<String>,
@@ -162,6 +165,7 @@ impl RunHooks for TelemetryHooks {
         request: &ContextPlan,
         reply: &ModelReply,
     ) {
+        // provider 没回 usage 时用请求侧的估算 token 兜底，输出侧只能记 0。
         let (input_tokens, output_tokens) = match reply.usage.as_ref() {
             Some(usage) => (usage.input_tokens, usage.output_tokens),
             None => (request.estimated_tokens, 0),
@@ -201,6 +205,8 @@ impl RunHooks for TelemetryHooks {
     ) {
         self.output
             .tool_call_finished(call, name, arguments, outcome, duration_ms);
+        // 优先用开始时记下的参数 hash：两次回调收到的参数理论上可能不一致，
+        // trace 要记录的是调用发起时那一份。
         let args_hash = self
             .state
             .lock()
@@ -234,6 +240,7 @@ impl RunHooks for TelemetryHooks {
                 )
             })
             .unwrap_or_default();
+        // 没有 run_id 说明 run_started 没能建出 trace，整轮都没记过，usage 也不写。
         self.with_trace(|writer| {
             let _ = writer.record(&TraceEvent::RunFinished {
                 status: status_name(status).to_string(),
@@ -265,6 +272,7 @@ impl RunHooks for TelemetryHooks {
 }
 
 fn request_hash(plan: &ContextPlan) -> String {
+    // 只拼系统提示、消息与工具名做 hash，绝不落原文：trace 里不能出现 prompt。
     let mut text = String::new();
     if let Some(system) = plan.system.as_deref() {
         text.push_str(system);
@@ -316,6 +324,7 @@ pub(crate) fn build_service(
     env: &BuildEnv,
     config: &Value,
 ) -> Result<TelemetryService, RuntimeError> {
+    // 内置遥测排在前、调用方 observer 排在后，保证 UI 在终端输出之后收到事件。
     let row: TelemetryRowConfig = row_config("runtime-telemetry", config)?;
     let mode = row.output.unwrap_or(env.config.output);
     let price = price_table(&env.config, &env.config.model);
@@ -362,6 +371,7 @@ pub(crate) fn subagent_hooks(
 
 /// 价目表：内置表，再用配置里的单价覆盖当前模型的单价。
 pub(crate) fn price_table(config: &RuntimeConfig, model: &str) -> PriceTable {
+    // 只在显式覆盖单价时改写当前模型这一项；其余模型继续用内置价目表。
     let mut table = drust_telemetry::builtin();
     let builtin = table.lookup(model);
     if config.price_input.is_some() || config.price_output.is_some() {

@@ -1,32 +1,23 @@
-//! A small JSON Schema subset, just enough for plugin configuration.
+//! 插件配置需要的最小 JSON Schema 子集。
 //!
-//! Supported keywords: `type` (a string or an array of strings), `required`,
-//! `properties`, `additionalProperties: false`, `enum`, `minimum`, and
-//! `maximum`. Anything else in a schema is ignored, so a richer schema (for a
-//! settings page) stays usable without depending on a full JSON Schema crate.
-//!
-//! Validation stops at the first failure and reports the JSON Pointer of the
-//! offending value, with `~` and `/` escaped as RFC 6901 requires. The kernel
-//! prefixes that pointer with the mount position, producing messages such as
-//! `/plugins/0/config/approval`.
-//!
-//! A `null` configuration is validated as an empty object: a bundle row with
-//! no `[plugins.config]` table is absent configuration, not an explicit null.
+//! 支持 `type`（字符串或数组）、`required`、`properties`、
+//! `additionalProperties: false`、`enum`、`minimum`、`maximum`；其余关键字忽略，
+//! 因此更丰富的 schema（比如设置页用的）不必依赖完整 JSON Schema crate。校验
+//! 在第一个失败处停止并按 RFC 6901 报告 JSON Pointer，内核再前缀挂载位置；
+//! `null` 配置按空对象处理（没写 config 段不等于显式 null）。本文件不做 IO。
 
 use serde_json::Value;
 
-/// One failed validation: a JSON Pointer and a human-readable reason.
+/// 一次校验失败：JSON Pointer 加可读原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ValidationError {
-    /// JSON Pointer of the offending value, relative to the config root.
+    /// 相对配置根的出错值 JSON Pointer。
     pub(crate) pointer: String,
-    /// What was expected and what was found.
+    /// 期望什么、实际是什么。
     pub(crate) message: String,
 }
 
-/// Validate `config` against the supported JSON Schema subset.
-///
-/// Returns the first failure, if any.
+/// 按支持的 schema 子集校验 `config`，返回第一个失败。
 pub(crate) fn validate(schema: &Value, config: &Value) -> Option<ValidationError> {
     let empty = Value::Object(serde_json::Map::new());
     let config = if config.is_null() { &empty } else { config };
@@ -35,7 +26,7 @@ pub(crate) fn validate(schema: &Value, config: &Value) -> Option<ValidationError
 
 fn check(schema: &Value, value: &Value, pointer: &str) -> Option<ValidationError> {
     let Some(schema) = schema.as_object() else {
-        // A non-object schema cannot mean anything; treat it as "no checks".
+        // 非对象 schema 表达不了任何约束，按“不做检查”处理。
         return None;
     };
 
@@ -119,7 +110,7 @@ fn type_matches(expected: &Value, value: &Value) -> bool {
             .iter()
             .filter_map(Value::as_str)
             .any(|name| matches_type(name, value)),
-        // A malformed `type` keyword is a schema bug, not a config bug.
+        // 畸形的 `type` 关键字是 schema 的 bug，不是配置的 bug。
         _ => true,
     }
 }
@@ -137,8 +128,7 @@ fn matches_type(name: &str, value: &Value) -> bool {
         "boolean" => value.is_boolean(),
         "array" => value.is_array(),
         "null" => value.is_null(),
-        // An unknown type name is a schema bug, not a config bug: ignore it
-        // rather than rejecting every configuration.
+        // 未知类型名同理：忽略，而不是因此拒绝所有配置。
         other => {
             tracing::warn!(keyword = other, "unknown JSON Schema type");
             true
@@ -169,6 +159,7 @@ fn describe_value(value: &Value) -> &'static str {
     }
 }
 
+// `~` 与 `/` 必须按 RFC 6901 分别转义成 `~0`、`~1`，否则 pointer 无法解析。
 fn child_pointer(pointer: &str, token: &str) -> String {
     let token = token.replace('~', "~0").replace('/', "~1");
     format!("{pointer}/{token}")

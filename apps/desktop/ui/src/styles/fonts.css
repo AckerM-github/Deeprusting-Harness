@@ -1,9 +1,10 @@
-/* Latin text and mono faces, copied from @fontsource-variable by
- * `npm run fonts` (scripts/sync-fonts.mjs). Only the latin subset is bundled;
- * CJK glyphs come from the system (Noto Sans SC / PingFang SC / YaHei UI).
- * Vite hashes these into assets/ and rewrites the url() relative to the CSS,
- * so the same build works inside Tauri and from file://. */
+/* 拉丁正文与等宽字体，由 `npm run fonts`（scripts/sync-fonts.mjs）从
+ * @fontsource-variable 复制而来。只打包 latin 子集，中文字形走系统字体
+ * （Noto Sans SC / PingFang SC / 雅黑 UI）。
+ * Vite 会把字体哈希进 assets/ 并按 CSS 相对路径重写 url()，
+ * 因此同一份构建在 Tauri 内和 file:// 下都能正常工作。 */
 
+/* 拉丁正文：Inter Variable，字重 100–900，unicode-range 只覆盖拉丁区块 */
 @font-face {
   font-family: "Inter Variable";
   font-style: normal;
@@ -15,6 +16,7 @@
     U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 
+/* 拉丁等宽：JetBrains Mono Variable，代码块与行内代码使用 */
 @font-face {
   font-family: "JetBrains Mono Variable";
   font-style: normal;

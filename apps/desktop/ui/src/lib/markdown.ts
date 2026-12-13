@@ -1,7 +1,10 @@
-/* Markdown 渲染器：旧 web/js/markdown.js 的 1:1 移植。
- * 先转义再只拼本文件自己生成的标签，返回的 HTML 可以安全地交给
- * dangerouslySetInnerHTML。反引号用 String.fromCharCode(96) 构造。 */
+/** Markdown 渲染器：把模型输出的 markdown 转成 HTML 字符串，供 transcript 组件展示。
+ * 安全约定：所有用户文本先 escape，再拼接本文件自己生成的标签，因此返回值可以安全地
+ * 交给 dangerouslySetInnerHTML；不引入第三方 markdown 库（零构建、离线可用）。
+ * 反引号用 String.fromCharCode(96) 构造，避免与模板字符串/旧页面的转义规则冲突。
+ */
 
+/* 行内代码占位符：先把代码片段挖出来，避免其中的 * _ 等被后面的行内语法误匹配。 */
 const PH = "\u0001";
 const BT = String.fromCharCode(96);
 const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
@@ -15,15 +18,18 @@ const COPY_ICON =
   '<svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><rect x="5.9" y="5.9" width="7.3" height="7.3" rx="1.6"/>' +
   '<path d="M10.4 5.7V4.2c0-.8-.6-1.4-1.4-1.4H4.2c-.8 0-1.4.6-1.4 1.4V9c0 .8.6 1.4 1.4 1.4h1.5"/></svg>';
 
+/** HTML 转义；null/undefined 当空串。 */
 function esc(text: unknown): string {
   return String(text == null ? "" : text).replace(/[&<>"]/g, (c) => ESC[c]);
 }
 
+/** 高亮 token 的 span；内容一律转义。 */
 function span(cls: string, text: string): string {
   return '<span class="tok-' + cls + '">' + esc(text) + "</span>";
 }
 
-/* 很小的语法高亮；不认识的内容一律转义后原样输出。 */
+/* 很小的语法高亮；不认识的内容一律转义后原样输出。
+ * 只区分注释/字符串/数字/关键字/函数名，够读代码即可，不追求语言完整性。 */
 function highlight(code: string, lang: string): string {
   const hash = HASH_COMMENT.test(lang);
   let out = "";
@@ -50,6 +56,7 @@ function highlight(code: string, lang: string): string {
       out += span("string", code.slice(i, Math.min(j + 1, n)));
       i = Math.min(j + 1, n);
     } else if (/[0-9]/.test(ch) && !/[\w$.]/.test(code.charAt(i - 1))) {
+      /* 前一个字符是标识符字符时不当数字：避免把 v1、a2b 里的 2 高亮成数字。 */
       const number = /^(?:0x[\da-fA-F_]+|\d[\d_]*\.?[\d_]*(?:[eE][+-]?\d+)?)/.exec(code.slice(i));
       if (number) {
         out += span("number", number[0]);
@@ -74,6 +81,7 @@ function highlight(code: string, lang: string): string {
   return out;
 }
 
+/** 代码块：带语言标签与复制按钮；代码原文塞进 data-code 交给事件委托读取。 */
 function codeBlock(code: string, lang: string): string {
   const label = String(lang || "text").toLowerCase();
   return (
@@ -84,6 +92,7 @@ function codeBlock(code: string, lang: string): string {
   );
 }
 
+/** 行内语法：先把代码整段替换成占位符，再处理链接/加粗/斜体/删除线，最后还原代码。 */
 function inline(raw: unknown): string {
   const codes: string[] = [];
   let text = String(raw == null ? "" : raw).replace(INLINE_CODE, (_whole: string, code: string) => {
@@ -92,6 +101,7 @@ function inline(raw: unknown): string {
   });
   text = esc(text);
   text = text.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_whole: string, label: string, url: string) =>
+    /* 只放行 http(s)/mailto，其余协议（javascript: 等）只留文字。 */
     /^(?:https?:|mailto:)/i.test(url)
       ? '<a href="' + esc(url) + '" target="_blank" rel="noreferrer noopener">' + label + "</a>"
       : label
@@ -104,6 +114,7 @@ function inline(raw: unknown): string {
   );
 }
 
+/** 段落是否到此为止：下一行能开启新的块级结构时，当前段落收尾。 */
 function isBlockStart(line: string): boolean {
   return FENCE_OPEN.test(line) ||
     /^\s{0,3}#{1,4}\s+/.test(line) ||
@@ -112,6 +123,7 @@ function isBlockStart(line: string): boolean {
     /^\s{0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line);
 }
 
+/** 块级解析：围栏代码、标题、分隔线、引用、有序/无序列表、段落。行级状态机。 */
 function blocks(text: string): string {
   const lines = text.split("\n");
   let out = "";

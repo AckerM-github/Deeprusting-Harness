@@ -1,12 +1,23 @@
+/** 顶部标题栏：品牌区、模型/状态 chip、主题/检查器开关与 Windows 窗口按钮。
+ * 窗口拖拽与双击最大化的事件在 App（要区分按钮与拖拽区），本组件只透传。
+ * 图标全部引用 index.html 里的 symbol sprite（<use href="#i-xxx">）。
+ */
 import type { MouseEvent, PointerEvent } from "react";
 import type { TurnStatus } from "../types";
 
+/** 顶栏入参；所有开关都是纯回调，组件自身不持有状态。 */
 export interface TopbarProps {
+  /** 当前模型名，直接显示在 chip 里。 */
   model: string;
+  /** 本轮状态机状态，决定状态点的颜色与文案。 */
   status: TurnStatus;
+  /** 侧栏是否折叠：折叠时显示展开按钮。 */
   collapsed: boolean;
+  /** 是否深色主题：决定主题按钮的图标与提示。 */
   dark: boolean;
+  /** 窗口是否最大化：决定按钮图标与“还原”文案。 */
   maximized: boolean;
+  /** 检查器是否展开。 */
   inspectorOpen: boolean;
   onExpand(): void;
   onToggleInspector(): void;
@@ -18,6 +29,7 @@ export interface TopbarProps {
   onDoubleClick(event: MouseEvent<HTMLElement>): void;
 }
 
+/** 轮次状态 → 中文文案。 */
 const STATUS_LABEL: Record<TurnStatus, string> = {
   idle: "空闲",
   running: "运行中",
@@ -26,7 +38,7 @@ const STATUS_LABEL: Record<TurnStatus, string> = {
   error: "出错",
 };
 
-/* icon sprite lives in index.html; every glyph is a <use> reference */
+/** 图标占位：sprite 定义在 index.html，这里只生成 <use> 引用。 */
 function Icon({ name }: { name: string }) {
   return (
     <svg className="icon" aria-hidden="true">
@@ -35,6 +47,7 @@ function Icon({ name }: { name: string }) {
   );
 }
 
+/** 顶栏。 */
 export function Topbar({
   model,
   status,
@@ -51,7 +64,8 @@ export function Topbar({
   onPointerDown,
   onDoubleClick,
 }: TopbarProps) {
-  /* the pill keeps reporting "running" while aborting, only the label changes */
+  /* 中止过程中状态点仍显示“运行中”（点还是亮的），只有文案变成“正在停止”，
+   * 避免用户以为进程立刻退出了。 */
   const pillState = status === "aborting" ? "running" : status;
   const label = STATUS_LABEL[status] || STATUS_LABEL.idle;
   const themeTitle = dark ? "切换到浅色" : "切换到深色";

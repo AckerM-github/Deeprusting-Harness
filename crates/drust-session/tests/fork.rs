@@ -1,4 +1,8 @@
-//! Fork behaviour: prefix copies, boundary rules, lineage markers, old logs.
+//! fork 的行为测试：前缀复制、边界规则、血缘标记、旧日志兼容与原字节不变。
+//!
+//! 覆盖 fork 的公开契约：复制目标前缀、只允许切在 turn 边界、给源会话追加一条
+//! session.forked 标记而不改写旧字节、拒绝未知/加锁/越界会话。不测折叠本身，
+//! 只在 fork 后比对视图，证明前缀语义等价。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,6 +20,7 @@ use sha2::Digest;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 struct TempDir {
+    // 每个测试独占的临时目录；进程内自增编号避免并行测试互相覆盖。
     path: PathBuf,
 }
 
@@ -50,7 +55,7 @@ fn sha256(bytes: &[u8]) -> String {
     hex::encode(&sha2::Sha256::digest(bytes)[..])
 }
 
-/// Two complete turns and a finished run, one todo after each turn.
+/// 造一个含两轮完整对话与一次 run 结束的源会话，每轮之后写一条 todo。
 fn build_session(data_dir: &Path) -> SessionId {
     let dir = sessions(data_dir);
     let now = drust_core::now_ms();
@@ -139,6 +144,7 @@ fn build_session(data_dir: &Path) -> SessionId {
     writer.session_id().clone()
 }
 
+// fork 复制整份前缀、重写 header 血缘字段，并只给源日志追加一条标记（旧字节逐字节不变）。
 #[test]
 fn fork_copies_the_prefix_and_marks_the_source() {
     let tmp = TempDir::new("copy");
@@ -171,8 +177,7 @@ fn fork_copies_the_prefix_and_marks_the_source() {
     assert_eq!(forked_view.last_seq, prefix_view.last_seq);
     assert_eq!(forked_view.last_message_id, prefix_view.last_message_id);
 
-    // The source log only grew by the lineage marker: the old bytes are
-    // untouched and still hash the same.
+    // 源日志只多出一条血缘标记：旧字节原样保留，哈希也一致。
     let after = fs::read(&source_file).unwrap();
     assert!(after.len() > before.len());
     assert_eq!(&after[..before.len()], &before[..]);
@@ -193,6 +198,7 @@ fn fork_copies_the_prefix_and_marks_the_source() {
     }
 }
 
+// 指定 turn 边界 fork 时精确复制到该事件为止。
 #[test]
 fn fork_at_an_explicit_turn_boundary_copies_exactly_that_event() {
     let tmp = TempDir::new("boundary");
@@ -213,6 +219,7 @@ fn fork_at_an_explicit_turn_boundary_copies_exactly_that_event() {
     assert_eq!(forked.events, loaded.events[..at as usize].to_vec());
 }
 
+// 切在 turn 内部或 turn 起点（未结束）都返回 NotABoundary。
 #[test]
 fn fork_rejects_cuts_inside_a_turn() {
     let tmp = TempDir::new("mid-turn");
@@ -240,6 +247,7 @@ fn fork_rejects_cuts_inside_a_turn() {
     }
 }
 
+// 0 与超过事件数都返回 OutOfRange，并回传真实长度。
 #[test]
 fn fork_rejects_out_of_range_events() {
     let tmp = TempDir::new("range");
@@ -259,6 +267,7 @@ fn fork_rejects_out_of_range_events() {
     }
 }
 
+// 源会话不存在时返回 UnknownSession。
 #[test]
 fn fork_rejects_an_unknown_session() {
     let tmp = TempDir::new("unknown");
@@ -269,6 +278,7 @@ fn fork_rejects_an_unknown_session() {
     }
 }
 
+// 源会话被写者持锁时返回 Locked，而不是继续写。
 #[test]
 fn fork_reports_a_locked_source() {
     let tmp = TempDir::new("locked");
@@ -281,6 +291,7 @@ fn fork_reports_a_locked_source() {
     }
 }
 
+// 缺少 fork 字段的旧 header 仍可读取，fork 相关字段按 None 处理。
 #[test]
 fn old_header_without_fork_at_field_still_loads() {
     let tmp = TempDir::new("old-header");
@@ -310,6 +321,7 @@ fn old_header_without_fork_at_field_still_loads() {
     assert!(loaded.events.is_empty());
 }
 
+// 对 fork 再 fork 时 parent_id 指向直接父会话。
 #[test]
 fn forking_a_fork_points_at_the_immediate_parent() {
     let tmp = TempDir::new("fork-of-fork");
@@ -323,6 +335,7 @@ fn forking_a_fork_points_at_the_immediate_parent() {
     assert!(loaded.header.fork_at.is_some());
 }
 
+// session.forked 是 Free 关联事件，name 与 JSON 往返稳定。
 #[test]
 fn session_forked_is_a_free_event_named_session_forked() {
     let event = EventKind::SessionForked(SessionForkedData {

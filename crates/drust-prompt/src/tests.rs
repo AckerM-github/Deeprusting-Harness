@@ -1,4 +1,7 @@
-//! `drust-prompt` 的单元测试：优先级、AGENTS.md 发现与截断、时间换算、上下文装配。
+//! `drust-prompt` 的单元测试。
+//!
+//! 覆盖：段落渲染与优先级、AGENTS.md 的发现与截断、Unix 毫秒到本地时间的换算、
+//! 稳定上下文与易变运行时上下文的组装。
 
 use std::fs;
 use std::path::Path;
@@ -20,6 +23,7 @@ fn write_file(path: &Path, body: &str) {
     fs::write(path, body).expect("write file");
 }
 
+// ---- 段落渲染、优先级与标题映射 ----
 #[test]
 fn empty_builder_renders_empty_string() {
     assert_eq!(PromptBuilder::new().render(), "");
@@ -81,6 +85,7 @@ fn known_ids_get_chinese_titles_and_unknown_ids_pass_through() {
     assert!(rendered.contains("## custom"));
 }
 
+// ---- AGENTS.md 的读取与向上发现 ----
 #[test]
 fn instruction_file_reads_agents_md_from_directory() {
     let dir = tempdir();
@@ -170,6 +175,7 @@ fn discover_instructions_respects_depth_limit() {
     assert!(rendered.contains("root-rule"));
 }
 
+// ---- 截断与 UTF-8 边界 ----
 #[test]
 fn long_instruction_file_is_truncated() {
     let dir = tempdir();
@@ -211,6 +217,7 @@ fn truncation_keeps_utf8_boundary() {
     assert_eq!(rendered.matches('汉').count(), MAX_INSTRUCTION_BYTES / 3);
 }
 
+// ---- 时间换算（civil_from_days / 星期）----
 #[test]
 fn time_context_formats_known_instant() {
     // 2026-12-02 14:30 UTC，东八区 = 22:30 周三。
@@ -255,6 +262,7 @@ fn civil_from_days_matches_epoch_and_weekday() {
     assert_eq!(Weekday::from_days_since_epoch(-1).as_chinese(), "周三");
 }
 
+// ---- 系统提示上下文（只含稳定内容）----
 #[test]
 fn with_context_builds_only_stable_sections() {
     let extra = vec![
@@ -322,6 +330,7 @@ fn render_is_byte_stable_and_excludes_volatile_context() {
     assert!(!first.contains("现在"), "渲染结果不应包含时间: {first}");
 }
 
+// ---- 易变运行时上下文 ----
 #[test]
 fn runtime_context_renders_fixed_format() {
     let extra = vec!["第一条".to_string(), "  ".to_string(), "第二条".to_string()];

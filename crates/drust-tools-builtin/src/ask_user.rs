@@ -1,17 +1,16 @@
-//! `ask_user_question`: let the model stop and ask a human.
+//! `ask_user_question`：让模型停下来问人。
 //!
-//! The tool itself has no I/O: it only declares the shape of a question. The
-//! loop sees `Tool::asks_user()`, writes `question.requested`, waits through the
-//! `QuestionAsker` seam, writes `question.answered`, and turns the answer into
-//! this call's tool result. A tool that is never executed must not pretend it
-//! can answer, so `call` fails loudly if the loop ever routes it here.
+//! 工具自身没有任何 IO，只声明问题的形状。loop 看到 `Tool::asks_user()` 后
+//! 自己写 `question.requested`、经 `QuestionAsker` 接缝等待、写
+//! `question.answered`，再把答案变成本次调用的工具结果。
+//! 因此 `call` 若真被执行说明路由出错，必须显式失败而不是假装能回答。
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use drust_tools::{Result, Tool, ToolContext, ToolError, ToolOutcome};
 
-/// The question tool.
+/// 提问工具（只声明形状，实际由 loop 处理）。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AskUserQuestion;
 
@@ -53,6 +52,7 @@ impl Tool for AskUserQuestion {
     }
 
     fn parallel_safe(&self) -> bool {
+        // 提问必须独占：同一批次里并发问多个问题没有语义。
         false
     }
 
@@ -61,6 +61,7 @@ impl Tool for AskUserQuestion {
     }
 
     async fn call(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolOutcome> {
+        // 防御性失败：执行到这里说明 loop 没有按 asks_user 分流，属于内部错误。
         Err(ToolError::InvalidArgs(
             "ask_user_question is resolved by the agent loop, not executed as a tool".to_string(),
         ))
@@ -71,6 +72,7 @@ impl Tool for AskUserQuestion {
 mod tests {
     use super::*;
 
+    // schema 必须是封闭对象，且只强制要求 question。
     #[test]
     fn the_schema_is_closed_and_asks_for_a_question() {
         let schema = AskUserQuestion.schema();
@@ -79,6 +81,7 @@ mod tests {
         assert_eq!(schema["properties"]["options"]["maxItems"], json!(8));
     }
 
+    // asks_user / parallel_safe / requires_approval 的组合必须让 loop 接管。
     #[test]
     fn the_loop_owns_this_tool() {
         assert!(AskUserQuestion.asks_user());

@@ -1,3 +1,6 @@
+/** 一轮对话：用户气泡常驻，下面是可整体折叠的步骤列表（末尾接正在生成的一轮）。
+ * 标题汇总本轮的步数/工具次数/耗时/token；折叠状态只存在组件本地。
+ */
 import { useState } from "react";
 import type { Block, RunState, UserBlock } from "../../types";
 import { LiveBlock } from "./LiveBlock";
@@ -13,6 +16,7 @@ function Icon({ name }: { name: string }) {
   );
 }
 
+/** 统计本轮工具调用次数：assistant 块里的工具数组 + 独立 tool 块。 */
 function toolCount(blocks: Block[]): number {
   let total = 0;
   for (const block of blocks) {
@@ -22,6 +26,7 @@ function toolCount(blocks: Block[]): number {
   return total;
 }
 
+/** 汇总本轮 token；一个带 usage 的 assistant 块都没有时返回 null（标题不显示用量）。 */
 function usageTotals(blocks: Block[]): { input: number; output: number } | null {
   let input = 0;
   let output = 0;
@@ -35,6 +40,7 @@ function usageTotals(blocks: Block[]): { input: number; output: number } | null 
   return seen ? { input, output } : null;
 }
 
+/** 汇总本轮耗时（毫秒）；没有 durationMs 时返回 null。 */
 function durationTotals(blocks: Block[]): number | null {
   let total = 0;
   let seen = false;
@@ -46,8 +52,8 @@ function durationTotals(blocks: Block[]): number | null {
   return seen ? total : null;
 }
 
-/* 一轮对话：用户气泡永远可见，下面的步骤可以整体折叠；点标题展开每一步。
- * 步骤粒度与 DSH 一致：思考、工具调用（两条以上给「工具调用 ×N」）、正文、用量。 */
+/* 步骤粒度与 DSH 一致：思考、工具调用（两条以上给「工具调用 ×N」）、正文、用量。 */
+/** 一轮对话；live 非空表示这一轮还在生成，标题显示“正在处理”并附加 spinner。 */
 export function Turn({
   user,
   blocks,
@@ -61,6 +67,7 @@ export function Turn({
   const tools = toolCount(blocks);
   const usage = usageTotals(blocks);
   const duration = durationTotals(blocks);
+  /* 中止没有独立状态字段：Rust 会在消息流里插一条含“已停止”的 system 块，以此判定。 */
   const aborted = blocks.some(
     (block) => block.kind === "system" && block.text.indexOf("已停止") >= 0,
   );

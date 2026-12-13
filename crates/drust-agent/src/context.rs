@@ -1,25 +1,30 @@
-//! Turning a folded session into one model request.
+//! 把折叠后的会话装配成一次模型请求。
+//!
+//! 纯函数、不做 I/O、不读时钟：输入是折叠出的 `SessionView`、工具注册表与
+//! 系统提示，输出是 `ContextPlan`。运行时环境（cwd、本地时间）只附加在最新
+//! 一条用户消息上、只发送不落盘，从而让 system prompt 跨 turn 逐字节一致，
+//! provider 可以复用它的 prompt cache。
 
 use drust_core::{Message, Part, Role};
 use drust_llm::ToolSpec;
 use drust_session::SessionView;
 use drust_tools::{Registry, ToolSpecView};
 
-/// One model request, plus the accounting the loop needs.
+/// 一次模型请求，外加循环需要的记账信息。
 #[derive(Debug, Clone)]
 pub struct ContextPlan {
-    /// Conversation to send.
+    /// 要发送的对话。
     pub messages: Vec<Message>,
-    /// System prompt, when configured.
+    /// 系统提示；未配置时为 `None`。
     pub system: Option<String>,
-    /// Tool specs.
+    /// 工具规格表。
     pub tools: Vec<ToolSpec>,
-    /// Cheap upper-bound estimate used before the provider reports usage.
+    /// provider 回报真实用量前使用的廉价上界估算。
     pub estimated_tokens: u64,
 }
 
-/// Rough token estimate: four characters per token, plus per-message and
-/// per-tool overhead. Deliberately pessimistic; provider usage is authoritative.
+/// 粗略 token 估算：四个字符一个 token，再按消息条数与工具规格加固定开销。
+/// 刻意偏保守；provider 回报的真实 usage 才是权威值。
 pub fn estimate_tokens(messages: &[Message], tools: &[ToolSpecView], system: Option<&str>) -> u64 {
     let mut total = system.map(|text| chars_to_tokens(text.len())).unwrap_or(0);
     total += 4 * messages.len() as u64;
@@ -48,12 +53,11 @@ fn chars_to_tokens(bytes: usize) -> u64 {
     (bytes as u64).div_ceil(4)
 }
 
-/// Build the request for the next step from the folded view.
+/// 基于折叠后的视图装配下一步请求。
 ///
-/// `runtime_context` is volatile per-turn environment (cwd, local time). It is
-/// only ever sent, never written to the log, and it is attached to the newest
-/// user message so the system prompt stays byte-identical across turns and
-/// providers can reuse their prompt cache.
+/// `runtime_context` 是易变的每 turn 环境（cwd、本地时间）：它只发送、从不
+/// 写进日志，并附加在最新一条用户消息上，这样 system prompt 跨 turn 保持
+/// 逐字节一致，provider 能复用 prompt cache。
 pub fn plan(
     view: &SessionView,
     registry: &Registry,
@@ -82,10 +86,10 @@ pub fn plan(
     }
 }
 
-/// Prepend `context` to the newest user message, keeping the log untouched.
+/// 把 `context` 前置到最新一条用户消息的正文里，日志不受影响。
 ///
-/// A turn with no user message (a resumed run) is left alone: there is nowhere
-/// honest to put the text.
+/// 没有用户消息的 turn（例如续跑的 run）不做任何事：没有诚实的落点可以放
+/// 这段文本。
 fn attach_runtime_context(messages: &mut [Message], context: &str) {
     let Some(message) = messages.iter_mut().rev().find(|m| m.role == Role::User) else {
         return;
@@ -117,6 +121,7 @@ mod tests {
         )
     }
 
+    /// 估算随正文变长；空消息列表 + 系统提示时只算系统提示。
     #[test]
     fn estimate_grows_with_content() {
         let short = vec![Message::user("hi", 0, MessageSource::User)];
@@ -125,6 +130,7 @@ mod tests {
         assert_eq!(estimate_tokens(&[], &[], Some("abcd")), 1);
     }
 
+    /// 运行时环境只进最新一条用户消息，更早的消息保持不变。
     #[test]
     fn runtime_context_goes_into_the_newest_user_message_only() {
         let mut messages = vec![
@@ -136,6 +142,7 @@ mod tests {
         assert_eq!(messages[1].text(), "ctx\n\nsecond");
     }
 
+    /// 没有任何用户消息时，运行时环境被丢弃而不是硬塞进别处。
     #[test]
     fn runtime_context_without_a_user_message_is_dropped() {
         let mut messages = vec![assistant_text("hi")];

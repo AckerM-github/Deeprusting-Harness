@@ -1,5 +1,4 @@
-//! Compaction end to end: a long transcript is summarised, and the next model
-//! request sees the compressed conversation. No network involved.
+//! 端到端压缩：长对话被摘要，下一次模型请求看到压缩后的对话。全程不联网。
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -84,6 +83,7 @@ fn new_session(dir: &std::path::Path) -> SessionWriter {
     SessionWriter::create(dir, header).expect("create session")
 }
 
+/// 记录每次 `compacted` 回调收到的参数。
 #[derive(Default)]
 struct Recorder {
     compacted: Mutex<Vec<(String, usize, u64)>>,
@@ -98,14 +98,14 @@ impl RunHooks for Recorder {
     }
 }
 
+/// 摘要替换最旧的一块：请求由两条变成一条摘要加尾部，日志只记一次 compaction.done。
 #[tokio::test]
 async fn compaction_summarises_the_oldest_block_and_shrinks_the_context() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut writer = new_session(dir.path());
     let session_id = writer.session_id().as_str().to_string();
 
-    // Four older user messages, long enough that the rough estimate passes the
-    // test threshold.
+    // 四条较旧的用户消息，长到让粗略估算越过测试阈值。
     let prior: Vec<Message> = (0..4)
         .map(|index| {
             Message::user(
@@ -154,7 +154,7 @@ async fn compaction_summarises_the_oldest_block_and_shrinks_the_context() {
     assert_eq!(result.steps, 1);
     assert_eq!(result.final_text, "final answer");
 
-    // The first request was the summary call; the second saw the compaction.
+    // 第一次请求是摘要调用；第二次请求见到了压缩结果。
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
     assert!(requests[0].tools.is_empty());
@@ -176,7 +176,7 @@ async fn compaction_summarises_the_oldest_block_and_shrinks_the_context() {
     assert_eq!(requests[1].messages[1].text(), prior[3].text());
     assert_eq!(requests[1].messages[2].text(), "the prompt");
 
-    // The log carries exactly one compaction, for the block select_range picked.
+    // 日志里恰好一次压缩，块正是 select_range 选中的那段。
     let loaded = read_session(dir.path(), writer.session_id().clone()).expect("read session");
     for (index, event) in loaded.events.iter().enumerate() {
         assert_eq!(event.seq, index as u64 + 1, "seq must stay contiguous");
@@ -200,11 +200,10 @@ async fn compaction_summarises_the_oldest_block_and_shrinks_the_context() {
         MessageSource::Compaction { .. }
     ));
 
-    // Folding the whole log gives the compressed view the loop saw.
+    // 折叠整份日志得到循环当时看到的压缩视图。
     let view = fold(&loaded.header, &loaded.events);
     assert!(view.issues.is_empty(), "issues: {:?}", view.issues);
-    // Four messages replace the five the loop started from, and the summary
-    // stands where the covered block stood.
+    // 四条消息替换了循环起点的五条：摘要站在原来那一块的位置上。
     assert_eq!(view.messages.len(), 4);
     assert_eq!(view.messages[0].text(), summary_text);
     assert_eq!(view.messages[1].text(), prior[3].text());
@@ -213,7 +212,7 @@ async fn compaction_summarises_the_oldest_block_and_shrinks_the_context() {
     assert_eq!(view.last_message_id.as_ref(), Some(&view.messages[3].id));
     assert_eq!(view.last_seq, loaded.events.len() as u64);
 
-    // The policy and the log agree on what was covered.
+    // 策略与日志对「覆盖了哪些消息」的判断一致。
     let mut original = prior.clone();
     original.push(Message::user(
         "the prompt",

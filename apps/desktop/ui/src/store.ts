@@ -1,8 +1,8 @@
-/* View state: a pure reducer over normalised IPC events.
- *
- * This is a direct port of the old zero-build `web/js/state.js`; the shape of
- * every action and every derived block is unchanged, so the components can be
- * ported one at a time and the transcript still renders identically.
+/** 视图状态层：围绕归一化 IPC 事件的纯 reducer（+ 少量派生函数）。
+ * 输入是 bridge 送来的 TurnEvent / SessionLoad，输出是 AppState；
+ * 组件只读这里派生出的 blocks 与 run，不自己做事件合并。
+ * 关键约束：不读日志、不发 IPC、不写 localStorage；除本地展示用的 Date.now 外不做副作用，
+ * 同一串事件必须得到同一份视图（便于对照日志排查）。
  */
 
 import type {
@@ -25,24 +25,28 @@ import type {
   WireUsage,
 } from "./types";
 
+/** 把 Rust 侧时间戳统一成毫秒：小于 1e11 的按秒处理（毫秒时间戳早已超过这个量级）。 */
 export function toMillis(value: unknown): number {
   const n = Number(value) || 0;
   if (!n) return Date.now();
   return n < 100000000000 ? n * 1000 : n;
 }
 
+/** 没有 tokenizer 时的粗略估算：CJK 字符按 1 token、其余按 4 字符 1 token。 */
 export function estimateTokens(text: string): number {
   const source = String(text || "");
   const cjk = (source.match(/[\u3400-\u9fff\u3000-\u303f\uff00-\uffef]/g) || []).length;
   return Math.round(cjk + (source.length - cjk) / 4);
 }
 
+/** 日志里没有思考时长时，按字符数估算（1–120 秒），避免 UI 显示 0 秒。 */
 export function estimateReasoningSeconds(text: string): number {
   const chars = String(text || "").length;
   if (!chars) return 0;
   return Math.max(1, Math.min(120, Math.round(chars / 26)));
 }
 
+/** 只拼 text 段：工具调用在流式期间单独成卡，不算进助手正文。 */
 function textOf(segments: RunState["segments"]): string {
   let out = "";
   for (const segment of segments) {
@@ -51,6 +55,7 @@ function textOf(segments: RunState["segments"]): string {
   return out;
 }
 
+/** 追加文本增量；末尾已是 text 段就合并，避免每个 delta 都新增数组元素。 */
 function appendDelta(segments: RunState["segments"], text: string): RunState["segments"] {
   const next = segments.slice();
   const last = next[next.length - 1];
@@ -62,6 +67,7 @@ function appendDelta(segments: RunState["segments"], text: string): RunState["se
   return next;
 }
 
+/** 把运行中的工具状态转成可渲染的 tool block。 */
 export function toolBlock(tool: ToolState): Block {
   return {
     kind: "tool",
@@ -75,7 +81,11 @@ export function toolBlock(tool: ToolState): Block {
   };
 }
 
-/** Build committed blocks from a session_load payload. */
+/**
+ * 把 session_load 的消息列表整理成可渲染的 block 序列。
+ * assistant 消息里的 toolCalls 先生成占位工具；随后的 tool 消息按 toolCallId 挂回所属 assistant，
+ * 挂不上的单独成块（宁可多显示也不静默丢内容）。compaction 标记按 afterSeq 插到对应消息之后。
+ */
 export function blocksFrom(messages: WireMessage[] | undefined, compactions?: CompactionMarker[]): Block[] {
   const list = Array.isArray(messages) ? messages : [];
   const blocks: Block[] = [];
@@ -191,6 +201,7 @@ export function blocksFrom(messages: WireMessage[] | undefined, compactions?: Co
   return blocks;
 }
 
+/** 应用启动时的空状态；boot 系列 action 会逐步填满它。 */
 export function initialState(): AppState {
   return {
     ready: false,
@@ -215,11 +226,13 @@ export function initialState(): AppState {
   };
 }
 
+/** 只在存在 run 时打补丁：turn 结束后迟到的流式事件应当被忽略。 */
 function withRun(state: AppState, patch: Partial<RunState>): AppState {
   if (!state.run) return state;
   return { ...state, run: { ...state.run, ...patch } };
 }
 
+/** 新建一轮运行的流式缓冲；startedAt 用于最后算时长。 */
 function newRun(runId: string, startedAt: number): RunState {
   return {
     runId,
@@ -236,6 +249,7 @@ function newRun(runId: string, startedAt: number): RunState {
   };
 }
 
+/** 乐观插入用户消息：turn_started 时日志还没回写这一条，先让界面有反馈。 */
 function pushUserBlock(state: AppState, text: string): Block[] {
   const block: UserBlock = {
     kind: "user",
@@ -246,6 +260,7 @@ function pushUserBlock(state: AppState, text: string): Block[] {
   return state.blocks.concat([block]);
 }
 
+/** 把已完成、还没落块的工具按出现顺序 flush 成 block；flushed 防止重复。 */
 function flushTools(state: AppState, run: RunState): AppState {
   let blocks = state.blocks;
   const flushed = { ...run.flushed };
@@ -262,6 +277,7 @@ function flushTools(state: AppState, run: RunState): AppState {
   return { ...state, blocks, run: { ...run, flushed } };
 }
 
+/** 把流式缓冲定稿成一条 assistant block（工具先 flush）；空文本会丢弃。 */
 function commitAssistant(state: AppState): AppState {
   const run = state.run;
   if (!run) return state;
@@ -269,6 +285,7 @@ function commitAssistant(state: AppState): AppState {
   const text = textOf(next.run!.segments);
   if (!text && !next.run!.reasoning) return next;
   const now = Date.now();
+  /* 优先用“首字到达时间 - 开始时间”当思考时长；没有首字时间就退化为按文本估算。 */
   const seconds = next.run!.firstTextAt
     ? Math.max(1, Math.round((next.run!.firstTextAt - next.run!.startedAt) / 1000))
     : estimateReasoningSeconds(next.run!.reasoning);
@@ -288,6 +305,7 @@ function commitAssistant(state: AppState): AppState {
   };
 }
 
+/** 收尾一轮：补齐 usage/时长、把结束原因映射成提示条，并把 status 归位。 */
 function finishRun(state: AppState, event: Extract<TurnEvent, { type: "turn_finished" }>): AppState {
   const run = state.run;
   if (!run) return state;
@@ -310,6 +328,7 @@ function finishRun(state: AppState, event: Extract<TurnEvent, { type: "turn_fini
     }
   }
 
+  /* usage 与 duration 只挂到最后一条 assistant block 上：它们是整轮的汇总值。 */
   const patch: Partial<AppState> = {
     blocks,
     run: null,
@@ -340,11 +359,17 @@ function finishRun(state: AppState, event: Extract<TurnEvent, { type: "turn_fini
   return { ...next, ...patch };
 }
 
+/**
+ * 单个流式事件的状态迁移。
+ * 约定：delta 只累积；assistant_message 以日志里的完整文本为准覆盖流式结果；
+ * 工具事件按 callId 配对；未知事件类型原样返回，保证前后端版本可以先解耦。
+ */
 function handleTurnEvent(state: AppState, event: TurnEvent): AppState {
   if (!event || typeof event.type !== "string") return state;
 
   switch (event.type) {
     case "turn_started": {
+      /* 已有 run 说明是续跑的同一轮（例如后端换了 runId），不能重置缓冲。 */
       if (!state.run) return { ...state, status: "running" };
       return withRun(state, { runId: event.runId || state.run.runId });
     }
@@ -367,6 +392,7 @@ function handleTurnEvent(state: AppState, event: TurnEvent): AppState {
     }
 
     case "assistant_message": {
+      /* 日志消息是全量文本，用它覆盖刚才由 delta 拼出的内容，避免丢字或重复。 */
       const message = event.message || ({} as WireMessage);
       if (!state.run) return state;
       const committed = commitAssistant(state);
@@ -434,6 +460,7 @@ function handleTurnEvent(state: AppState, event: TurnEvent): AppState {
     }
 
     case "compacted": {
+      /* 压缩标记直接追加到当前尾部：流式阶段拿不到 afterSeq，落盘后再打开会话才会精确重排。 */
       const marker: CompactionBlock = {
         kind: "compaction",
         id: event.id || "c" + Date.now(),
@@ -459,6 +486,7 @@ function handleTurnEvent(state: AppState, event: TurnEvent): AppState {
   }
 }
 
+/** 所有能改变 AppState 的动作；reducer 之外不允许直接改状态。 */
 export type Action =
   | { type: "boot/mode"; mode: "mock" | "tauri"; label: string }
   | { type: "boot/settings"; settings: SettingsView | null }
@@ -480,6 +508,10 @@ export type Action =
   | { type: "search/result"; query: string; results: SearchResults | SearchResults["hits"] }
   | { type: "search/error"; query: string; message: string };
 
+/**
+ * 根 reducer：按 action.type 分派，默认返回原状态。
+ * 打开会话会整体重建 blocks（以日志为准）；搜索类 action 会丢弃过期响应。
+ */
 export function reduce(state: AppState, action: Action): AppState {
   switch (action.type) {
     case "boot/mode":
@@ -539,6 +571,7 @@ export function reduce(state: AppState, action: Action): AppState {
     }
 
     case "session/projections": {
+      /* 续跑后刷新投影；cwd/标题只在本地还没有值时用新载荷补齐。 */
       const load = action.load || ({} as SessionLoad);
       return {
         ...state,
@@ -606,6 +639,7 @@ export function reduce(state: AppState, action: Action): AppState {
       return { ...state, renaming: action.id || null };
 
     case "search/query":
+      /* 清空输入时连带清掉旧结果，避免搜索框未变却显示上一轮命中。 */
       return {
         ...state,
         searchQuery: action.query,
@@ -615,6 +649,7 @@ export function reduce(state: AppState, action: Action): AppState {
       };
 
     case "search/result": {
+      /* 只接受与当前 query 匹配的响应：防抖期间发出的旧请求可能后到。 */
       if (action.query !== state.searchQuery) return state;
       const payload = action.results;
       const hits = Array.isArray(payload) ? payload : payload && Array.isArray(payload.hits) ? payload.hits : [];

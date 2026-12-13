@@ -1,14 +1,14 @@
-//! JSON wire shapes for the transcript projection.
+//! transcript 投影的 JSON wire 结构。
 //!
-//! [drust_core::Message] serializes in its storage shape -- snake_case field
-//! names and snake_case part tags -- which is deliberately not the shape a UI
-//! consumes. These mirror structs pin the camelCase contract instead, so the
-//! storage schema and the rendering schema stay independent.
+//! [`drust_core::Message`] 的序列化结果是存储形态（snake_case 字段名与
+//! snake_case part 标签），刻意不是 UI 消费的形态。这里用镜像结构固定 camelCase
+//! 契约，让存储 schema 与渲染 schema 相互独立。不负责投影内容本身（见 `builtin`）；
+//! 字段改名与 `skip_serializing_if` 条件都属于前端可见契约，改动即破坏兼容。
 
 use drust_core::{Message, MessageSource, Part};
 use serde::Serialize;
 
-/// One rendered message.
+/// 一条渲染后的消息。
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WireMessage<'a> {
@@ -37,7 +37,7 @@ impl<'a> From<&'a Message> for WireMessage<'a> {
     }
 }
 
-/// One rendered content part.
+/// 一个渲染后的内容分片。
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum WirePart<'a> {
@@ -84,7 +84,7 @@ impl<'a> From<&'a Part> for WirePart<'a> {
     }
 }
 
-/// One rendered message source.
+/// 一条渲染后的消息来源。
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum WireSource<'a> {
@@ -148,6 +148,7 @@ impl<'a> From<&'a MessageSource> for WireSource<'a> {
     }
 }
 
+// serde 辅助：`is_error` 为 false 时省略该字段，避免前端收到无意义的 false。
 fn is_false(value: &bool) -> bool {
     !*value
 }

@@ -1,42 +1,35 @@
-//! Portable fallback sandbox: the path policy applies, process spawning does not.
+//! 可移植兜底沙箱：只执行路径策略，绝不启动进程。
 //!
-//! [`PathGuardSandbox`] is the backend for platforms that have no real sandbox:
-//! reads are always allowed (as in the Windows backend), writes are confined to
-//! the workspace root, and [`Sandbox::run`] always fails. A path-level check
-//! cannot confine a child process, so refusing to spawn is the honest answer;
-//! faking confinement would be worse than refusing.
-//!
-//! The write check deliberately does not delegate to [`crate::check_path`]. That
-//! function canonicalises the whole path, so it must deny destinations that do
-//! not exist yet, while a write to a new file below the root has to be allowed.
-//! This module applies the same policy with that one difference: it canonicalises
-//! the nearest existing ancestor of the destination and appends the still missing
-//! tail lexically.
+//! [`PathGuardSandbox`] 面向没有真实沙箱的平台：读永远放行（与 Windows 实现一致），写限制在
+//! 工作区根内，[`Sandbox::run`] 永远失败；路径级检查无法约束子进程，拒绝启动才是诚实的答案。
+//! 写检查刻意不复用 [`crate::check_path`]：后者规范化整个路径，必须拒绝尚不存在的目标，
+//! 而“在根下新建文件”必须允许——本模块改用最近的存在祖先做规范化，再按字面拼回缺失尾部。
 
 use std::path::{Component, Path, PathBuf};
 
 use crate::{CommandOutput, CommandSpec, PathAccess, Sandbox, SandboxError, SandboxMode};
 
-/// Why process spawning is refused: the sandbox only constrains paths.
+/// 拒绝启动进程的原因：本沙箱只能约束路径。
 const EXECUTE_REASON: &str = "path-guard cannot confine child processes on this platform; use danger-full-access if you accept that";
 
-/// Why `danger-full-access` cannot be handled by a path guard.
+/// `danger-full-access` 为什么不能交给 path-guard。
 const DANGER_UNSUPPORTED_REASON: &str =
     "path-guard does not apply to danger-full-access; use Unrestricted";
 
-/// Sandbox that enforces [`SandboxMode`]'s path policy and refuses to spawn.
+/// 执行 [`SandboxMode`] 路径策略、但拒绝启动进程的沙箱。
 #[derive(Debug, Clone)]
 pub struct PathGuardSandbox {
     mode: SandboxMode,
 }
 
 impl PathGuardSandbox {
-    /// Create a sandbox for `mode`.
+    /// 为 `mode` 创建沙箱。
     ///
-    /// [`SandboxMode::ReadOnly`] and [`SandboxMode::WorkspaceWrite`] are
-    /// accepted as given. The workspace root is canonicalised on every write
-    /// check rather than here, so a root that does not exist (yet) makes writes
-    /// fail closed instead of making construction fail.
+    /// # Errors
+    ///
+    /// [`SandboxMode::ReadOnly`] 与 [`SandboxMode::WorkspaceWrite`] 按传入值接受；
+    /// `danger-full-access` 返回 [`SandboxError::Unsupported`]。工作区根在每次写检查时
+    /// 才规范化（而非此处），因此根暂时不存在会让写 fail-closed，而不是让构造失败。
     pub fn new(mode: SandboxMode) -> Result<Self, SandboxError> {
         match mode {
             SandboxMode::DangerFullAccess => Err(SandboxError::Unsupported(
@@ -47,8 +40,12 @@ impl PathGuardSandbox {
     }
 }
 
-/// Confine one write to `root`.
+/// 把一次写约束在 `root` 内。
+///
+/// 不能直接规范化目标（它可能尚不存在，例如新建文件）：先字面规范化路径，再找到最近的
+/// 存在祖先做真实路径规范化，最后把缺失的尾部拼回去，用得到的结果判断是否仍在根内。
 fn check_workspace_write(root: &Path, path: &Path, access: PathAccess) -> Result<(), SandboxError> {
+    // 相对路径没有可比较的根，直接拒绝。
     if !path.is_absolute() {
         return Err(SandboxError::denied(
             path,
@@ -140,7 +137,7 @@ impl Sandbox for PathGuardSandbox {
             (SandboxMode::WorkspaceWrite { root }, PathAccess::Write) => {
                 check_workspace_write(root, path, access)
             }
-            // Construction rejects this mode; keep the check fail-closed anyway.
+            // 构造已拒绝该模式；这里仍保持 fail-closed 作为兜底。
             (SandboxMode::DangerFullAccess, _) => Err(SandboxError::Unsupported(
                 DANGER_UNSUPPORTED_REASON.to_owned(),
             )),
@@ -156,11 +153,10 @@ impl Sandbox for PathGuardSandbox {
     }
 }
 
-/// Normalise an absolute path by segments only, without touching the filesystem.
+/// 只按路径分量规范化绝对路径，不碰文件系统。
 ///
-/// `.` components are dropped and `..` pops the previous segment. Returning
-/// `None` means the path is not rooted, or `..` tried to climb above the
-/// filesystem root; both are denied by the caller.
+/// 丢弃 `.` 分量，`..` 弹掉上一段。返回 `None` 表示路径不是绝对路径，或 `..` 试图
+/// 爬过文件系统根；两者都由调用方拒绝。
 fn lexical_normalize(path: &Path) -> Option<PathBuf> {
     let mut prefix: Option<std::ffi::OsString> = None;
     let mut rooted = false;
@@ -171,7 +167,7 @@ fn lexical_normalize(path: &Path) -> Option<PathBuf> {
             Component::RootDir => rooted = true,
             Component::CurDir => {}
             Component::ParentDir => {
-                // Climbing above the root is not a path this guard accepts.
+                // 爬过文件系统根之上不是本守卫接受的路径。
                 parts.pop()?;
             }
             Component::Normal(part) => parts.push(part.to_os_string()),
@@ -189,11 +185,10 @@ fn lexical_normalize(path: &Path) -> Option<PathBuf> {
     Some(normalized)
 }
 
-/// The closest ancestor of `path` that exists, without following a final link.
+/// `path` 最近的存在祖先，不跟随最后一段链接。
 ///
-/// `symlink_metadata` is used so a dangling symlink counts as existing: the
-/// following `canonicalize` then fails and the write fails closed, instead of
-/// silently appending a tail to the link's parent.
+/// 用 `symlink_metadata` 是为了让悬空符号链接也算“存在”：随后的 `canonicalize` 会失败，
+/// 写随之 fail-closed，而不是悄悄把尾部拼到链接的父目录上。
 fn nearest_existing_ancestor(path: &Path) -> Option<&Path> {
     let mut current = path;
     loop {
@@ -204,16 +199,17 @@ fn nearest_existing_ancestor(path: &Path) -> Option<&Path> {
     }
 }
 
-/// Whether `target` is `root` or below it.
+/// `target` 是否为 `root` 或其下。
 ///
-/// Both arguments are expected to be canonicalised paths; on Windows the
-/// comparison folds ASCII case because Windows paths are case-insensitive.
+/// 两个参数都应是规范化后的路径；Windows 上比较会折叠 ASCII 大小写，因为 Windows
+/// 路径不区分大小写。
 #[cfg(not(windows))]
 fn path_is_within(root: &Path, target: &Path) -> bool {
     target.starts_with(root)
 }
 
 #[cfg(windows)]
+/// Windows 版：按分量比较并折叠 ASCII 大小写。
 fn path_is_within(root: &Path, target: &Path) -> bool {
     let mut root_components = root.components();
     for target_component in target.components() {
@@ -228,6 +224,7 @@ fn path_is_within(root: &Path, target: &Path) -> bool {
 }
 
 #[cfg(windows)]
+/// 按 ASCII 大小写不敏感比较两个 Windows 字符串（逐 UTF-16 码元）。
 fn os_str_eq_ignore_ascii_case(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
     use std::os::windows::ffi::OsStrExt;
 
@@ -247,6 +244,7 @@ fn os_str_eq_ignore_ascii_case(left: &std::ffi::OsStr, right: &std::ffi::OsStr) 
 }
 
 #[cfg(windows)]
+/// 只折叠 ASCII 大写字母，与 Windows 的路径大小写规则一致。
 fn fold_ascii(unit: u16) -> u16 {
     if (0x41..=0x5A).contains(&unit) {
         unit + 0x20
@@ -288,6 +286,7 @@ mod tests {
         }
     }
 
+    // name/mode 如实反映构造时传入的模式。
     #[test]
     fn name_and_mode_describe_the_sandbox() {
         let read_only = read_only();
@@ -305,6 +304,7 @@ mod tests {
         );
     }
 
+    // path-guard 不处理 danger-full-access，构造必须失败。
     #[test]
     fn danger_full_access_is_unsupported() {
         let error = PathGuardSandbox::new(SandboxMode::DangerFullAccess)
@@ -315,6 +315,7 @@ mod tests {
         );
     }
 
+    // 根内（含根自身与嵌套新文件）可写。
     #[test]
     fn workspace_write_allows_writes_inside() {
         let dir = TestDir::new("pg-inside");
@@ -328,6 +329,7 @@ mod tests {
         assert!(sandbox.check_path(dir.path(), PathAccess::Write).is_ok());
     }
 
+    // 根外写被拒，错误里带上被拒路径与原因。
     #[test]
     fn workspace_write_denies_writes_outside() {
         let root = TestDir::new("pg-outside-root");
@@ -343,6 +345,7 @@ mod tests {
         assert!(reason.contains("outside"), "reason: {reason}");
     }
 
+    // `..` 穿越出根必须经字面规范化后拒绝，不能被当成根内。
     #[test]
     fn workspace_write_denies_parent_traversal() {
         let root = TestDir::new("pg-traverse-root");
@@ -367,6 +370,7 @@ mod tests {
         }
     }
 
+    // 根下尚不存在的文件允许写（这是与 check_path 的关键差异）。
     #[test]
     fn workspace_write_allows_missing_files_below_root() {
         let root = TestDir::new("pg-missing-inside");
@@ -378,6 +382,7 @@ mod tests {
             .is_ok());
     }
 
+    // 父目录在根外时，缺失文件同样拒绝。
     #[test]
     fn workspace_write_denies_missing_files_whose_parent_is_outside() {
         let root = TestDir::new("pg-missing-root");
@@ -393,6 +398,7 @@ mod tests {
         assert!(reason.contains("outside"), "reason: {reason}");
     }
 
+    // 相对路径无法被约束，拒绝。
     #[test]
     fn workspace_write_denies_relative_paths() {
         let root = TestDir::new("pg-relative");
@@ -404,6 +410,7 @@ mod tests {
         assert!(reason.contains("absolute"), "reason: {reason}");
     }
 
+    // 根不存在时写 fail-closed。
     #[test]
     fn workspace_write_denies_writes_when_root_is_missing() {
         let dir = TestDir::new("pg-missing-root-dir");
@@ -417,6 +424,7 @@ mod tests {
         assert!(reason.contains("canonicalised"), "reason: {reason}");
     }
 
+    // 读完全不受根约束，也不要求路径存在。
     #[test]
     fn workspace_write_allows_reads_everywhere() {
         let root = TestDir::new("pg-read-root");
@@ -432,6 +440,7 @@ mod tests {
             .is_ok());
     }
 
+    // 路径级沙箱不能约束执行，Execute 一律拒绝。
     #[test]
     fn workspace_write_denies_execute() {
         let root = TestDir::new("pg-execute");
@@ -449,6 +458,7 @@ mod tests {
         }
     }
 
+    // 同名前缀的兄弟目录（如 root-sibling）不算根内。
     #[test]
     fn workspace_write_does_not_treat_sibling_prefix_as_inside() {
         let root = TestDir::new("pg-prefix");
@@ -469,6 +479,7 @@ mod tests {
         assert!(result.is_err(), "sibling prefix must not count as inside");
     }
 
+    // ReadOnly 允许读（含不存在的路径），拒绝写。
     #[test]
     fn read_only_allows_reads_and_denies_writes() {
         let dir = TestDir::new("pg-readonly");
@@ -489,6 +500,7 @@ mod tests {
         assert!(reason.contains("read-only"), "reason: {reason}");
     }
 
+    // ReadOnly 同样拒绝执行检查。
     #[test]
     fn read_only_denies_execute() {
         let dir = TestDir::new("pg-readonly-exec");
@@ -505,6 +517,7 @@ mod tests {
         }
     }
 
+    // run 永远拒绝，错误应指引用户改用 danger-full-access。
     #[test]
     fn run_is_denied_and_names_the_path_guard() {
         let dir = TestDir::new("pg-run");
@@ -528,6 +541,7 @@ mod tests {
     }
 
     #[cfg(windows)]
+    // Windows 路径包含判断折叠 ASCII 大小写。
     #[test]
     fn containment_is_case_insensitive_on_windows() {
         let root = Path::new(r"\\?\C:\Users\Example\Work");
@@ -543,6 +557,7 @@ mod tests {
     }
 
     #[cfg(not(windows))]
+    // Unix 按路径分量比较：`/work` 不含 `/workshop`。
     #[test]
     fn containment_is_component_based_on_unix() {
         assert!(path_is_within(

@@ -1,17 +1,16 @@
-//! `working_directory`: resolve and inspect a directory.
+//! `working_directory`：解析并查看一个目录。
 //!
-//! [`ToolContext::cwd`] is fixed when the turn starts, so this tool cannot and
-//! does not change it. It only resolves the requested path against that cwd and
-//! reports the absolute directory plus how many entries it holds; other tools
-//! keep resolving relative paths against the unchanged session cwd for the rest
-//! of the turn.
+//! [ToolContext::cwd] 在 turn 开始时固定，本工具改不了也不去改：它只按该 cwd
+//! 解析请求路径，返回绝对路径与条目数。其它工具在整个 turn 内继续用不变的
+//! 会话 cwd 解析相对路径。
+//! 关键不变量：本工具无副作用，不改变任何全局工作目录。
 
 use serde_json::{json, Value};
 use tokio::fs;
 
 use drust_tools::{Result, Tool, ToolContext, ToolError, ToolOutcome};
 
-/// Resolve a directory and report its absolute path and entry count.
+/// 解析目录并报告其绝对路径与条目数的工具。
 pub struct WorkingDirectory;
 
 #[async_trait::async_trait]
@@ -46,7 +45,7 @@ impl Tool for WorkingDirectory {
             Some(Value::String(path)) => Some(path.as_str()),
             Some(_) => return Err(ToolError::InvalidArgs("path must be a string".into())),
         };
-        // The session cwd is the default and stays untouched either way.
+        // 缺省用会话 cwd；无论走哪条分支都不会改动会话 cwd。
         let path = match raw {
             Some(raw) => ctx.resolve(raw),
             None => ctx.cwd().to_path_buf(),
@@ -88,12 +87,14 @@ mod tests {
     use super::*;
     use drust_tools::Registry;
 
+    // 通过完整注册表调用，顺带验证工具名与注册路径。
     fn registry() -> Registry {
         let mut registry = Registry::new();
         crate::register_builtin(&mut registry).unwrap();
         registry
     }
 
+    // 相对路径按会话 cwd 解析，且调用后 cwd 不变。
     #[tokio::test]
     async fn resolves_a_relative_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -111,10 +112,11 @@ mod tests {
             out.content,
             format!("working directory: {}\nentries: 1", expected.display())
         );
-        // The call must not move the context other tools resolve against.
+        // 调用不得移动其它工具解析路径所依赖的上下文。
         assert_eq!(ctx.cwd(), dir.path());
     }
 
+    // 绝对路径原样使用。
     #[tokio::test]
     async fn accepts_an_absolute_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -136,6 +138,7 @@ mod tests {
         );
     }
 
+    // 不给 path 时默认查看会话 cwd。
     #[tokio::test]
     async fn defaults_to_the_session_cwd() {
         let dir = tempfile::tempdir().unwrap();
@@ -156,6 +159,7 @@ mod tests {
         );
     }
 
+    // 不存在的目录映射为 NotFound 而不是 Io。
     #[tokio::test]
     async fn missing_directory_is_a_not_found_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -169,6 +173,7 @@ mod tests {
         assert!(matches!(out, Err(ToolError::NotFound(_))));
     }
 
+    // 普通文件不是目录，应报参数错误。
     #[tokio::test]
     async fn a_file_is_not_a_directory() {
         let dir = tempfile::tempdir().unwrap();

@@ -1,12 +1,9 @@
-//! Windows backend for the `drust-sandbox` seam.
+//! `drust-sandbox` seam 的 Windows 后端。
 //!
-//! Commands run under a restricted token
-//! (`DISABLE_MAX_PRIVILEGE | LUA_TOKEN | WRITE_RESTRICTED`), inside a job object
-//! configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and with write access
-//! narrowed by ACL entries granted to a synthetic workspace SID.
-//!
-//! Every setup failure is reported as a `SandboxError`: the runner never
-//! silently degrades to an unrestricted spawn.
+//! 命令在受限令牌下运行（`DISABLE_MAX_PRIVILEGE | LUA_TOKEN | WRITE_RESTRICTED`），
+//! 被放进配置了 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的 job object，写权限由授予
+//! 合成工作区 SID 的 ACL 条目收窄；任何装配失败都返回 `SandboxError`，
+//! runner 绝不静默降级为无限制启动进程。
 
 use std::path::Path;
 
@@ -17,7 +14,7 @@ use drust_sandbox::{
 #[cfg(windows)]
 mod win;
 
-/// Sandbox backed by Windows restricted tokens, ACL grants and a job object.
+/// 以 Windows 受限令牌、ACL 授予和 job object 为后端的沙箱。
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub struct WindowsSandbox {
@@ -26,10 +23,14 @@ pub struct WindowsSandbox {
 
 #[cfg(windows)]
 impl WindowsSandbox {
-    /// Create a sandbox for `mode`.
+    /// 为 `mode` 创建沙箱。
     ///
-    /// A `WorkspaceWrite` root is canonicalized once here so the path policy and
-    /// the synthetic write SID always refer to the same directory.
+    /// `WorkspaceWrite` 的根在这里一次性规范化，保证路径策略与合成写 SID 始终指向
+    /// 同一个目录。
+    ///
+    /// # Errors
+    ///
+    /// 工作区根无法规范化时返回 [`SandboxError::Io`]。
     pub fn new(mode: SandboxMode) -> Result<Self, SandboxError> {
         let mode = match mode {
             SandboxMode::WorkspaceWrite { root } => SandboxMode::WorkspaceWrite {
@@ -45,7 +46,7 @@ impl WindowsSandbox {
 
 #[cfg(not(windows))]
 impl WindowsSandbox {
-    /// Non-Windows stub: the Windows backend cannot be constructed.
+    /// 非 Windows 占位实现：Windows 后端无法构造。
     pub fn new(mode: SandboxMode) -> Result<Self, SandboxError> {
         let _ = mode;
         Err(SandboxError::Unsupported(
@@ -82,6 +83,7 @@ impl Sandbox for WindowsSandbox {
 }
 
 #[cfg(test)]
+// 集成级测试：真正启动 cmd/ping，只在 Windows 上有意义。
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
@@ -126,6 +128,7 @@ mod tests {
         CommandSpec::new("cmd", cwd).args(["/d", "/s", "/c", "echo hi"])
     }
 
+    // 名字与模式如实报告给 seam 的调用方。
     #[test]
     fn exposes_its_name_and_mode() {
         let sandbox = WindowsSandbox::new(SandboxMode::ReadOnly).expect("create sandbox");
@@ -133,6 +136,7 @@ mod tests {
         assert_eq!(sandbox.mode(), SandboxMode::ReadOnly);
     }
 
+    // 构造时把工作区根规范化成真实路径。
     #[test]
     fn canonicalizes_the_workspace_root() {
         let dir = TestDir::new("canonical");
@@ -151,6 +155,7 @@ mod tests {
         }
     }
 
+    // 根不存在时构造失败（fail-closed）。
     #[test]
     fn rejects_a_missing_workspace_root() {
         let dir = TestDir::new("missing-root");
@@ -160,6 +165,7 @@ mod tests {
         assert!(matches!(error, SandboxError::Io(_)), "error: {error}");
     }
 
+    // ReadOnly：读与执行检查放行，写拒绝。
     #[test]
     fn read_only_policy_denies_writes() {
         let dir = TestDir::new("policy-read-only");
@@ -188,6 +194,7 @@ mod tests {
         );
     }
 
+    // WorkspaceWrite：根内可写、根外写被拒、读不受限、不存在的路径不可写。
     #[test]
     fn workspace_write_policy_bounds_writes_to_the_root() {
         let dir = TestDir::new("policy-workspace");
@@ -233,6 +240,7 @@ mod tests {
         );
     }
 
+    // danger-full-access 的路径检查放行一切。
     #[test]
     fn danger_full_access_policy_allows_everything() {
         let dir = TestDir::new("policy-danger");
@@ -245,6 +253,7 @@ mod tests {
         }
     }
 
+    // danger-full-access 直接走无隔离实现，命令可正常执行。
     #[test]
     fn danger_full_access_runs_commands_directly() {
         let dir = TestDir::new("danger-run");
@@ -256,6 +265,7 @@ mod tests {
         assert!(output.stderr.is_empty(), "stderr: {:?}", output.stderr);
     }
 
+    // danger-full-access 同样执行超时并杀死进程。
     #[test]
     fn danger_full_access_enforces_timeouts() {
         let dir = TestDir::new("danger-timeout");
@@ -274,6 +284,7 @@ mod tests {
         );
     }
 
+    // ReadOnly 下命令能在受限令牌里正常跑完。
     #[test]
     fn read_only_runs_commands_under_a_restricted_token() {
         let dir = TestDir::new("read-only-run");
@@ -284,6 +295,7 @@ mod tests {
         assert!(output.stdout.contains("hi"), "stdout: {:?}", output.stdout);
     }
 
+    // ReadOnly 下工作目录内的写也被拒绝。
     #[test]
     fn read_only_denies_writes_inside_the_working_directory() {
         let dir = TestDir::new("read-only-write");
@@ -298,6 +310,7 @@ mod tests {
         assert_ne!(output.status, Some(0), "stdout: {:?}", output.stdout);
     }
 
+    // WorkspaceWrite 下根内可以创建文件。
     #[test]
     fn workspace_write_can_create_files_inside_the_root() {
         let dir = TestDir::new("workspace-write");
@@ -313,6 +326,7 @@ mod tests {
         assert!(contents.contains("marker"), "contents: {contents:?}");
     }
 
+    // WorkspaceWrite 下越出根的写被 ACL 拒绝。
     #[test]
     fn workspace_write_denies_writes_outside_the_root() {
         let dir = TestDir::new("workspace-outside");
@@ -330,6 +344,7 @@ mod tests {
         assert_ne!(output.status, Some(0), "stdout: {:?}", output.stdout);
     }
 
+    // 超时通过终止 job object 杀死整棵进程树。
     #[test]
     fn workspace_write_timeout_kills_the_process_tree() {
         let dir = TestDir::new("workspace-timeout");

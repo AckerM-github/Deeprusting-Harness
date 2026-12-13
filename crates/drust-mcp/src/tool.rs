@@ -1,4 +1,8 @@
-//! Adapter that exposes one MCP tool as a [`drust_tools::Tool`].
+//! 把一个 MCP 工具适配成 [`drust_tools::Tool`]。
+//!
+//! 本文件只做名称清洗、描述截断与结果内容转换，不负责 server 生命周期；
+//! 关键不变量：注册表名恒带 `mcp__` 前缀且长度不超过 `MAX_TOOL_NAME_LEN`，
+//! 真正的上游工具名单独保存，调用时原样回传。
 
 use std::sync::Arc;
 
@@ -10,20 +14,20 @@ use crate::client::McpClient;
 use crate::error::McpError;
 use crate::protocol::McpTool;
 
-/// Longest tool name the registry accepts.
+/// 注册表接受的工具名最大字节数。
 pub const MAX_TOOL_NAME_LEN: usize = 64;
 
-/// Longest description forwarded to the model.
+/// 转发给模型的描述最大字符数。
 pub const MAX_DESCRIPTION_CHARS: usize = 1024;
 
-/// Prefix every adapted tool name carries.
+/// 每个适配后工具名共有的前缀。
 const NAME_PREFIX: &str = "mcp__";
 
-/// Build the registry name for `tool` on `server`.
+/// 为 `server` 上的 `tool` 生成注册表名。
 ///
-/// Characters a tool name may not contain become `_`, and the result is cut to
-/// [`MAX_TOOL_NAME_LEN`] bytes. Because the sanitized parts are ASCII the cut
-/// never splits a character.
+/// 不允许出现在工具名里的字符替换成 `_`，结果按
+/// [`MAX_TOOL_NAME_LEN`] 字节截断；因为清洗后的部分都是 ASCII，
+/// 截断不会切开多字节字符。
 pub fn tool_name(server: &str, tool: &str) -> String {
     let mut name = String::with_capacity(NAME_PREFIX.len() + server.len() + tool.len() + 2);
     name.push_str(NAME_PREFIX);
@@ -34,7 +38,7 @@ pub fn tool_name(server: &str, tool: &str) -> String {
     name
 }
 
-/// Append `component` with every character outside `[A-Za-z0-9_-]` replaced.
+/// 追加 `component`，把 `[A-Za-z0-9_-]` 之外的每个字符替换成 `_`。
 fn push_sanitized(output: &mut String, component: &str) {
     for character in component.chars() {
         if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
@@ -45,7 +49,7 @@ fn push_sanitized(output: &mut String, component: &str) {
     }
 }
 
-/// Keep the first [`MAX_DESCRIPTION_CHARS`] characters of a description.
+/// 只保留描述的前 [`MAX_DESCRIPTION_CHARS`] 个字符。
 fn truncate_description(description: &str) -> &str {
     match description.char_indices().nth(MAX_DESCRIPTION_CHARS) {
         Some((index, _)) => &description[..index],
@@ -53,7 +57,7 @@ fn truncate_description(description: &str) -> &str {
     }
 }
 
-/// One MCP tool presented through the local [`Tool`] interface.
+/// 以本地 [`Tool`] 接口呈现的一个 MCP 工具。
 pub struct McpToolAdapter {
     client: Arc<McpClient>,
     upstream_name: String,
@@ -63,7 +67,7 @@ pub struct McpToolAdapter {
 }
 
 impl McpToolAdapter {
-    /// Adapt `tool` from the server behind `client`.
+    /// 把 `client` 背后 server 上的 `tool` 适配成本地工具。
     pub fn new(client: Arc<McpClient>, tool: &McpTool) -> Self {
         Self {
             name: tool_name(client.server(), &tool.name),

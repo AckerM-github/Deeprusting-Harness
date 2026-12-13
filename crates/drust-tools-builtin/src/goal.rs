@@ -1,17 +1,17 @@
-//! `goal`: declare the session goal the agent loop maintains.
+//! `goal`：声明 agent loop 维护的会话目标。
 //!
-//! The tool never reads or writes goal state: resolving `set`/`pause`/`resume`/
-//! `clear` needs the current session goal, which only the loop holds. So `call`
-//! always fails; the loop is expected to intercept this tool by name.
+//! 工具从不读写 goal 状态：解析 `set`/`pause`/`resume`/`clear` 需要当前目标，
+//! 而目标只存在 loop 里。因此 `call` 永远失败，loop 必须按工具名拦截它。
+//! 关键不变量：工具只声明参数形状，不落任何状态。
 
 use serde_json::{json, Value};
 
 use drust_tools::{Result, Tool, ToolContext, ToolError, ToolOutcome};
 
-/// Action names the loop understands.
+/// loop 能理解的动作名；与 schema 的 `enum` 同源。
 const ACTIONS: [&str; 4] = ["set", "pause", "resume", "clear"];
 
-/// Declare a goal for the session.
+/// 声明/暂停/恢复/清除会话目标的工具（实际由 loop 处理）。
 pub struct Goal;
 
 #[async_trait::async_trait]
@@ -49,10 +49,12 @@ impl Tool for Goal {
     }
 
     fn parallel_safe(&self) -> bool {
+        // 目标状态是单值，并发修改没有意义且不可判定顺序。
         false
     }
 
     async fn call(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolOutcome> {
+        // 防御性失败：执行到这里说明 loop 没有按名字拦截，属于接线错误。
         Err(ToolError::InvalidArgs(
             "the goal tool is resolved by the agent loop, not executed as a tool".to_string(),
         ))
@@ -63,6 +65,7 @@ impl Tool for Goal {
 mod tests {
     use super::*;
 
+    // schema 只要求 action，并封闭对象、限定各字段范围。
     #[test]
     fn the_schema_requires_an_action_and_closes_the_object() {
         let schema = Goal.schema();
@@ -76,6 +79,7 @@ mod tests {
         assert_eq!(schema["properties"]["max_rounds"]["maximum"], json!(32));
     }
 
+    // 直接调用必须失败，证明状态只能由 loop 维护。
     #[tokio::test]
     async fn the_loop_resolves_this_tool_not_a_call() {
         let out = Goal

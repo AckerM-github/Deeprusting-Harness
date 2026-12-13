@@ -1,5 +1,7 @@
-//! Progress bus tests: every running child relays its live progress into one
-//! session-wide channel, and `list_agents` reports how much was published.
+//! 进度总线的集成测试：每个运行中的子代理把实时进度转发进同一条会话级通道，
+//! `list_agents` 报告已发布的事件数。
+//!
+//! 总线是给前端「订阅一次看全部子代理」用的，测试同时验证无人订阅时计数为 0。
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -15,7 +17,7 @@ use drust_session::{FinishReason, Origin, RunStatus, SessionHeader, SessionWrite
 use drust_team::{AgentProgress, ParentInfo, SubagentHost, SubagentSpec, TeamRuntime, ToolKind};
 use drust_tools::{Registry, Result as ToolResult, Tool, ToolContext, ToolOutcome};
 
-/// A provider that hands out pre-written replies in order, after a delay.
+/// 延迟后按顺序发放预写回复的 provider。
 struct Scripted {
     replies: Mutex<VecDeque<ModelReply>>,
     delay: Duration,
@@ -85,7 +87,7 @@ fn tool_reply(name: &str, arguments: Value) -> ModelReply {
     }
 }
 
-/// A tool that stays busy long enough for the bus to carry its start.
+/// 会忙足够久、让总线有时间送出开始事件的工具。
 struct Sleepy;
 
 #[async_trait]
@@ -154,6 +156,7 @@ async fn list_agents_text(runtime: &Arc<TeamRuntime>, dir: &Path) -> String {
         .content
 }
 
+/// 子代理运行期间总线就能看到工具开始事件，也能看到最终终态事件。
 #[tokio::test]
 async fn the_bus_sees_a_tool_started_while_the_child_runs() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -197,8 +200,8 @@ async fn the_bus_sees_a_tool_started_while_the_child_runs() {
     assert_eq!(tool, "sleepy");
     assert!(!call.as_str().is_empty());
 
-    // The child is still busy with the sleepy tool: activity is observable
-    // before the terminal task.state exists, which is the point of the bus.
+    // 子代理还在跑 sleepy 工具：活动在终态 task.state 出现之前就可观测，
+    // 这正是总线的意义。
     let running = runtime.list();
     assert_eq!(running[0].status, RunStatus::Running);
     assert!(
@@ -220,8 +223,7 @@ async fn the_bus_sees_a_tool_started_while_the_child_runs() {
     assert_eq!(handles[0].status, RunStatus::Completed);
     assert_eq!(handles[0].tool_calls, 1);
 
-    // The terminal event is relayed too, so a bus listener sees the whole
-    // lifecycle and not only the tool call.
+    // 终态事件也会转发，因此总线监听者能看到完整生命周期，而不只是工具调用。
     let deadline = Instant::now() + Duration::from_secs(1);
     let mut finished = None;
     loop {
@@ -244,6 +246,7 @@ async fn the_bus_sees_a_tool_started_while_the_child_runs() {
     );
 }
 
+/// 没有总线（没人订阅）时发布计数为 0，list_agents 也这么报。
 #[tokio::test]
 async fn a_runtime_without_a_bus_reports_zero_published_events() {
     let dir = tempfile::tempdir().expect("tempdir");

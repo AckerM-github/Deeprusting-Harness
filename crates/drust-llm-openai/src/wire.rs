@@ -1,14 +1,17 @@
-//! Request-body construction: [`drust_llm::ModelRequest`] -> JSON.
+//! 请求体构造：把 [`drust_llm::ModelRequest`] 映射成 JSON。
+//!
+//! 纯函数、无副作用，因此可以在测试里断言精确的线上形状；不负责发送或解析响应。
 
 use drust_core::{Message, MessageSource, Part, Role};
 use drust_llm::{ModelRequest, ToolSpec};
 use serde_json::{json, Map, Value};
 
-/// Build the JSON body of a chat-completions request.
+/// 构造 chat-completions 请求的 JSON 体。
 ///
-/// Pure and side-effect free so the exact wire shape can be asserted in tests.
+/// 纯函数、无副作用，因此可以在测试里断言精确的线上形状。
 pub fn build_body(request: &ModelRequest, stream: bool) -> Value {
     let mut messages: Vec<Value> = Vec::with_capacity(request.messages.len() + 1);
+    // 系统提示是聊天协议里的一条 system 消息；空白系统提示不发送。
     if let Some(system) = request.system.as_deref() {
         let system = system.trim();
         if !system.is_empty() {
@@ -23,6 +26,7 @@ pub fn build_body(request: &ModelRequest, stream: bool) -> Value {
     body.insert("model".into(), Value::String(request.model.clone()));
     body.insert("messages".into(), Value::Array(messages));
     body.insert("stream".into(), Value::Bool(stream));
+    // 流式请求要求最后一块带上 usage，否则拿不到 token 账目。
     if stream {
         body.insert("stream_options".into(), json!({ "include_usage": true }));
     }
@@ -32,6 +36,7 @@ pub fn build_body(request: &ModelRequest, stream: bool) -> Value {
         body.insert("tool_choice".into(), Value::String("auto".into()));
     }
     if let Some(temperature) = request.temperature {
+        // 用 from_f64 过滤 NaN/Infinity：JSON 无法表示它们，直接省略比写坏请求安全。
         if let Some(number) = serde_json::Number::from_f64(f64::from(temperature)) {
             body.insert("temperature".into(), Value::Number(number));
         }
@@ -42,7 +47,7 @@ pub fn build_body(request: &ModelRequest, stream: bool) -> Value {
     Value::Object(body)
 }
 
-/// Map one native tool definition onto the OpenAI tool shape.
+/// 把一条原生工具定义映射成 OpenAI 的 tool 形状。
 fn map_tool(tool: &ToolSpec) -> Value {
     let mut function = Map::new();
     function.insert("name".into(), Value::String(tool.name.clone()));
@@ -54,9 +59,9 @@ fn map_tool(tool: &ToolSpec) -> Value {
     json!({ "type": "function", "function": Value::Object(function) })
 }
 
-/// Map one native message onto the OpenAI message shape.
+/// 把一条原生消息映射成 OpenAI 的 message 形状。
 ///
-/// Reasoning parts are never sent back: they are a local transcript artifact.
+/// 推理部分永不回传：它只是本地对话记录的副产物。
 pub fn map_message(message: &Message) -> Value {
     let mut object = Map::new();
     object.insert(
@@ -66,6 +71,7 @@ pub fn map_message(message: &Message) -> Value {
 
     match message.role {
         Role::Assistant => {
+            // 空的 assistant 内容不写 content 字段，避免某些网关把空串当错误。
             let text = join_text(message);
             if !text.is_empty() {
                 object.insert("content".into(), Value::String(text));
@@ -95,6 +101,7 @@ pub fn map_message(message: &Message) -> Value {
                 object.insert("tool_calls".into(), Value::Array(calls));
             }
         }
+        // 工具结果必须带 tool_call_id；旧消息可能只在 source 里存了 call_id。
         Role::Tool => {
             let call_id = message
                 .tool_call_id
@@ -115,7 +122,7 @@ pub fn map_message(message: &Message) -> Value {
     Value::Object(object)
 }
 
-/// Text parts joined with newlines; images and reasoning are dropped.
+/// 文本部分用换行拼接；图片与推理被丢弃。
 fn join_text(message: &Message) -> String {
     let mut texts: Vec<&str> = Vec::new();
     for part in &message.content {
@@ -161,6 +168,7 @@ mod tests {
         )
     }
 
+    // assistant 的推理不回传，文本与 tool_calls 按 OpenAI 形状发出。
     #[test]
     fn assistant_tool_call_is_sent_without_reasoning() {
         let body = build_body(&request(vec![assistant_with_tool_call()]), true);
@@ -187,6 +195,7 @@ mod tests {
         assert_eq!(body["stream_options"]["include_usage"], true);
     }
 
+    // tool 结果消息携带 tool_call_id 与文本内容。
     #[test]
     fn tool_result_message_carries_tool_call_id() {
         let message = Message::tool_result("call_0123456789abcdef", "42", false, 1_700_000_000_001);
@@ -198,6 +207,7 @@ mod tests {
         assert!(mapped.get("tool_calls").is_none());
     }
 
+    // 工具与采样参数都可选；缺省时对应字段不出现。
     #[test]
     fn tools_and_sampling_options_are_optional() {
         let mut request = request(Vec::new());

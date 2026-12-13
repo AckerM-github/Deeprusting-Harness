@@ -1,27 +1,27 @@
 use thiserror::Error;
 
-/// Errors raised by core value validation.
+/// 核心值校验失败时返回的错误。
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CoreError {
-    /// An id did not match the grammar of its kind.
+    /// ID 不符合其所属类型的文法。
     #[error("invalid {kind} id {value}: {reason}")]
     InvalidId {
-        /// Which id family failed (session/run/turn/step/call/message/trace).
+        /// 失败的 ID 家族（session/run/turn/step/call/message/trace）。
         kind: &'static str,
-        /// The offending input, truncated for readability.
+        /// 出错的原始输入，为可读性做了截断。
         value: String,
-        /// Why it was rejected.
+        /// 被拒绝的原因。
         reason: &'static str,
     },
-    /// A message violated a role/part constraint.
+    /// 消息违反了 role/part 约束。
     #[error("invalid message {id}: {reason}")]
     InvalidMessage {
-        /// Id of the offending message.
+        /// 出错消息的 ID。
         id: String,
-        /// What rule was broken.
+        /// 被破坏的规则说明。
         reason: String,
     },
 }
 
-/// Convenience alias for core results.
+/// 核心库结果的便捷别名。
 pub type Result<T> = std::result::Result<T, CoreError>;

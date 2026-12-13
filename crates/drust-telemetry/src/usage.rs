@@ -1,4 +1,4 @@
-//! Per-call usage records, stored apart from both sessions and traces.
+//! 逐调用的 usage 记录：与会话正文、运行 trace 分开存放的独立追加账本。
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -8,47 +8,46 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 
-/// One billed model call.
+/// 一次计费的模型调用。
 ///
-/// Usage lives in its own append-only file because it is aggregated and
-/// reported independently of both session content and run traces.
+/// usage 单独放一个只追加的文件：它按运行聚合与出账，既不属于会话正文，也不属于
+/// 运行 trace。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageRecord {
-    /// Run that incurred the usage.
+    /// 产生该笔用量的运行 id。
     pub run_id: String,
-    /// Session that incurred the usage.
+    /// 产生该笔用量的会话 id。
     pub session_id: String,
-    /// Unix timestamp in milliseconds.
+    /// Unix 毫秒时间戳。
     pub ts: i64,
-    /// Provider id.
+    /// provider id。
     pub provider: String,
-    /// Model id.
+    /// model id。
     pub model: String,
-    /// Prompt tokens billed.
+    /// 计费的 prompt token 数。
     pub input_tokens: u64,
-    /// Completion tokens billed.
+    /// 计费的 completion token 数。
     pub output_tokens: u64,
-    /// Estimated cost in US dollars.
+    /// 估算成本，单位美元。
     pub cost_usd: f64,
-    /// Whether this run was priced against a price table.
+    /// 本次运行是否按价目表计过价。
     ///
-    /// `false` means the price is unknown, so `cost_usd == 0.0` reads as
-    /// "not billed yet" rather than "free". Ledgers written before this field
-    /// existed deserialize with the default `false`.
+    /// `false` 表示价格未知，因此 `cost_usd == 0.0` 应理解为“尚未出账”而不是“免费”。
+    /// 该字段出现之前写下的账本会以默认值 `false` 反序列化。
     #[serde(default)]
     pub priced: bool,
-    /// Session id of the parent run when this run is a subagent.
+    /// 当本次运行由子 agent 发起时，记录其父运行的 session id。
     ///
-    /// Teams roll their consumption up under the parent session while the
-    /// subagent still has its own `session_id`. Absent for top-level runs.
+    /// 团队把子 agent 的消耗归总到父会话下，而子 agent 仍保留自己的 `session_id`。
+    /// 顶层运行没有该字段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
 }
 
-/// Append one usage record to `<dir>/usage.jsonl`.
+/// 向 `<dir>/usage.jsonl` 追加一条 usage 记录。
 ///
-/// The directory and file are created when missing. The line is flushed and
-/// synced before returning, so a crash after the call cannot lose it.
+/// 目录或文件缺失时自动创建；返回前已 flush 并 sync_data，因此调用返回后即使崩溃也
+/// 不会丢这条记录。写入是纯追加，不会改写或截断既有账本。
 pub fn append_usage(dir: &Path, record: &UsageRecord) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let path = dir.join("usage.jsonl");
@@ -62,6 +61,9 @@ pub fn append_usage(dir: &Path, record: &UsageRecord) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    //! usage 账本追加写入与记录序列化的测试。
+    //!
+    //! 覆盖：每行一条记录、缺失目录自动创建、JSON 往返、旧账本缺字段时的默认值。
     use super::*;
 
     fn record(ts: i64, cost_usd: f64) -> UsageRecord {
@@ -87,6 +89,7 @@ mod tests {
             .collect()
     }
 
+    // ---- 每行一条记录与落盘语义 ----
     #[test]
     fn append_writes_one_line_per_record() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -113,6 +116,7 @@ mod tests {
         assert_eq!(read_records(&nested.join("usage.jsonl")).len(), 1);
     }
 
+    // ---- JSON 往返与旧账本兼容 ----
     #[test]
     fn record_round_trips_through_value() {
         let original = record(1_700_000_000_000, 0.123_456_789);

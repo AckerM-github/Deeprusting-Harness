@@ -1,36 +1,36 @@
-/* DeepRusting — base layer: geometry, type, reset, scrollbar, focus.
- * Colours live in tokens.css only. The shell is a 12px rounded surface that
- * floats on a transparent window; in a plain browser (file:// mock) the page
- * paints its own ground so the corners do not fall through to white. */
+/* DeepRusting — 基础层：几何、字号、重置、滚动条、焦点。
+ * 颜色只来自 tokens.css。外壳是一块 12px 圆角面，浮在透明窗口上；
+ * 纯浏览器（file:// mock）里页面自己铺底色，避免圆角外漏出白色。 */
 
 :root {
-  /* Inter for latin (bundled, see fonts.css), Noto Sans SC for CJK (system).
-   * Putting Noto before YaHei matters: YaHei's latin is what made the UI look
-   * inconsistent, because it won for BOTH scripts and has clumsy numerals. */
+  /* 拉丁用 Inter（随包分发，见 fonts.css），中文用 Noto Sans SC（系统字体）。
+   * 把 Noto 放在雅黑之前很关键：雅黑的拉丁字形会让界面显得不统一，
+   * 因为它同时赢下中英两种文字，数字也笨重。 */
   --dr-font-text: "Inter Variable", Inter, "Noto Sans SC", "Source Han Sans SC",
     "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
   --dr-font-mono: "JetBrains Mono Variable", "JetBrains Mono", "Cascadia Code",
     "Cascadia Mono", Consolas, "Noto Sans SC", ui-monospace, monospace;
 
-  /* one type ladder — every px size in app.css comes from here */
-  --dr-fs-micro: 9.5px; /* badges, kbd, code language */
-  --dr-fs-xs: 10.5px; /* uppercase labels, chips, status bar */
-  --dr-fs-sm: 11.5px; /* meta, tool names, hints */
-  --dr-fs-md: 12.5px; /* secondary prose, settings labels */
-  --dr-fs-base: 13px; /* body, markdown, assistant text */
-  --dr-fs-lg: 14px; /* dialog values, markdown h3 */
-  --dr-fs-title: 15.5px; /* page title, markdown h2 */
-  --dr-fs-display: 19px; /* hero, markdown h1 */
-  --dr-ws-caps: 0.14em; /* uppercase micro labels only */
-  --dr-ws-tight: -0.008em; /* large headings */
+  /* 唯一字号阶梯：app.css 里的 px 字号全部来自这里 */
+  --dr-fs-micro: 9.5px; /* 徽标、kbd、代码语言标签 */
+  --dr-fs-xs: 10.5px; /* 大写小标签、chip、状态栏 */
+  --dr-fs-sm: 11.5px; /* 元信息、工具名、提示 */
+  --dr-fs-md: 12.5px; /* 次要正文、设置项标签 */
+  --dr-fs-base: 13px; /* 正文、Markdown、助手文本 */
+  --dr-fs-lg: 14px; /* 弹窗取值、Markdown h3 */
+  --dr-fs-title: 15.5px; /* 页面标题、Markdown h2 */
+  --dr-fs-display: 19px; /* 首屏、Markdown h1 */
+  --dr-ws-caps: 0.14em; /* 仅大写小标签 */
+  --dr-ws-tight: -0.008em; /* 大标题 */
 
-  /* shell geometry */
+  /* 外壳几何：侧栏宽、内容列宽、上下条高、外壳圆角 */
   --dr-sidebar-w: 204px;
   --dr-content-w: 820px;
   --dr-topbar-h: 48px;
   --dr-statusbar-h: 30px;
   --dr-shell-radius: 12px;
 
+  /* 圆角阶梯：4 → 999px，组件只从这里取值 */
   --dr-radius-xs: 4px;
   --dr-radius-sm: 6px;
   --dr-radius-md: 8px;
@@ -38,18 +38,19 @@
   --dr-radius-xl: 12px;
   --dr-radius-full: 999px;
 
+  /* 动效：统一缓动曲线 + 两个时长，全站节奏一致 */
   --dr-ease: cubic-bezier(0.4, 0, 0.2, 1);
   --dr-dur-fast: 90ms;
   --dr-dur: 150ms;
 
-  /* elevation: one soft step, derived from ink so it follows the theme */
+  /* 阴影只有一档柔和展开，颜色取自 ink，因此会跟随主题 */
   --dr-shadow-soft: 0 1px 2px var(--dr-glow);
   --dr-shadow-card: 0 1px 2px var(--dr-glow), 0 8px 24px -16px var(--dr-glow);
   --dr-shadow-pop: 0 18px 48px -18px rgba(0, 0, 0, 0.5), 0 2px 8px -4px rgba(0, 0, 0, 0.35);
 
   --dr-focus-ring: var(--dr-accent);
 
-  /* syntax roles (see tokens.css) */
+  /* Shiki 代码高亮的语义角色（具体色值见 tokens.css） */
   --shiki-token-constant: var(--dr-syn-number);
   --shiki-token-string: var(--dr-syn-string);
   --shiki-token-comment: var(--dr-syn-comment);
@@ -61,6 +62,7 @@
   --shiki-token-link: var(--dr-info);
 }
 
+/* 根节点占满窗口；透明窗口下只有普通浏览器才铺页面底色 */
 #root {
   height: 100%;
 }
@@ -85,7 +87,7 @@ body {
   letter-spacing: 0.004em;
   font-feature-settings: "cv05" 1;
   font-optical-sizing: auto;
-  /* UI is full of counters, durations and token counts: keep digits aligned */
+  /* 界面里全是计数、耗时和 token 数：等宽数字保证纵向对齐 */
   font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -96,6 +98,7 @@ body {
   user-select: none;
 }
 
+/* 允许选字的区域：输入、正文、代码；body 已把其余 UI 文本设为不可选 */
 input,
 textarea,
 .md,
@@ -107,6 +110,7 @@ dialog {
   user-select: text;
 }
 
+/* 重置：标题/段落去默认外边距，列表去符号，表单控件继承字体 */
 h1,
 h2,
 h3,
@@ -181,7 +185,7 @@ samp {
   background: var(--dr-selection);
 }
 
-/* inline icon sizing helper: the sprite lives in index.html */
+/* 行内图标尺寸助手；SVG sprite 定义在 index.html */
 .icon {
   width: 16px;
   height: 16px;
@@ -216,7 +220,8 @@ samp {
   display: none !important;
 }
 
-/* -------------------------------------------------------------- focus -- */
+/* -------------------------------------------------------------- 焦点 -- */
+/* 键盘 Tab 焦点用 2px 外环；鼠标点击不触发（:focus-visible） */
 
 :focus {
   outline: none;
@@ -227,7 +232,8 @@ samp {
   box-shadow: 0 0 0 1px var(--dr-bg), 0 0 0 2px var(--dr-accent-ring);
 }
 
-/* ---------------------------------------------------------- scrollbar -- */
+/* ---------------------------------------------------------- 滚动条 -- */
+/* 细滚动条：8px、圆角，轨道透明，thumb 用半透明 ink */
 
 * {
   scrollbar-width: thin;
@@ -257,7 +263,8 @@ samp {
   background-clip: content-box;
 }
 
-/* ----------------------------------------------------- reduced motion -- */
+/* ----------------------------------------------------- 减少动效 -- */
+/* 系统偏好 reduce 时把动画/过渡压到近乎瞬时 */
 
 @media (prefers-reduced-motion: reduce) {
   *,

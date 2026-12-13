@@ -17,9 +17,8 @@
 //!
 //! 本 crate 只负责写入这两类旁路文件，不依赖 provider、工具或异步运行时。
 //!
-//! The usage ledger written by [`append_usage`] is the billing source of
-//! truth. [`summarize`] only reads that ledger (a pure projection of it) and
-//! never writes to it or creates any file.
+//! [`append_usage`] 写出的 usage 账本是计费的事实来源；[`summarize`] 只读取该账本
+//!（纯投影），既不写入也不创建任何文件。
 
 mod error;
 mod hash;

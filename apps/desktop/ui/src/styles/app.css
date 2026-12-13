@@ -1,10 +1,11 @@
 
-/* DeepRusting — app layer.
- * One visual language: near-black ground, hairline borders, 8/10/12px radii,
- * a single inverted-ink accent, uppercase 10px labels. Dark is the default;
- * light theme flips through tokens.css only. */
+/* DeepRusting — 应用层样式。
+ * 视觉语言：近黑底、发丝级边框、8/10/12px 圆角、唯一的反色强调、10px 大写小标签。
+ * 主题只经过 tokens.css 的变量（浅色为基准，深色由 body[data-ds-dark-theme] 镜像覆盖）。
+ * 下文按「外壳 → 侧栏 → 正文 → 输入区 → 浮层 → 适配」分节，与组件文件大致对应。 */
 
-/* ------------------------------------------------------------- shell -- */
+/* ------------------------------------------------------------- 外壳 -- */
+/* 应用外壳网格：左栏 + 主区；折叠侧栏与窗口最大化时改圆角/阴影。 */
 
 .app {
   --sb-w: var(--dr-sidebar-w);
@@ -29,7 +30,8 @@ html.window-maximized .app {
   border-color: transparent;
 }
 
-/* ----------------------------------------------------------- sidebar -- */
+/* ----------------------------------------------------------- 侧栏 -- */
+/* 侧栏头部：工作区名、图标按钮、收起与新建会话入口。 */
 
 .sidebar {
   display: flex;
@@ -121,7 +123,8 @@ html.window-maximized .app {
   background: var(--dr-active);
 }
 
-/* ------------------------------------------------------- session list -- */
+/* ------------------------------------------------------- 会话列表 -- */
+/* 侧栏滚动区：搜索框、分组标签、会话行（选中/悬停）与列表底部操作。 */
 
 .session-scroll {
   flex: 1;
@@ -345,7 +348,8 @@ html.window-maximized .app {
   background: var(--dr-success);
 }
 
-/* -------------------------------------------------------- search hits -- */
+/* -------------------------------------------------------- 搜索命中 -- */
+/* 全文搜索结果：命中行、角色标签、片段高亮与空态。 */
 
 .search-results {
   display: flex;
@@ -418,7 +422,8 @@ html.window-maximized .app {
   color: var(--dr-muted);
 }
 
-/* ------------------------------------------------------------ topbar -- */
+/* ------------------------------------------------------------ 顶栏 -- */
+/* 主区顶栏：展开侧栏、品牌区与右侧操作按钮。 */
 
 .main {
   display: flex;
@@ -616,7 +621,8 @@ html.window-maximized .app {
   color: #fff;
 }
 
-/* --------------------------------------------------------- page head -- */
+/* --------------------------------------------------------- 页头 -- */
+/* 会话页头：标题、元信息（cwd/引擎等）与右侧操作。 */
 
 .view {
   display: flex;
@@ -717,7 +723,8 @@ html.window-maximized .app {
   color: var(--dr-muted-fg);
 }
 
-/* ------------------------------------------------------------- scroll -- */
+/* ------------------------------------------------------------- 滚动区 -- */
+/* 正文滚动容器与内容列宽度（.flow）、底部留白。 */
 
 .scroll {
   flex: 1;
@@ -745,7 +752,8 @@ html.window-maximized .app {
   height: 4px;
 }
 
-/* --------------------------------------------------------------- hero -- */
+/* --------------------------------------------------------------- 首屏 -- */
+/* 无消息时的空白首屏：标记、标题、副标题与示例卡片。 */
 
 .hero {
   display: flex;
@@ -843,7 +851,8 @@ html.window-maximized .app {
   font-size: var(--dr-fs-xs);
 }
 
-/* ------------------------------------------------------------- blocks -- */
+/* ------------------------------------------------------------- 消息块 -- */
+/* 消息块基础布局，以及 user / assistant / system 三种角色的差异。 */
 
 .blk {
   display: flex;
@@ -889,7 +898,8 @@ html.window-maximized .app {
   color: var(--dr-muted);
 }
 
-/* ---------------------------------------------------------- markdown -- */
+/* ---------------------------------------------------------- Markdown 正文 -- */
+/* 助手 Markdown 元素排版：标题、列表、引用、表格、链接、代码。 */
 
 .md > *:first-child {
   margin-top: 0;
@@ -1022,7 +1032,8 @@ html.window-maximized .app {
   border-bottom: 0;
 }
 
-/* ---------------------------------------------------------- reasoning -- */
+/* ---------------------------------------------------------- 思考过程 -- */
+/* 可折叠的 reasoning 块：头部、箭头与正文展开。 */
 
 .reasoning {
   border: 1px solid var(--dr-border);
@@ -1090,7 +1101,8 @@ html.window-maximized .app {
   white-space: pre-wrap;
 }
 
-/* --------------------------------------------------------------- tool -- */
+/* --------------------------------------------------------------- 工具卡片 -- */
+/* 工具调用卡片：分组、工具头、图标、状态（运行中/错误）与展开体。 */
 
 .tool-group {
   display: flex;
@@ -1276,7 +1288,8 @@ html.window-maximized .app {
   border-color: color-mix(in srgb, var(--dr-danger) 26%, transparent);
 }
 
-/* ------------------------------------------------------- code fenced -- */
+/* ------------------------------------------------------- 代码块 -- */
+/* 围栏代码块：语言标签、复制按钮、滚动与等宽字体。 */
 
 .code-block {
   border: 1px solid var(--dr-border);
@@ -1370,7 +1383,8 @@ html.window-maximized .app {
   color: var(--shiki-token-punctuation);
 }
 
-/* --------------------------------------------------- usage/compaction -- */
+/* --------------------------------------------------- 用量/压缩 -- */
+/* 消息末尾的用量胶囊与上下文压缩提示行。 */
 
 .msg-usage {
   display: flex;
@@ -1413,7 +1427,8 @@ html.window-maximized .app {
   color: var(--dr-muted);
 }
 
-/* ---------------------------------------------------------------- turns -- */
+/* ---------------------------------------------------------------- 回合 -- */
+/* 历史回合：折叠头、标题、状态与内部步骤布局。 */
 
 .flow-preamble {
   display: flex;
@@ -1602,7 +1617,8 @@ html.window-maximized .app {
   font-variant-numeric: tabular-nums;
 }
 
-/* ----------------------------------------------------------- live turn -- */
+/* ----------------------------------------------------------- 实时回合 -- */
+/* 正在生成的回合：思考中、分段文本与状态点。 */
 
 
 .live {
@@ -1689,7 +1705,8 @@ html.window-maximized .app {
   animation: blink 1.1s steps(2, start) infinite;
 }
 
-/* -------------------------------------------------------- composer seat -- */
+/* -------------------------------------------------------- 输入区底座 -- */
+/* 输入区底座：渐隐与间距，让输入区浮在正文之上。 */
 
 .composer-seat {
   position: relative;
@@ -1709,7 +1726,8 @@ html.window-maximized .app {
   pointer-events: none;
 }
 
-/* ----------------------------------------------------------- error bar -- */
+/* ----------------------------------------------------------- 错误条 -- */
+/* 顶部错误/警告条及其色调变体。 */
 
 .error-bar {
   display: flex;
@@ -1765,7 +1783,8 @@ html.window-maximized .app {
   word-break: break-word;
 }
 
-/* ------------------------------------------------------------- composer -- */
+/* ------------------------------------------------------------- 输入区 -- */
+/* 输入区：聚焦环、textarea、token 估算与操作按钮。 */
 
 .composer {
   max-width: var(--dr-content-w);
@@ -1889,7 +1908,8 @@ html.window-maximized .app {
   opacity: 1;
 }
 
-/* ------------------------------------------------------ toast / modal -- */
+/* ------------------------------------------------------ Toast/弹窗 -- */
+/* Toast 与弹窗通用层：设置、审批、确认等 dialog 的卡面基础。 */
 
 .toast {
   position: fixed;
@@ -2169,7 +2189,8 @@ html.window-maximized .app {
   color: var(--dr-muted);
 }
 
-/* ------------------------------------------------------------- usage -- */
+/* ------------------------------------------------------------- 用量 -- */
+/* 设置里的用量面板：统计项、网格与按日柱状图。 */
 
 .settings-usage {
   display: flex;
@@ -2261,7 +2282,8 @@ html.window-maximized .app {
   color: var(--dr-muted-fg);
 }
 
-/* ------------------------------------------------------- confirm/approval -- */
+/* ------------------------------------------------------- 确认/审批 -- */
+/* 审批弹窗内文：工具名、参数、理由与提示文案。 */
 
 .confirm-text {
   font-size: var(--dr-fs-md);
@@ -2317,7 +2339,8 @@ html.window-maximized .app {
   color: var(--dr-muted);
 }
 
-/* ------------------------------------------------------------ question -- */
+/* ------------------------------------------------------------ 提问 -- */
+/* 提问弹窗：选项列表、自由输入与提示。 */
 
 .question-dialog {
   width: min(520px, calc(100vw - 48px));
@@ -2374,7 +2397,8 @@ html.window-maximized .app {
   color: var(--dr-muted);
 }
 
-/* ---------------------------------------------------------- task panel -- */
+/* ---------------------------------------------------------- 任务面板 -- */
+/* 任务面板：折叠头、计数、待办列表、子代理与交付文件区块。 */
 
 .task-panel {
   max-width: var(--dr-content-w);
@@ -2606,7 +2630,8 @@ html.window-maximized .app {
   color: var(--dr-muted);
 }
 
-/* --------------------------------------------------------- status bar -- */
+/* --------------------------------------------------------- 状态栏 -- */
+/* 底部状态栏：会话 id、cwd、引擎与各类计数。 */
 
 .statusbar {
   display: flex;
@@ -2692,7 +2717,8 @@ html.window-maximized .app {
   color: var(--dr-muted-fg);
 }
 
-/* --------------------------------------------------------- inspector -- */
+/* --------------------------------------------------------- 检查器 -- */
+/* 内嵌检查器：头部、正文分节（任务/改动/子代理/上下文用量等）。 */
 
 .inspector {
   display: flex;
@@ -3140,9 +3166,9 @@ button.inspector-value:hover {
   background: var(--dr-surface-3);
 }
 
-/* ------------------------------------------------ inspector (floating) -- */
-/* DSH-style rail: the panel floats above the transcript instead of taking a
- * grid column, and it only exists while it has something to say. */
+/* ------------------------------------------------ 检查器（浮动） -- */
+/* 浮动检查器：覆盖在正文之上，正文让出右侧 gutter；窄窗口下退回文档流。 */
+/* DSH 式侧轨：面板浮在正文之上，而不是占一列网格；只有确实有内容时才渲染。 */
 
 .inspector {
   position: absolute;
@@ -3199,8 +3225,7 @@ button.inspector-value:hover {
   }
 }
 
-/* The inspector floats above the transcript, so the text column keeps a
- * matching gutter while it is painted: the card never covers a message. */
+/* 检查器浮在正文之上，所以它渲染时文本列要留出等宽 gutter：卡片永远不盖住消息。 */
 .scroll {
   transition: padding-right var(--dr-dur) var(--dr-ease);
 }
@@ -3209,9 +3234,8 @@ button.inspector-value:hover {
   padding-right: 316px;
 }
 
-/* `.flow` is content-box and sized with width:100%, so it would overflow the
- * reduced content width; width:auto + border-box makes it fill exactly and
- * keeps the transcript clear of the floating card. */
+/* `.flow` 是 content-box 且按 width:100% 定宽，会溢出收窄后的内容宽度；改用
+ * width:auto + border-box 才能正好填满，并让正文避开浮动卡片。 */
 .app[data-inspector-visible='true'] .flow {
   width: auto;
   box-sizing: border-box;
@@ -3223,7 +3247,8 @@ button.inspector-value:hover {
   }
 }
 
-/* --------------------------------------------------------- animations -- */
+/* --------------------------------------------------------- 动画 -- */
+/* 关键帧：加载旋转、光标闪烁、运行脉冲。 */
 
 @keyframes spin {
   to {
@@ -3251,7 +3276,8 @@ button.inspector-value:hover {
   }
 }
 
-/* ------------------------------------------------------------ narrow -- */
+/* ------------------------------------------------------------ 窄窗口 -- */
+/* 窄窗口兜底：隐藏快捷键提示、页头操作换行。 */
 
 @media (max-width: 900px) {
   .brand-tag,

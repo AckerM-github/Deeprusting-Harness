@@ -1,35 +1,9 @@
-//! Background subagents: spawn returns at once, then list, wait, message, or
-//! interrupt children by name.
+//! 后台子代理：spawn 立即返回，之后按名字 list、wait、send_message、interrupt。
 //!
-//! This is the asynchronous counterpart of [`SubagentHost`]. The host still
-//! owns the provider, model, tool set and sessions directory; a
-//! [`TeamRuntime`] adds a registry of the children that are alive right now
-//! and hands a model the five tools an agent team needs: `spawn_agent`,
-//! `wait_agent`, `list_agents`, `send_message`, and `interrupt_agent`.
-//!
-//! # What a background child can and cannot report
-//!
-//! A child started here outlives the tool call that started it. A tool may
-//! only emit effects during its own call, so the spawn records the initial
-//! `task.state` (status `running`) and nothing after that. The first
-//! `list_agents` or `wait_agent` call that observes a terminal state records it
-//! as a `task.state` effect at *observation* time (each transition is reported
-//! once), so the parent log does not stay stuck on `running`. The child session
-//! log remains the durable record.
-//!
-//! # Follow-up messages
-//!
-//! `send_message` hands a running child another user message. The runtime
-//! keeps the child loop open between turns for a short grace period, so a
-//! message sent right after spawning still lands in the child's next turn; the
-//! message becomes a normal user turn in the child's own log.
-//!
-//! # Live progress
-//!
-//! A child also reports while it runs: every spawn gets a broadcast channel,
-//! and [`AgentHandle::subscribe`] hands the caller a receiver for the child's
-//! tool calls, text deltas, and final status without waiting for it. Progress
-//! is transient and deliberately never written to the session log.
+//! 这是 [`SubagentHost`] 的异步对手：host 仍持有 provider、模型、工具集与日志目录，
+//! [`TeamRuntime`] 另加活着的子代理注册表，并把五个团队工具交给模型。子代理比启动
+//! 它的工具调用活得久，而工具只能在自己的调用期间发效果：spawn 只记初始
+//! `task.state`，终态由 list/wait 首次观察时补记；本模块不写会话日志，进度是暂态。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -45,133 +19,129 @@ use crate::progress::PROGRESS_CAPACITY;
 use crate::progress::{finish_reason, ProgressHooks, ProgressReceiver, ProgressState, ProgressTx};
 use crate::{ParentInfo, SubagentHost, SubagentOutcome, SubagentSpec, TeamError};
 
-/// How many follow-up messages a running child may queue.
+/// 运行中子代理最多可排队的后续消息数。
 const INBOX_CAPACITY: usize = 64;
 
-/// Default budget for the `wait_agent` tool call.
+/// `wait_agent` 工具调用的默认等待预算是毫秒数。
 const DEFAULT_WAIT_MS: u64 = 30_000;
 
-/// Hard cap for the `wait_agent` tool budget.
+/// `wait_agent` 等待预算的硬上限（毫秒）。
 const MAX_WAIT_MS: u64 = 600_000;
 
-/// How long `interrupt` waits for the child to reach a terminal state.
+/// `interrupt` 等待子代理进入终态的最长时间。
 const INTERRUPT_GRACE: Duration = Duration::from_secs(2);
 
-/// How much child text the tools echo back per agent.
+/// 各工具对每个 agent 回显的子代理文本上限。
 const TEXT_LIMIT: usize = 1500;
 
-/// A child the runtime is tracking, as seen by the caller.
+/// 运行时正在跟踪的一个子代理，以调用方视角描述。
 #[derive(Debug, Clone)]
 pub struct AgentHandle {
-    /// Runtime-assigned name, such as `agent-1`.
+    /// 运行时分配的名字，例如 `agent-1`。
     pub name: String,
-    /// Session id of the child log.
+    /// 子会话日志的会话 id。
     pub session_id: SessionId,
-    /// Current state: `Running` until the child's run reaches its end.
+    /// 当前状态：子 run 结束前一直是 `Running`。
     pub status: RunStatus,
-    /// Last assistant text, once the child stopped.
+    /// 子代理停止后的最后一条 assistant 文本。
     pub text: Option<String>,
-    /// Model calls across every turn of the child.
+    /// 子代理所有轮次的模型调用总数。
     pub steps: u32,
-    /// Tool calls across every turn of the child.
+    /// 子代理所有轮次的工具调用总数。
     pub tool_calls: u32,
-    /// Prompt tokens across every turn of the child.
+    /// 子代理所有轮次消耗的 prompt token 数。
     pub input_tokens: u64,
-    /// Completion tokens across every turn of the child.
+    /// 子代理所有轮次消耗的 completion token 数。
     pub output_tokens: u64,
-    /// Wall-clock spawn time in milliseconds since the Unix epoch.
+    /// spawn 时的墙上时间，Unix 纪元起的毫秒数。
     pub started_ms: i64,
-    /// Live progress of this child; private so the sender stays owned here.
+    /// 该子代理的实时进度；字段私有，发送端只由本模块持有。
     progress: Arc<ProgressState>,
 }
 
 impl AgentHandle {
-    /// Subscribe to live progress from the child run.
+    /// 订阅子 run 的实时进度。
     ///
-    /// Each returned receiver starts at the current position, so subscribe
-    /// before waiting on the child to observe its events. Delivery is
-    /// best-effort: a receiver that cannot keep up drops the oldest events and
-    /// counts the loss in [`AgentHandle::progress_lagged`].
+    /// 每个接收端从当前位置开始，所以要先订阅再等子代理，才能看到它的事件。
+    /// 投递是尽力而为的：跟不上的接收端丢弃最旧的事件，并在
+    /// [`AgentHandle::progress_lagged`] 里累计丢弃量。
     pub fn subscribe(&self) -> ProgressReceiver {
         self.progress.subscribe()
     }
 
-    /// How many progress events were dropped because a receiver fell behind.
+    /// 因接收端落后而丢弃的进度事件数。
     ///
-    /// The counter belongs to the child and is shared by every receiver it
-    /// handed out, so an idle listener can also be charged for events it
-    /// never read.
+    /// 计数器属于子代理，由它发出的所有接收端共享；因此一直闲置的监听者
+    /// 也可能被计入它从未读过的事件。
     pub fn progress_lagged(&self) -> u64 {
         self.progress.lagged()
     }
 
-    /// How many progress events this child has published so far.
+    /// 该子代理到目前为止发布过的进度事件数。
     ///
-    /// An event counts once it reaches at least one receiver; a child nobody
-    /// watches can run with a count of zero and still complete normally.
+    /// 事件只有送达至少一个接收端才计数；无人观察的子代理计数为 0
+    /// 也照常正常结束。
     pub fn progress_count(&self) -> u64 {
         self.progress.emitted()
     }
 }
 
-/// What `spawn` hands back immediately, long before the child finishes.
+/// `spawn` 在子代理结束前很久就立即返回的东西。
 #[derive(Debug, Clone)]
 pub struct SpawnedAgent {
-    /// Runtime-assigned name used to address the child.
+    /// 运行时分配、用于寻址子代理的名字。
     pub name: String,
-    /// Session id of the child log; its id is also the task id of the effect.
+    /// 子会话日志的会话 id；该 id 同时是效果里的 task id。
     pub session_id: SessionId,
-    /// Task id used in the `task.state` effect.
+    /// `task.state` 效果中使用的 task id。
     pub task_id: String,
 }
 
-/// Registry of background subagents, one parent per runtime.
+/// 后台子代理的注册表，每个运行时对应一个父会话。
 ///
-/// Clone-free by design: hold it behind an `Arc` and share it with the tools
-/// it builds, exactly like [`SubagentHost`].
+/// 故意不实现 Clone：把它放在 `Arc` 后、与它构建出的工具共享，
+/// 做法与 [`SubagentHost`] 一致。
 pub struct TeamRuntime {
     host: Arc<SubagentHost>,
     parent: ParentInfo,
     inner: Arc<Mutex<Inner>>,
-    /// Capacity of each child's progress broadcast.
+    /// 每个子代理进度广播的容量。
     progress_capacity: usize,
-    /// Optional session-wide sink every child's progress is relayed into.
+    /// 可选的会话级接收端，每个子代理的进度都会转发进去。
     bus: Option<ProgressTx>,
     changed: watch::Sender<u64>,
 }
 
-/// The registry itself, guarded by one mutex.
+/// 注册表本体，由一把互斥锁保护。
 #[derive(Default)]
 struct Inner {
     next_seq: u64,
     slots: Vec<Slot>,
 }
 
-/// One registry row: the public handle plus what only the runtime needs.
+/// 注册表的一行：公开句柄，加上运行时才需要的内部状态。
 struct Slot {
     handle: AgentHandle,
     cancel: Arc<AtomicBool>,
     inbox: Option<mpsc::Sender<String>>,
-    /// One-line title recorded with the initial `task.state` effect.
+    /// 与初始 `task.state` 效果一起记录的一行标题。
     title: String,
-    /// Whether a terminal `task.state` effect was already emitted for this row.
+    /// 该行是否已经发过终态 `task.state` 效果。
     reported: bool,
 }
 
 impl TeamRuntime {
-    /// Wrap a host and the parent session the runtime delegates for.
+    /// 包装 host 与该运行时代表其委派的父会话。
     ///
-    /// Every child records that parent as its `parent_id`, and depth checks
-    /// use that parent's depth.
+    /// 每个子代理都把该父会话记成自己的 `parent_id`，深度检查也用它算。
     pub fn new(host: Arc<SubagentHost>, parent: ParentInfo) -> Arc<Self> {
         Self::with_progress_capacity(host, parent, PROGRESS_CAPACITY)
     }
 
-    /// Wrap a host and parent, sizing each child's progress buffer.
+    /// 包装 host 与父会话，并指定每个子代理的进度缓冲大小。
     ///
-    /// A receiver that lags the child by more than `progress_capacity` events
-    /// loses the oldest ones instead of blocking the run. Only tests need a
-    /// size other than [`PROGRESS_CAPACITY`].
+    /// 落后超过 `progress_capacity` 个事件的接收端丢最旧的而不是阻塞运行；
+    /// 除测试外一般不需要 [`PROGRESS_CAPACITY`] 以外的值。
     pub fn with_progress_capacity(
         host: Arc<SubagentHost>,
         parent: ParentInfo,
@@ -180,12 +150,11 @@ impl TeamRuntime {
         Self::with_bus(host, parent, progress_capacity, None)
     }
 
-    /// Wrap a host and parent and relay every child's progress to one bus.
+    /// 包装 host 与父会话，并把每个子代理的进度汇总到一条总线上。
     ///
-    /// The bus is per session, not per child: a front end subscribes once and
-    /// sees every running child through the same receiver. Each child forwards
-    /// into it from a background task, so a slow consumer can never hold up a
-    /// run; events it misses are dropped by the broadcast channel.
+    /// 总线按会话而非按子代理：前端订阅一次就能用同一个接收端看到所有运行中的
+    /// 子代理。每个子代理从自己的后台任务转发进来，慢消费者拖不住运行；它漏掉
+    /// 的事件由广播通道丢弃。
     pub fn with_progress_bus(
         host: Arc<SubagentHost>,
         parent: ParentInfo,
@@ -194,7 +163,7 @@ impl TeamRuntime {
         Self::with_bus(host, parent, PROGRESS_CAPACITY, Some(bus))
     }
 
-    /// The single constructor every public one funnels through.
+    /// 所有公开构造函数最终都汇聚到这里。
     fn with_bus(
         host: Arc<SubagentHost>,
         parent: ParentInfo,
@@ -212,12 +181,11 @@ impl TeamRuntime {
         })
     }
 
-    /// Start a child and return its handle without waiting for the run.
+    /// 启动子代理并立即返回句柄，不等它跑完。
     ///
-    /// The depth limit is checked synchronously, so a refused spawn creates no
-    /// session file and no registry row. Anything that can only fail later
-    /// (the sessions directory, the child log) is reported as a `Failed` row
-    /// instead, because by then the caller already owns the handle.
+    /// 深度上限是同步检查的，被拒绝的 spawn 不会创建会话文件、也不会留下注册表
+    /// 行；只能更晚失败的部分（会话目录、子会话日志）改成把该行标成 `Failed`，
+    /// 因为那时调用方已经拿到句柄了。
     pub async fn spawn(&self, spec: SubagentSpec) -> Result<SpawnedAgent, TeamError> {
         self.host.ensure_depth(&self.parent)?;
         let session_id = SessionId::new();
@@ -256,9 +224,8 @@ impl TeamRuntime {
         };
 
         if let Some(bus) = self.bus.clone() {
-            // Relay this child's events into the session bus from its own task:
-            // the child never waits for a consumer, and the relay ends when the
-            // child's progress channel closes (its state is dropped).
+            // 在子代理自己的任务里把事件转发到会话总线：子代理不等消费者，
+            // 转发在子代理进度通道关闭（其状态被 drop）时自然结束。
             let mut events = handle.subscribe();
             tokio::spawn(async move {
                 while let Some(progress) = events.recv().await {
@@ -296,9 +263,8 @@ impl TeamRuntime {
                         (slot.handle.status, slot.handle.text.clone())
                     })
             };
-            // The runtime's own status is authoritative and may differ from
-            // what the hooks saw (an interrupt can turn a completed run into a
-            // cancelled one). Emit a corrective event only when it differs.
+            // 运行时自己的状态才是权威，可能和 hooks 看到的不同（interrupt 能把
+            // 已完成的 run 变成 cancelled）；只在两者不同时补发纠正事件。
             if let Some((status, text)) = terminal {
                 let status = status_str(status);
                 progress.finish_if_changed(
@@ -316,7 +282,7 @@ impl TeamRuntime {
         })
     }
 
-    /// Snapshot every child, in spawn order.
+    /// 按 spawn 顺序快照所有子代理。
     pub fn list(&self) -> Vec<AgentHandle> {
         self.inner()
             .slots
@@ -325,11 +291,11 @@ impl TeamRuntime {
             .collect()
     }
 
-    /// Wait until every named child reaches a terminal state.
+    /// 等到每个被点名的子代理进入终态。
     ///
-    /// An empty list means "every child known when the wait starts". Names the
-    /// runtime does not know are ignored, and a timeout returns the current
-    /// snapshot instead of failing: waiting is best effort, not a promise.
+    /// 传空列表表示等待运行时当前已知的所有子代理（等待期间新 spawn 的也会被
+    /// 纳入）。运行时不认识的名字会被忽略，超时返回当前快照而不是报错：
+    /// 等待是尽力而为，不是承诺。
     pub async fn wait(&self, names: &[String], timeout: Option<Duration>) -> Vec<AgentHandle> {
         let mut changed = self.changed.subscribe();
         let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
@@ -362,11 +328,14 @@ impl TeamRuntime {
         }
     }
 
-    /// Deliver another user message to a running child.
+    /// 给运行中的子代理再送一条用户消息。
     ///
-    /// The message is answered in the child's next turn, in the child's own
-    /// session. A child that already reached a terminal state, or a name that
-    /// was never spawned, is [`TeamError::UnknownAgent`].
+    /// 该消息在子代理自己的会话里、由它的下一轮回答。
+    ///
+    /// # Errors
+    ///
+    /// 已进入终态的子代理、从未 spawn 过的名字，或 inbox 已关闭时返回
+    /// [`TeamError::UnknownAgent`]。
     pub async fn send(&self, name: &str, message: &str) -> Result<(), TeamError> {
         let inbox = {
             let registry = self.inner();
@@ -394,10 +363,13 @@ impl TeamRuntime {
             })
     }
 
-    /// Stop one child and wait up to two seconds for its terminal state.
+    /// 停止一个子代理，最多等两秒让它进入终态。
     ///
-    /// A child that already finished is left alone; an unknown name is
-    /// [`TeamError::UnknownAgent`].
+    /// 已结束的子代理不做处理。
+    ///
+    /// # Errors
+    ///
+    /// 不认识的名字返回 [`TeamError::UnknownAgent`]；等待终态超时不算错误。
     pub async fn interrupt(&self, name: &str) -> Result<(), TeamError> {
         let (cancel, running) = {
             let registry = self.inner();
@@ -421,7 +393,7 @@ impl TeamRuntime {
         Ok(())
     }
 
-    /// Build one model-facing tool bound to this runtime.
+    /// 构造一个绑定到本运行时的、面向模型的工具。
     pub fn tool(self: &Arc<Self>, kind: ToolKind) -> Arc<dyn Tool> {
         Arc::new(RuntimeTool {
             runtime: Arc::clone(self),
@@ -429,18 +401,16 @@ impl TeamRuntime {
         })
     }
 
-    /// Build every model-facing tool, in registration order.
+    /// 按注册顺序构造所有面向模型的工具。
     pub fn tools(self: &Arc<Self>) -> Vec<Arc<dyn Tool>> {
         ToolKind::ALL.iter().map(|kind| self.tool(*kind)).collect()
     }
 
-    /// Record the terminal states this observation is the first to see.
+    /// 记录本次观察第一次看到的那些终态。
     ///
-    /// A background child outlives the call that spawned it, so its terminal
-    /// state can only be written while some later tool call is still open.
-    /// Returning the effects from `wait_agent` / `list_agents` keeps the log
-    /// honest: the event time is the observation time, and each transition is
-    /// reported exactly once.
+    /// 后台子代理比启动它的调用活得久，所以它的终态只能在之后某次工具调用尚未
+    /// 结束时写入。由 `wait_agent`/`list_agents` 返回这些效果能保证日志诚实：
+    /// 事件时间是观察时间，且每个状态转换恰好上报一次。
     fn observe_terminal(&self, handles: &[AgentHandle]) -> Vec<(String, Value)> {
         let mut inner = self.inner();
         let mut effects = Vec::new();
@@ -478,7 +448,7 @@ impl TeamRuntime {
         effects
     }
 
-    /// Snapshot the named children, or all of them when `names` is empty.
+    /// 快照被点名的子代理；`names` 为空时快照全部。
     fn snapshot(&self, names: &[String]) -> Vec<AgentHandle> {
         self.inner()
             .slots
@@ -488,18 +458,18 @@ impl TeamRuntime {
             .collect()
     }
 
-    /// Lock the registry, recovering from a poisoned mutex.
+    /// 锁注册表，互斥锁中毒时也照常取用。
     fn inner(&self) -> MutexGuard<'_, Inner> {
         lock(&self.inner)
     }
 }
 
-/// Lock a registry mutex, treating poisoning as an unrelated failure.
+/// 锁注册表互斥锁；中毒视为与本次逻辑无关的失败并继续使用内部数据。
 fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
     inner.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Copy a finished child's outcome into its public handle.
+/// 把已结束子代理的结果抄进它的公开句柄。
 fn record(handle: &mut AgentHandle, result: Result<SubagentOutcome, TeamError>) {
     match result {
         Ok(outcome) => {
@@ -521,7 +491,7 @@ fn record(handle: &mut AgentHandle, result: Result<SubagentOutcome, TeamError>) 
     }
 }
 
-/// Keep text that carries information; a blank final message becomes `None`.
+/// 只保留有信息的文本；空白最终消息收敛为 `None`。
 fn non_empty(text: String) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -531,7 +501,7 @@ fn non_empty(text: String) -> Option<String> {
     }
 }
 
-/// The wire name of a run status, matching the `task.state` vocabulary.
+/// run 状态的线上名称，与 `task.state` 的词汇表一致。
 fn status_str(status: RunStatus) -> &'static str {
     match status {
         RunStatus::Running => "running",
@@ -541,7 +511,7 @@ fn status_str(status: RunStatus) -> &'static str {
     }
 }
 
-/// Collapse whitespace and keep at most `limit` characters.
+/// 折叠空白后只保留前 `limit` 个字符。
 fn summarize(text: &str, limit: usize) -> String {
     text.split_whitespace()
         .collect::<Vec<_>>()
@@ -551,12 +521,12 @@ fn summarize(text: &str, limit: usize) -> String {
         .collect()
 }
 
-/// A short, single-line title for a spawned task.
+/// 为 spawn 出的任务生成一行短标题。
 fn title_of(prompt: &str) -> String {
     summarize(prompt, 40)
 }
 
-/// One line per agent for the `list_agents` and `wait_agent` results.
+/// 为 `list_agents` 与 `wait_agent` 的结果生成每个 agent 一行。
 fn format_handle(handle: &AgentHandle) -> String {
     let mut line = format!(
         "{} {} session={} steps={} tool_calls={} tokens={}/{} progress={}",
@@ -579,7 +549,7 @@ fn format_handle(handle: &AgentHandle) -> String {
     line
 }
 
-/// Join handles into the multi-line text the tools return.
+/// 把多个句柄拼成工具返回的多行文本。
 fn format_handles(handles: &[AgentHandle]) -> String {
     if handles.is_empty() {
         return "(no agents)".to_string();
@@ -591,23 +561,23 @@ fn format_handles(handles: &[AgentHandle]) -> String {
         .join("\n")
 }
 
-/// Which runtime capability a [`RuntimeTool`] exposes to a model.
+/// [`RuntimeTool`] 向模型暴露的是哪一种运行时能力。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolKind {
-    /// Start a child and return immediately.
+    /// 启动子代理并立即返回。
     SpawnAgent,
-    /// Wait for named children to reach a terminal state.
+    /// 等待被点名的子代理进入终态。
     WaitAgent,
-    /// Snapshot every child the runtime knows.
+    /// 快照运行时已知的所有子代理。
     ListAgents,
-    /// Hand a running child another user message.
+    /// 给运行中的子代理再送一条用户消息。
     SendMessage,
-    /// Stop one child.
+    /// 停止一个子代理。
     InterruptAgent,
 }
 
 impl ToolKind {
-    /// Every tool the runtime can hand to a model, in registration order.
+    /// 运行时能交给模型的全部工具，按注册顺序排列。
     pub const ALL: [ToolKind; 5] = [
         ToolKind::SpawnAgent,
         ToolKind::WaitAgent,
@@ -616,7 +586,7 @@ impl ToolKind {
         ToolKind::InterruptAgent,
     ];
 
-    /// The exact tool name a model sees.
+    /// 模型看到的准确工具名。
     pub fn tool_name(self) -> &'static str {
         match self {
             ToolKind::SpawnAgent => "spawn_agent",
@@ -627,7 +597,7 @@ impl ToolKind {
         }
     }
 
-    /// What the tool does, for the model.
+    /// 供模型阅读的工具用途说明。
     fn description(self) -> &'static str {
         match self {
             ToolKind::SpawnAgent => {
@@ -654,7 +624,7 @@ impl ToolKind {
         }
     }
 
-    /// JSON schema of the tool arguments.
+    /// 工具参数的 JSON schema。
     fn schema(self) -> Value {
         match self {
             ToolKind::SpawnAgent => json!({
@@ -696,14 +666,14 @@ impl ToolKind {
     }
 }
 
-/// One model-facing tool backed by a shared [`TeamRuntime`].
+/// 由共享 [`TeamRuntime`] 支撑的、面向模型的单个工具。
 struct RuntimeTool {
     runtime: Arc<TeamRuntime>,
     kind: ToolKind,
 }
 
 impl RuntimeTool {
-    /// Parse a required, non-blank string argument.
+    /// 解析必填且非空白的字符串参数。
     fn required<'a>(args: &'a Value, key: &str) -> ToolResult<&'a str> {
         args.get(key)
             .and_then(Value::as_str)
@@ -713,7 +683,7 @@ impl RuntimeTool {
             })
     }
 
-    /// Parse the optional agent list of `wait_agent`.
+    /// 解析 `wait_agent` 可选的 agent 名单；单字符串与数组都接受。
     fn parse_names(args: &Value) -> ToolResult<Vec<String>> {
         match args.get("names") {
             None | Some(Value::Null) => Ok(Vec::new()),
@@ -736,7 +706,7 @@ impl RuntimeTool {
         }
     }
 
-    /// `spawn_agent`: start a child and report its name right away.
+    /// `spawn_agent`：启动子代理并立刻返回它的名字。
     async fn spawn_agent(&self, args: Value) -> ToolResult<ToolOutcome> {
         let prompt = Self::required(&args, "prompt")?.trim().to_string();
         let system = args
@@ -755,9 +725,8 @@ impl RuntimeTool {
         };
         match self.runtime.spawn(spec).await {
             Ok(spawned) => {
-                // The terminal state cannot be written from here: this call is
-                // over long before the child finishes. Only "running" is true
-                // now, and later calls report the rest as text.
+                // 终态不能从这里写入：子代理结束前这次调用早就返回了。
+                // 现在只有 "running" 为真，其余状态由之后的调用以文本形式报告。
                 let effect = json!({
                     "task_id": spawned.task_id,
                     "status": "running",
@@ -771,7 +740,7 @@ impl RuntimeTool {
         }
     }
 
-    /// `wait_agent`: block for a bounded time, then report every named child.
+    /// `wait_agent`：有界阻塞一段时间，然后报告每个被点名的子代理。
     async fn wait_agent(&self, args: Value) -> ToolResult<ToolOutcome> {
         let names = Self::parse_names(&args)?;
         let timeout_ms = args
@@ -786,13 +755,13 @@ impl RuntimeTool {
         Ok(self.with_terminal_effects(ToolOutcome::ok(format_handles(&handles)), &handles))
     }
 
-    /// `list_agents`: a snapshot, never a wait.
+    /// `list_agents`：只做快照，绝不等待。
     fn list_agents(&self) -> ToolOutcome {
         let handles = self.runtime.list();
         self.with_terminal_effects(ToolOutcome::ok(format_handles(&handles)), &handles)
     }
 
-    /// Attach the `task.state` effects for terminal states seen for the first time.
+    /// 为首次观察到的终态附加 `task.state` 效果。
     fn with_terminal_effects(&self, outcome: ToolOutcome, handles: &[AgentHandle]) -> ToolOutcome {
         let mut outcome = outcome;
         for (kind, data) in self.runtime.observe_terminal(handles) {
@@ -801,7 +770,7 @@ impl RuntimeTool {
         outcome
     }
 
-    /// `send_message`: queue another user message for a running child.
+    /// `send_message`：给运行中的子代理排队一条用户消息。
     async fn send_message(&self, args: Value) -> ToolResult<ToolOutcome> {
         let agent = Self::required(&args, "agent")?;
         let message = Self::required(&args, "message")?;
@@ -811,7 +780,7 @@ impl RuntimeTool {
         }
     }
 
-    /// `interrupt_agent`: stop one child and wait for it to settle.
+    /// `interrupt_agent`：停止一个子代理并等它稳定下来。
     async fn interrupt_agent(&self, args: Value) -> ToolResult<ToolOutcome> {
         let agent = Self::required(&args, "agent")?;
         match self.runtime.interrupt(agent).await {

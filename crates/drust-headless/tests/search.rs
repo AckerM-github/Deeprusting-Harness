@@ -1,8 +1,7 @@
-//! Session search over real on-disk logs.
+//! 会话搜索的集成测试：全部基于真实落盘的日志。
 //!
-//! Every fixture is written with the real [`SessionWriter`] and read back
-//! through the real fold, so these tests prove the search projection works on
-//! the same bytes the desktop reads.
+//! 每个 fixture 都用真实的 [`SessionWriter`] 写入、再经真实 fold 读回，因此这里
+//! 验证的是桌面端读到的那份字节上的搜索投影，而不是内存里的假数据。
 
 use std::path::{Path, PathBuf};
 
@@ -13,12 +12,12 @@ use drust_runtime::drust_session::{
     SessionWriter,
 };
 
-/// The sessions directory under a data directory.
+/// 数据目录下的 sessions 目录。
 fn sessions_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("sessions")
 }
 
-/// Create a session log with a fixed creation time and a deterministic preset.
+/// 建一个会话日志：创建时间由调用方指定，preset 固定为 standard，方便断言排序。
 fn create_session(data_dir: &Path, created_at: i64) -> SessionWriter {
     let dir = sessions_dir(data_dir);
     let header = SessionHeader::new(
@@ -31,12 +30,12 @@ fn create_session(data_dir: &Path, created_at: i64) -> SessionWriter {
     SessionWriter::create(&dir, header).expect("create session")
 }
 
-/// Correlation ids for a step-scoped event.
+/// 给 step 级事件用的关联 id（run/turn/step/trace 各一个）。
 fn ids() -> EventIds {
     EventIds::step(RunId::new(), TurnId::new(), StepId::new(), TraceId::new())
 }
 
-/// Append one user message whose body is `text`.
+/// 追加一条用户消息。
 fn append_user(writer: &mut SessionWriter, text: &str) {
     writer
         .append(
@@ -48,7 +47,7 @@ fn append_user(writer: &mut SessionWriter, text: &str) {
         .expect("append user message");
 }
 
-/// Append one assistant message with the given parts.
+/// 追加一条 assistant 消息，内容由调用方给的 part 组成。
 fn append_assistant(writer: &mut SessionWriter, parts: Vec<Part>) {
     writer
         .append(
@@ -65,6 +64,7 @@ fn append_assistant(writer: &mut SessionWriter, parts: Vec<Part>) {
         .expect("append assistant message");
 }
 
+// 命中用户消息时返回唯一一条结果，seq 指向记录它的事件，片段就是原文。
 #[test]
 fn finds_a_user_message_and_reports_a_snippet() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -88,6 +88,7 @@ fn finds_a_user_message_and_reports_a_snippet() {
     assert_eq!(hit.snippet, "deploy the release");
 }
 
+// 匹配忽略 ASCII 大小写，但片段保留原文大小写，查询会去首尾空白。
 #[test]
 fn matching_ignores_ascii_case() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -99,9 +100,9 @@ fn matching_ignores_ascii_case() {
     assert_eq!(results.query, "hELLo");
     assert_eq!(results.hits.len(), 1);
     let hit = &results.hits[0];
-    // Two occurrences of "hello" in different cases.
+    // 两处不同大小写的 hello 都要算命中。
     assert_eq!(hit.matches, 2);
-    // The snippet keeps the original casing of the stored message.
+    // 片段里保留消息原始的大小写。
     assert!(hit.snippet.contains("Hello World"));
 
     let padded = search_sessions(temp.path(), "  HELLO  ", None).expect("search");
@@ -109,6 +110,7 @@ fn matching_ignores_ascii_case() {
     assert_eq!(padded.hits.len(), 1);
 }
 
+// limit 截断命中并置 truncated，被保留的仍按 transcript 顺序。
 #[test]
 fn the_limit_truncates_and_sets_truncated() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -122,7 +124,7 @@ fn the_limit_truncates_and_sets_truncated() {
     assert_eq!(limited.hits.len(), 2);
     assert!(limited.truncated);
     assert_eq!(limited.sessions_matched, 1);
-    // Messages keep their transcript order.
+    // 被保留的命中保持 transcript 顺序。
     assert!(limited.hits[0].snippet.contains("one"));
     assert!(limited.hits[1].snippet.contains("two"));
 
@@ -131,6 +133,7 @@ fn the_limit_truncates_and_sets_truncated() {
     assert!(!all.truncated);
 }
 
+// limit 超过 200 时按 200 截断，硬上限不可被调用方突破。
 #[test]
 fn the_limit_is_capped_at_two_hundred() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -158,6 +161,7 @@ fn the_limit_is_capped_at_two_hundred() {
     assert_eq!(results.sessions_matched, 1);
 }
 
+// 命中被 limit 截断后仍统计全部命中会话数，排序按会话从新到旧。
 #[test]
 fn sessions_matched_counts_sessions_even_when_hits_are_truncated() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -174,11 +178,12 @@ fn sessions_matched_counts_sessions_even_when_hits_are_truncated() {
     assert_eq!(results.sessions_matched, 2);
     assert_eq!(results.hits.len(), 1);
     assert!(results.truncated);
-    // Newest session first.
+    // 新会话排在前面。
     assert_eq!(results.hits[0].session_id, newer_id);
     assert_eq!(results.hits[0].snippet, "alpha newer");
 }
 
+// 中日韩文字与 emoji 的片段按字符边界切，不产生替换字符。
 #[test]
 fn cjk_and_emoji_snippets_stay_on_character_boundaries() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -191,18 +196,19 @@ fn cjk_and_emoji_snippets_stay_on_character_boundaries() {
     assert_eq!(results.hits.len(), 1);
     let snippet = &results.hits[0].snippet;
 
-    // The multi-byte padding on both sides is cut at char boundaries, so the
-    // snippet must be exactly the ellipses plus 40 chars, the match, 40 chars.
+    // 两侧多字节填充必须按字符边界裁，片段长度应恰为：省略号 + 40 字符 + 命中
+    // + 40 字符 + 省略号。
     assert_eq!(snippet.chars().count(), 1 + 40 + 2 + 40 + 1);
     assert!(snippet.starts_with('…'));
     assert!(snippet.ends_with('…'));
     assert!(snippet.contains("搜索"));
     assert_eq!(snippet.matches('😀').count(), 40);
     assert_eq!(snippet.matches('🚀').count(), 40);
-    // A byte slice through a character would show up as a replacement char.
+    // 若按字节切穿了字符，这里会出现 U+FFFD 替换字符。
     assert!(!snippet.contains('\u{FFFD}'));
 }
 
+// 全空白查询在两个入口都返回 BadUsage，且错误文本固定。
 #[test]
 fn an_empty_query_is_bad_usage() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -219,6 +225,7 @@ fn an_empty_query_is_bad_usage() {
     assert!(matches!(err, HeadlessError::BadUsage(_)));
 }
 
+// search_session 只读指定会话：命中、无命中、不存在、非法 id 四种情况。
 #[test]
 fn search_session_targets_exactly_one_session() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -250,13 +257,14 @@ fn search_session_targets_exactly_one_session() {
     assert!(matches!(err, HeadlessError::InvalidSessionId(_)));
 }
 
+// 坏日志、坏文件名、非日志文件都被跳过，好会话照常搜到。
 #[test]
 fn unreadable_session_files_are_skipped() {
     let temp = tempfile::tempdir().expect("tempdir");
     let dir = sessions_dir(temp.path());
     std::fs::create_dir_all(&dir).expect("sessions dir");
-    // A parseable id with garbage content, a log with an unparseable name, and
-    // a non-log file: one bad file must not hide the readable session.
+    // 三种坏文件：id 合法但内容是垃圾、文件名不是合法 id、根本不是日志文件。
+    // 它们都不能把那个可读会话藏起来。
     let broken = SessionId::new();
     std::fs::write(
         dir.join(format!("{broken}.jsonl")),
@@ -280,6 +288,7 @@ fn unreadable_session_files_are_skipped() {
     assert_eq!(none.sessions_matched, 0);
 }
 
+// 只搜消息文本与推理：工具参数、会话 header 都不算命中。
 #[test]
 fn only_message_text_and_reasoning_are_searched() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -305,16 +314,17 @@ fn only_message_text_and_reasoning_are_searched() {
     assert_eq!(reasoning.hits[0].role, "assistant");
     assert!(reasoning.hits[0].snippet.contains("hidden-thought"));
 
-    // Tool-call arguments are not transcript text.
+    // 工具调用参数不属于 transcript 文本，不应命中。
     let args = search_sessions(temp.path(), "secret-args", None).expect("search");
     assert!(args.hits.is_empty());
     assert_eq!(args.sessions_matched, 0);
 
-    // The header (here: the preset) is not searched either.
+    // 会话 header（这里是 preset）同样不参与搜索。
     let header = search_sessions(temp.path(), "standard", None).expect("search");
     assert!(header.hits.is_empty());
 }
 
+// 数据目录不存在时返回空结果而不是错误。
 #[test]
 fn an_empty_data_directory_is_a_clean_empty_result() {
     let temp = tempfile::tempdir().expect("tempdir");

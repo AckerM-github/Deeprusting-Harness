@@ -1,18 +1,13 @@
-//! The persistent shell tool: one interpreter that keeps state between calls.
+//! 持久 shell 工具：一个在调用之间保持状态的解释器。
 //!
-//! [`Shell`](crate::Shell) starts a new process for every command, so
-//! variables and the current directory die with the call. This tool keeps a
-//! single long-lived interpreter per working-directory key instead: every call
-//! writes the command plus a sentinel line to the session's stdin and reads
-//! until the sentinel comes back, which yields both the output and the exit
-//! code of that call.
+//! [Shell](crate::Shell) 每条命令都新起进程，变量与当前目录随调用一起消失。
+//! 本工具改为按“工作目录键”保留单个长寿命解释器：每次调用把命令加一行哨兵
+//! 写入会话 stdin，再一直读到哨兵返回，从而同时拿到该次调用的输出与退出码。
 //!
-//! Sessions are process-global (see [`sessions`]) and the table lock is never
-//! held across an await point: a call removes its session, drives it, then puts
-//! it back. A session that dies mid-call (a command like `exit`, a crashed
-//! shell, a broken pipe) is dropped and remembered in [`restart_marks`]; the
-//! next call starts a fresh session and prefixes its reply with
-//! `session restarted`.
+//! 会话是进程级全局的（见 [sessions]），且表锁从不跨 await 持有：
+//! 调用先取出会话、驱动它、再放回表里。会话在调用中途死亡（命令 `exit`、
+//! shell 崩溃、管道断裂）时会被丢弃并记入 [restart_marks]，下次调用新建会话，
+//! 并在回执开头写 `session restarted`。
 
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
@@ -29,31 +24,33 @@ use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 use drust_tools::{Result, Tool, ToolContext, ToolError, ToolOutcome};
 
-/// Timeout used when the caller does not pass `timeout_ms`.
+/// 调用方未传 `timeout_ms` 时使用的超时（2 分钟）。
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
-/// Largest timeout a caller may ask for.
+/// 调用方可以请求的最长超时（10 分钟）。
 const MAX_TIMEOUT_MS: u64 = 600_000;
-/// Maximum number of characters kept from one call's combined output.
+/// 单次调用合并输出保留的最大字符数。
 const OUTPUT_LIMIT: usize = 16_000;
-/// How many characters of the head survive truncation.
+/// 截断时保留的头部字符数。
 const OUTPUT_HEAD: usize = 12_000;
-/// How many characters of the tail survive truncation.
+/// 截断时保留的尾部字符数。
 const OUTPUT_TAIL: usize = 4_000;
-/// Upper bound on the bytes captured per stream, to bound memory use.
+/// 每条流最多捕获的字节数（256 KiB），用于限制内存占用。
 const MAX_CAPTURE_BYTES: usize = 256 * 1024;
-/// How often a waiting call checks the cancellation flag.
+/// 等待中的调用轮询取消标志的间隔（25ms）。
 const CANCEL_POLL: Duration = Duration::from_millis(25);
-/// Line separator used to assemble scripts and result text.
+/// 拼接脚本与结果文本时使用的行分隔符。
 const NEWLINE: &str = "\n";
-/// Byte form of [`NEWLINE`] for byte-oriented line reads.
+/// [NEWLINE] 的字节形式，供按行读取使用。
 const NEWLINE_BYTE: u8 = b'\n';
 
-/// Arguments that keep a PowerShell alive and let it read commands from stdin.
+/// 让 PowerShell 常驻并从 stdin 读命令的参数。
 const WINDOWS_SHELL_ARGS: &[&str] = &["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-"];
-/// Arguments for a non-interactive bash on Unix.
+/// Unix 上非交互 bash 的参数：不读 profile/rc，行为可预期。
 const UNIX_SHELL_ARGS: &[&str] = &["--noprofile", "--norc"];
 
-/// Run a command in a shell that survives between calls.
+/// 在调用之间保持存活的 shell 中执行命令的工具。
+///
+/// 非零退出码以工具错误返回但保留会话；会话死亡则在下次调用自动重启并提示。
 pub struct PersistentShell;
 
 #[async_trait]
@@ -88,10 +85,12 @@ impl Tool for PersistentShell {
     }
 
     fn parallel_safe(&self) -> bool {
+        // 同一目录只有一个会话，并发调用会互相抢 stdin/stdout。
         false
     }
 
     fn requires_approval(&self, _args: &Value) -> bool {
+        // 任意命令执行都必须经过用户审批。
         true
     }
 
@@ -111,11 +110,13 @@ impl Tool for PersistentShell {
             .map_or(DEFAULT_TIMEOUT_MS, |value| value.clamp(1, MAX_TIMEOUT_MS));
 
         if context.sandbox().is_some() {
+            // 常驻进程无法按命令走沙箱启动，宁可直接拒绝并提示改用一次性 shell。
             return Err(ToolError::Denied(
                 "shell_persistent cannot run under an OS sandbox; use shell instead".to_string(),
             ));
         }
         if context.is_cancelled() {
+            // 已取消的 turn 不再执行命令，顺手清掉该目录的会话进程。
             if let Some(mut session) = take_session(&session_key(context.cwd())) {
                 kill_session(&mut session).await;
             }
@@ -124,6 +125,8 @@ impl Tool for PersistentShell {
 
         let key = session_key(context.cwd());
         let mut restarted = take_restart_mark(&key);
+        // 取会话前先用 try_wait 确认子进程还活着：只有 Ok(None) 表示仍在运行；
+        // 已退出或状态取不到都视为旧会话已死，换新会话并标记重启。
         let mut session = match take_session(&key) {
             Some(mut existing) => match existing.child.try_wait() {
                 Ok(None) => existing,
@@ -145,13 +148,14 @@ impl Tool for PersistentShell {
         )
         .await;
 
+        // 四种结局各自决定会话去留：Done 放回表里复用，其余都要丢弃。
         match step {
             Step::Done { code } => {
-                // The stderr pump is a separate task, so give it a moment to
-                // drain bytes the command wrote before the sentinel reached us.
+                // stderr 由独立任务泵入，先等一下，让哨兵到达前写出的字节排空。
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 let (body, body_seen) = take_capture(&capture);
                 let (err_text, err_seen) = take_stderr(&session);
+                // 会话健康，放回表里供下次调用复用。
                 put_session(key, session);
                 let combined = format!("{body}{err_text}");
                 let output = truncate_output(&combined, body_seen + err_seen);
@@ -196,6 +200,7 @@ impl Tool for PersistentShell {
                 let (body, body_seen) = take_capture(&capture);
                 let (err_text, err_seen) = take_stderr(&session);
                 drop(session);
+                // 记下该目录需要重启：下次调用会在回执里提示 session restarted。
                 mark_restart(&key);
                 let combined = format!("{body}{err_text}");
                 let output = truncate_output(&combined, body_seen + err_seen);
@@ -216,7 +221,7 @@ impl Tool for PersistentShell {
     }
 }
 
-/// One live shell process, driven line by line over its stdio pipes.
+/// 一个存活的 shell 进程，通过 stdio 管道按行驱动。
 struct ShellSession {
     child: Child,
     stdin: ChildStdin,
@@ -224,7 +229,9 @@ struct ShellSession {
     stderr: Arc<Mutex<Capture>>,
 }
 
-/// A bounded text capture fed by the stdout pump or the stderr reader.
+/// 有界文本缓冲区：由 stdout 泵或 stderr 读取任务喂入。
+///
+/// `seen` 记录累计写入的字符数（即使文本已被头部裁剪），用于报告省略了多少。
 struct Capture {
     text: String,
     seen: usize,
@@ -238,7 +245,7 @@ impl Capture {
         }
     }
 
-    /// Append one chunk, dropping the oldest bytes once the cap is reached.
+    /// 追加一块数据；超过上限后丢弃最旧的字节，保证缓冲区不超 MAX_CAPTURE_BYTES。
     fn push(&mut self, chunk: &[u8]) {
         let text = String::from_utf8_lossy(chunk);
         self.seen += text.chars().count();
@@ -252,7 +259,7 @@ impl Capture {
         }
     }
 
-    /// Remove the captured text, returning it with its total character count.
+    /// 取走已捕获的文本，同时返回其累计字符数。
     fn take(&mut self) -> (String, usize) {
         let seen = self.seen;
         self.seen = 0;
@@ -260,55 +267,55 @@ impl Capture {
     }
 }
 
-/// What one command round-trip ended with.
+/// 一次命令往返的结局。
 enum Step {
-    /// The sentinel came back with this exit code.
+    /// 哨兵返回，附带该次命令的退出码。
     Done { code: i32 },
-    /// The deadline passed and the session was killed.
+    /// 超过 deadline，会话已被杀掉。
     TimedOut,
-    /// The turn was cancelled and the session was killed.
+    /// turn 被取消，会话已被杀掉。
     Cancelled,
-    /// The pipe broke or the process exited before the sentinel came back.
+    /// 管道断裂，或进程在哨兵返回之前就退出了。
     Lost(String),
 }
 
-/// Every live session, keyed by the canonical working directory.
+/// 所有存活会话，按规范化后的工作目录索引。
 fn sessions() -> &'static Mutex<HashMap<String, ShellSession>> {
     static SESSIONS: OnceLock<Mutex<HashMap<String, ShellSession>>> = OnceLock::new();
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Directories whose session died and whose next call must announce a restart.
+/// 记录哪些目录的会话死过；这些目录的下次调用必须提示重启。
 fn restart_marks() -> &'static Mutex<HashSet<String>> {
     static MARKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     MARKS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// Lock the session table, ignoring poisoning from an unrelated panic.
+/// 锁住会话表；忽略无关 panic 造成的锁中毒（会话数据本身仍可用）。
 fn table() -> MutexGuard<'static, HashMap<String, ShellSession>> {
     sessions()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Lock a capture, ignoring poisoning from an unrelated panic.
+/// 锁住一个 capture，同样忽略锁中毒。
 fn lock_capture(capture: &Mutex<Capture>) -> MutexGuard<'_, Capture> {
     capture
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Take the session for `key` out of the table when one exists.
+/// 若存在，把 `key` 对应的会话从表里取走（取出后再驱动，锁不跨 await）。
 fn take_session(key: &str) -> Option<ShellSession> {
     table().remove(key)
 }
 
-/// Put a healthy session back into the table.
+/// 把健康的会话放回表里。
 fn put_session(key: String, session: ShellSession) {
     table().insert(key, session);
 }
 
-/// Remember that `key` lost its session, so the next call announces a restart.
+/// 记住 `key` 丢过会话，使下次调用提示重启。
 fn mark_restart(key: &str) {
     restart_marks()
         .lock()
@@ -316,7 +323,7 @@ fn mark_restart(key: &str) {
         .insert(key.to_string());
 }
 
-/// Take and clear the restart flag for `key`.
+/// 取出并清除 `key` 的重启标记。
 fn take_restart_mark(key: &str) -> bool {
     restart_marks()
         .lock()
@@ -324,13 +331,15 @@ fn take_restart_mark(key: &str) -> bool {
         .remove(key)
 }
 
-/// Append a line plus a trailing newline to `text`.
+/// 向 `text` 追加一行并补换行。
 fn push_line(text: &mut String, line: &str) {
     text.push_str(line);
     text.push_str(NEWLINE);
 }
 
-/// The canonical form of `cwd`, used as the session key.
+/// `cwd` 的规范化形式，用作会话键。
+///
+/// canonicalize 失败（目录不存在等）时退回原路径，保证键总能算出来。
 fn session_key(cwd: &Path) -> String {
     std::fs::canonicalize(cwd)
         .unwrap_or_else(|_| cwd.to_path_buf())
@@ -338,26 +347,30 @@ fn session_key(cwd: &Path) -> String {
         .into_owned()
 }
 
-/// Append one chunk to the capture behind `capture`.
+/// 把一块数据追加到 `capture` 背后的缓冲区。
 fn push_capture(capture: &Mutex<Capture>, chunk: &[u8]) {
     lock_capture(capture).push(chunk);
 }
 
+// 取走 capture 中的文本与累计字符数；锁在本函数内即释放。
 fn take_capture(capture: &Mutex<Capture>) -> (String, usize) {
     lock_capture(capture).take()
 }
 
+// stderr 与 stdout 共用同一个 Capture 结构，这里只是转调。
 fn take_stderr(session: &ShellSession) -> (String, usize) {
     take_capture(&session.stderr)
 }
 
-/// Kill a session and wait briefly for its process to go away.
+/// 杀掉会话并最多等 2 秒让进程真正消失，避免僵尸进程与句柄泄漏。
 async fn kill_session(session: &mut ShellSession) {
     let _ = session.child.start_kill();
     let _ = tokio::time::timeout(Duration::from_secs(2), session.child.wait()).await;
 }
 
-/// A unique hex-only sentinel, so output can be told apart from the command.
+/// 生成唯一的纯十六进制哨兵，使输出能与命令文本区分开。
+///
+/// 由进程 id、纳秒时间与自增计数拼成；纯 hex 避免被 shell 特殊字符解释。
 fn new_sentinel() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let count = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -368,7 +381,10 @@ fn new_sentinel() -> String {
     format!("{:x}{:x}{:x}", std::process::id(), nanos, count)
 }
 
-/// The script that runs `command` and then echoes the sentinel with the status.
+/// 构造脚本：先执行 `command`，再回显带退出状态的哨兵行。
+///
+/// Windows 上每次先清零 `$LASTEXITCODE`，因为 PowerShell 里非原生命令不会更新它；
+/// Unix 上用 `$?` 取上一条命令的退出码。
 fn sentinel_script(command: &str, sentinel: &str) -> String {
     let sentinel_line = if cfg!(windows) {
         format!("Write-Output \"__DRUST_{sentinel}__$LASTEXITCODE\"")
@@ -388,7 +404,7 @@ fn sentinel_script(command: &str, sentinel: &str) -> String {
     script
 }
 
-/// Find `needle` inside `haystack`, returning its byte offset.
+/// 在 `haystack` 中查找 `needle`，返回其字节偏移。
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
@@ -398,7 +414,10 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-/// Read lines until the sentinel shows up, then return the exit code after it.
+/// 按行读取直到出现哨兵，然后返回哨兵之后文本里的退出码。
+///
+/// 哨兵可能出现在行中间（命令输出没换行），因此要先把哨兵前的部分记入 capture，
+/// 再解析哨兵之后的剩余文本。
 async fn pump_until_sentinel(
     reader: &mut BufReader<ChildStdout>,
     marker: &str,
@@ -422,7 +441,9 @@ async fn pump_until_sentinel(
     }
 }
 
-/// Read a session's stderr into its shared capture until the pipe closes.
+/// 把会话的 stderr 持续读入共享 capture，直到管道关闭。
+///
+/// stderr 用独立任务泵入，主流程才能只等哨兵而不被 stderr 阻塞。
 fn spawn_stderr_reader(stderr: ChildStderr, capture: Arc<Mutex<Capture>>) {
     tokio::spawn(async move {
         let mut reader = BufReader::new(stderr);
@@ -438,7 +459,7 @@ fn spawn_stderr_reader(stderr: ChildStderr, capture: Arc<Mutex<Capture>>) {
     });
 }
 
-/// Start a fresh shell session in `cwd`.
+/// 在 `cwd` 下启动一个新的 shell 会话；候选程序按顺序尝试，全部缺失才报错。
 fn spawn_session(cwd: &Path) -> Result<ShellSession> {
     let candidates: &[(&str, &[&str])] = if cfg!(windows) {
         &[
@@ -498,7 +519,7 @@ fn spawn_session(cwd: &Path) -> Result<ShellSession> {
     )))
 }
 
-/// Run one command round-trip: write the script, then wait for the sentinel.
+/// 跑一次命令往返：写入脚本，然后等哨兵（或超时、取消）。
 async fn run_step(
     session: &mut ShellSession,
     command: &str,
@@ -517,6 +538,8 @@ async fn run_step(
     }
 
     let step = {
+        // 三个 future 一起 select：读到哨兵、到达 deadline、turn 被取消，先到先赢。
+        // 用 pin! 是为了在 select 里反复轮询同一组 future。
         let read = pump_until_sentinel(&mut session.stdout, &marker, &capture);
         tokio::pin!(read);
         let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
@@ -536,19 +559,22 @@ async fn run_step(
     step
 }
 
-/// Resolve once the turn is cancelled.
+/// 等 turn 被取消后才返回；轮询而非订阅，避免把取消信号暴露给工具层。
 async fn wait_for_cancel(context: &ToolContext) {
     while !context.is_cancelled() {
         tokio::time::sleep(CANCEL_POLL).await;
     }
 }
 
-/// Turn the text after the sentinel marker into an exit code.
+/// 把哨兵标记之后的文本解析成退出码；解析失败按 0 处理（shell 没给出状态）。
 fn parse_exit_code(text: &str) -> i32 {
     text.trim().parse::<i32>().unwrap_or(0)
 }
 
-/// Trim combined output to [`OUTPUT_LIMIT`] characters, keeping both ends.
+/// 把合并输出裁剪到 [OUTPUT_LIMIT] 字符，并保留首尾两端。
+///
+/// 按字符而不是字节计算：见到的总量用 `seen`（含已被裁剪掉的部分），
+/// 因此省略量可以准确报出来。
 fn truncate_output(text: &str, seen: usize) -> String {
     if seen <= OUTPUT_LIMIT {
         return text.to_string();
@@ -568,7 +594,7 @@ fn truncate_output(text: &str, seen: usize) -> String {
     )
 }
 
-/// Kill a session by key without an async wait; used by test cleanup.
+/// 按 key 杀掉会话但不做异步等待；只用于测试清理。
 #[cfg(test)]
 fn kill_session_now(key: &str) {
     if let Some(mut session) = take_session(key) {
@@ -576,17 +602,18 @@ fn kill_session_now(key: &str) {
     }
 }
 
-/// Whether a live session exists for `key`; used by tests.
+/// `key` 是否还有存活会话；只用于测试断言。
 #[cfg(test)]
 fn has_session(key: &str) -> bool {
     table().contains_key(key)
 }
 
+// 测试覆盖元数据约定、截断策略、变量/目录持久、退出码、超时/取消/失去会话与 stderr 合并。
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Kill whatever session a test left behind, even when the test fails.
+    /// 测试结束后（即使测试失败）杀掉遗留会话，避免进程泄漏到后续测试。
     struct SessionCleanup(String);
 
     impl Drop for SessionCleanup {
@@ -595,6 +622,7 @@ mod tests {
         }
     }
 
+    // 统一造临时目录 + 上下文，并注册清理守卫。
     fn setup() -> (tempfile::TempDir, drust_tools::ToolContext, SessionCleanup) {
         let directory = tempfile::tempdir().expect("temporary directory");
         let context = drust_tools::ToolContext::new(directory.path());
@@ -602,6 +630,7 @@ mod tests {
         (directory, context, cleanup)
     }
 
+    // 按平台选命令：PowerShell 与 bash 各给一份。
     fn shell_command(powershell: &str, bash: &str) -> String {
         if cfg!(windows) {
             powershell.to_string()
@@ -610,6 +639,7 @@ mod tests {
         }
     }
 
+    // 跨平台的 echo 命令。
     fn echo(text: &str) -> String {
         if cfg!(windows) {
             format!("Write-Output '{text}'")
@@ -618,6 +648,7 @@ mod tests {
         }
     }
 
+    // 以默认参数执行一次持久 shell 调用，期望返回 ToolOutcome（而非 Err）。
     async fn run(
         tool: &PersistentShell,
         context: &drust_tools::ToolContext,
@@ -628,6 +659,7 @@ mod tests {
             .expect("persistent shell call")
     }
 
+    // 工具名、并发安全、审批与 schema 的封闭性都要符合约定。
     #[test]
     fn metadata_follows_the_shell_conventions() {
         let tool = PersistentShell;
@@ -643,6 +675,7 @@ mod tests {
         );
     }
 
+    // 截断保留头尾，并报告省略的字符数；未超限时原样返回。
     #[test]
     fn truncation_keeps_the_head_and_the_tail() {
         let text = format!("{}z", "x".repeat(20_000));
@@ -650,7 +683,7 @@ mod tests {
         assert!(truncated.contains("characters omitted"), "{truncated}");
         assert!(truncated.starts_with('x'));
         assert!(truncated.ends_with('z'));
-        // The head keeps OUTPUT_HEAD characters and the tail holds the rest.
+        // 头部保留 OUTPUT_HEAD 个字符，尾部保留其余的配额。
         assert_eq!(
             truncated.chars().filter(|value| *value == 'x').count(),
             OUTPUT_LIMIT - 1
@@ -658,6 +691,7 @@ mod tests {
         assert_eq!(truncate_output("short", 5), "short");
     }
 
+    // 缺 command 或纯空白都算参数错误。
     #[tokio::test]
     async fn empty_command_is_rejected() {
         let (_directory, context, _cleanup) = setup();
@@ -673,6 +707,7 @@ mod tests {
         assert!(matches!(blank, Err(drust_tools::ToolError::InvalidArgs(_))));
     }
 
+    // 变量跨调用存活：第一次赋值，第二次仍能读到。
     #[tokio::test]
     async fn variables_survive_between_calls() {
         let (_directory, context, _cleanup) = setup();
@@ -694,6 +729,7 @@ mod tests {
         assert!(read.content.contains("42"), "{}", read.content);
     }
 
+    // 工作目录跨调用存活：cd 之后 pwd 仍在子目录。
     #[tokio::test]
     async fn working_directory_survives_between_calls() {
         let (directory, context, _cleanup) = setup();
@@ -712,6 +748,7 @@ mod tests {
         assert!(located.content.contains("inner"), "{}", located.content);
     }
 
+    // 非零退出码是工具错误但会话保留，下一次调用仍可复用且不提示重启。
     #[tokio::test]
     async fn nonzero_exit_code_is_an_error_but_keeps_the_session() {
         let (_directory, context, _cleanup) = setup();
@@ -740,6 +777,7 @@ mod tests {
         );
     }
 
+    // 超时会杀掉会话并提示 reset，下一次调用自动起新会话。
     #[tokio::test]
     async fn timeout_resets_the_session() {
         let (_directory, context, _cleanup) = setup();
@@ -771,6 +809,7 @@ mod tests {
         assert!(!revived.is_error, "{}", revived.content);
     }
 
+    // 长输出被截断成头尾两段，总量受 OUTPUT_LIMIT 约束。
     #[tokio::test]
     async fn long_output_is_truncated_keeping_both_ends() {
         let (_directory, context, _cleanup) = setup();
@@ -793,6 +832,7 @@ mod tests {
         assert!(output.content.chars().count() <= OUTPUT_LIMIT + 200);
     }
 
+    // turn 取消时返回 Cancelled，并杀掉该目录的会话。
     #[tokio::test]
     async fn cancellation_kills_the_session() {
         let (_directory, context, _cleanup) = setup();
@@ -813,6 +853,7 @@ mod tests {
         assert!(!has_session(&key));
     }
 
+    // 会话因 `exit` 死亡后，下次调用自动重启并在回执开头提示。
     #[tokio::test]
     async fn dead_session_is_restarted_on_the_next_call() {
         let (_directory, context, _cleanup) = setup();
@@ -829,6 +870,7 @@ mod tests {
         assert!(revived.content.contains("revived"), "{}", revived.content);
     }
 
+    // stderr 与 stdout 合并进同一份输出。
     #[tokio::test]
     async fn stderr_is_merged_into_the_output() {
         let (_directory, context, _cleanup) = setup();

@@ -1,7 +1,7 @@
-//! The executor seam: batching, overlap, cancellation, and failure mapping.
+//! 执行 seam：分批、重叠、取消与失败映射。
 //!
-//! These tests drive NativeExecutor directly, with no provider or session, so
-//! the timing of a batch is the observable under test.
+//! 这些测试直接驱动 `NativeExecutor`，没有 provider 也没有会话，所以一批调用
+//! 的耗时就是被测的观察对象。
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,7 +16,7 @@ use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest, ToolC
 use drust_session::{FinishReason, Origin, SessionHeader, SessionWriter};
 use drust_tools::{Registry, Tool, ToolContext, ToolError, ToolOutcome};
 
-/// A tool that sleeps for its configured delay, then echoes the text argument.
+/// 先睡自己配置的时长，再把 text 参数原样返回的工具。
 struct Slow {
     name: &'static str,
     parallel: bool,
@@ -62,7 +62,7 @@ impl Tool for Slow {
     }
 }
 
-/// Flips the shared cancellation flag, then reports success.
+/// 翻转共享取消标志，然后报告成功的工具。
 struct Canceller {
     cancel: Arc<AtomicBool>,
 }
@@ -87,8 +87,7 @@ impl Tool for Canceller {
     }
 }
 
-/// Counts how many times it actually ran. It is not parallel-safe, so it can
-/// only ever form its own batch after the previous batch finished.
+/// 统计实际运行次数。它不是 parallel-safe，所以只能在前一批结束后独占一批。
 struct Recorder {
     runs: Arc<AtomicUsize>,
 }
@@ -117,7 +116,7 @@ impl Tool for Recorder {
     }
 }
 
-/// Records hook callbacks in order.
+/// 按顺序记录 hook 回调。
 #[derive(Default)]
 struct RecordingHooks {
     events: Mutex<Vec<String>>,
@@ -170,6 +169,7 @@ fn context() -> ToolContext {
     ToolContext::new(".")
 }
 
+/// 并发批按模型顺序返回，整批耗时是最慢那条而不是总和。
 #[tokio::test]
 async fn parallel_batch_keeps_model_order() {
     let executor = NativeExecutor::new(registry(vec![
@@ -194,7 +194,7 @@ async fn parallel_batch_keeps_model_order() {
         .map(|run| run.as_ref().expect("ran").outcome.content.as_str())
         .collect();
     assert_eq!(contents, vec!["a", "b", "c"]);
-    // The three sleeps overlap: the batch costs the longest delay, not the sum.
+    // 三个 sleep 彼此重叠：整批耗时是最长的那条，而不是总和。
     assert!(
         elapsed < Duration::from_millis(300),
         "parallel batch took {elapsed:?}"
@@ -208,6 +208,7 @@ async fn parallel_batch_keeps_model_order() {
     assert!(durations[2] >= 70, "fast duration {durations:?}");
 }
 
+/// 非 parallel-safe 工具形成屏障、使批次串行；只有并行安全调用时才会重叠。
 #[tokio::test]
 async fn exclusive_tool_forms_a_barrier() {
     let executor = NativeExecutor::new(registry(vec![
@@ -222,13 +223,13 @@ async fn exclusive_tool_forms_a_barrier() {
     let elapsed = started.elapsed();
 
     assert!(runs.iter().all(Option::is_some));
-    // Batches run one after another: pair, then solo, then pair.
+    // 批次一个接一个执行：pair、solo、pair。
     assert!(
         elapsed >= Duration::from_millis(400),
         "barrier did not serialize: {elapsed:?}"
     );
 
-    // Control: the same two calls without the exclusive tool do overlap.
+    // 对照：没有独占工具时，同样两个调用确实会重叠。
     let control = NativeExecutor::new(registry(vec![Arc::new(Slow::new("pair", true, 150))]));
     let started = Instant::now();
     let runs = control
@@ -246,6 +247,7 @@ async fn exclusive_tool_forms_a_barrier() {
     );
 }
 
+/// 批间取消：已跑完的保留结果，后续批次的槽位留空。
 #[tokio::test]
 async fn cancellation_between_batches_leaves_later_slots_empty() {
     let cancel = Arc::new(AtomicBool::new(false));
@@ -267,6 +269,7 @@ async fn cancellation_between_batches_leaves_later_slots_empty() {
     assert_eq!(runs.load(Ordering::SeqCst), 0);
 }
 
+/// 取消标志一开始就置位时不启动任何调用。
 #[tokio::test]
 async fn already_cancelled_run_starts_nothing() {
     let cancel = Arc::new(AtomicBool::new(true));
@@ -283,6 +286,7 @@ async fn already_cancelled_run_starts_nothing() {
     assert_eq!(runs.load(Ordering::SeqCst), 0);
 }
 
+/// 未知工具返回 unknown_tool 错误而不是 panic；调用仍有结果槽位。
 #[tokio::test]
 async fn unknown_tool_reports_an_error_without_panicking() {
     let executor = NativeExecutor::new(Registry::new());
@@ -302,6 +306,7 @@ async fn unknown_tool_reports_an_error_without_panicking() {
     );
 }
 
+/// 参数不是合法 JSON 时返回 invalid_arguments 错误，而不是让循环失败。
 #[tokio::test]
 async fn invalid_json_arguments_are_a_tool_error() {
     let executor = NativeExecutor::new(registry(vec![Arc::new(Slow::new("echo", true, 0))]));
@@ -317,6 +322,7 @@ async fn invalid_json_arguments_are_a_tool_error() {
     assert!(run.outcome.content.contains("not valid JSON"));
 }
 
+/// hooks 看到每次调用的 started/finished，且 finished 按模型顺序上报。
 #[tokio::test]
 async fn hooks_see_each_call_start_and_finish_in_order() {
     let hooks = Arc::new(RecordingHooks::default());
@@ -336,7 +342,7 @@ async fn hooks_see_each_call_start_and_finish_in_order() {
     );
 }
 
-/// A provider that returns scripted replies, one per model call.
+/// 按脚本逐次返回回复的 provider，一次模型调用一条。
 struct Scripted {
     replies: Mutex<Vec<ModelReply>>,
 }
@@ -381,7 +387,7 @@ fn reply(text: &str, calls: Vec<ToolCall>, finish: FinishReason) -> ModelReply {
     }
 }
 
-/// An executor that answers every call itself and counts how many it saw.
+/// 自己回答每次调用、并统计看到多少调用的执行器。
 struct FixedExecutor {
     calls: Arc<AtomicUsize>,
 }
@@ -408,6 +414,7 @@ impl ToolExecutor for FixedExecutor {
     }
 }
 
+/// AgentLoop 把一批调用交给注入的 executor，并采用它返回的结果。
 #[tokio::test]
 async fn agent_loop_delegates_to_the_injected_executor() {
     let dir = tempfile::tempdir().expect("tempdir");

@@ -1,8 +1,7 @@
-//! The DeepSeek wire end to end against a local fake server.
+//! DeepSeek 线上行为的端到端测试：对本地假服务器发起真实 HTTP 请求。
 //!
-//! DeepSeek speaks the OpenAI chat-completions protocol, so the adapter promises
-//! exactly three things: the request path, the bearer credential, and SSE deltas
-//! that match the OpenAI shape.
+//! DeepSeek 说 OpenAI chat-completions 协议，因此适配层只承诺三件事：请求路径、
+//! Bearer 凭据，以及与 OpenAI 形状一致的 SSE 增量。
 
 use std::sync::Arc;
 
@@ -15,20 +14,21 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Mutex};
 
-/// One canned streaming reply: two text deltas, then a usage-bearing stop chunk.
+/// 一份固定的流式回复：两个文本增量，最后一个带 usage 的 stop 分块。
 const HELLO_BODY: &str = concat!(
     "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello \"},\"finish_reason\":null}]}\n\n",
     "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"world\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\n",
     "data: [DONE]\n\n"
 );
 
-/// A one-shot HTTP server that answers a single request with a canned body.
+/// 一次性 HTTP 服务器：对单个请求返回固定响应体。
 struct FakeServer {
     base_url: String,
     requests: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeServer {
+    /// 绑定随机端口并开始监听；只接受并回答一个请求。
     async fn start(body: &'static str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
@@ -53,12 +53,13 @@ impl FakeServer {
         }
     }
 
+    /// 已收到请求的原始文本（测试断言路径与请求头）。
     async fn requests(&self) -> Vec<String> {
         self.requests.lock().await.clone()
     }
 }
 
-/// Read one complete HTTP request (headers plus the declared body).
+/// 读完一个完整 HTTP 请求（请求头加上声明的请求体）。
 async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -95,6 +96,7 @@ fn content_length(headers: &[u8]) -> usize {
         .unwrap_or(0)
 }
 
+// 一轮对话只发一次请求：路径、Bearer 头、SSE 增量与 usage 全都符合 OpenAI 形状。
 #[tokio::test]
 async fn a_deepseek_turn_uses_chat_completions_with_a_bearer_token_and_sse_deltas() {
     let server = FakeServer::start(HELLO_BODY).await;

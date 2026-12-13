@@ -1,19 +1,16 @@
-//! OpenAI-compatible chat-completions transport.
+//! OpenAI 兼容 chat-completions 传输层。
 //!
-//! The wire format is the common `POST {base_url}/chat/completions` request
-//! with `stream: true` and server-sent events carrying `chat.completion.chunk`
-//! objects. Both OpenAI and DeepSeek speak it, so one implementation covers
-//! both; only the base URL and model differ.
-//!
-//! The module split keeps the interesting logic testable without a network:
-//! [`wire`] turns a [`drust_llm::ModelRequest`] into JSON, [`sse`] turns
-//! response bytes into [`drust_llm::LlmEvent`]s and a
-//! [`drust_llm::ModelReply`], and [`provider`] glues them to HTTP.
+//! 线上格式是通用的 `POST {base_url}/chat/completions` + `stream: true`，SSE 携带
+//! `chat.completion.chunk` 对象；OpenAI 与 DeepSeek 都说这套协议，因此一份实现覆盖两者，
+//! 差异只在 base URL 与模型。模块拆分保证协议逻辑可离线测试：`wire` 把 `ModelRequest`
+//! 变成 JSON，`sse` 把响应字节变成 `LlmEvent` 与 `ModelReply`，`provider` 把它们接到 HTTP。
 
 pub mod config;
 pub mod provider;
 pub mod sse;
 pub mod wire;
 
+/// OpenAI 兼容端点的配置。
 pub use config::OpenAiConfig;
+/// HTTP 流式 provider。
 pub use provider::OpenAiProvider;

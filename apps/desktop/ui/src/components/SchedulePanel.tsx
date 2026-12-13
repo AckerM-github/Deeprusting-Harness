@@ -1,15 +1,27 @@
+/** 设置弹窗里的定时任务面板（SchedulePanel.module.css 提供样式）：
+ * 列表展示下次触发的本地时间，底部是一个新建表单。
+ * 触发由 Rust 侧 ticker 负责，只在应用运行期间生效；错过多次只补跑一次。
+ * 组件只做展示与表单收集，真正的创建/暂停/删除由 App 通过 bridge IPC 执行。
+ */
 import { useState } from "react";
 import type { ScheduleEntry, ScheduleInput } from "../types";
 import styles from "./SchedulePanel.module.css";
 
+/** 定时任务面板入参。 */
 export interface SchedulePanelProps {
+  /** 当前已配置的定时任务列表。 */
   schedules: ScheduleEntry[];
+  /** 面板右上角的状态文案（由 App 根据加载/错误给出）。 */
   state: string;
+  /** 新建任务；返回 false 表示失败，表单内容保留不重置。 */
   onCreate(input: ScheduleInput): Promise<boolean>;
+  /** 暂停/启用；paused 为目标状态。 */
   onToggle(id: string, paused: boolean): Promise<void>;
+  /** 删除任务。 */
   onDelete(id: string): Promise<void>;
 }
 
+/** Unix 秒 → 本地时间字符串；null 或非法值显示破折号。时间在 Rust 侧按 UTC 存。 */
 function formatMoment(seconds: number | null): string {
   if (seconds == null) return "—";
   const date = new Date(seconds * 1000);
@@ -17,6 +29,7 @@ function formatMoment(seconds: number | null): string {
   return date.toLocaleString();
 }
 
+/** 把定时规则说成人话：优先“每天 HH:MM UTC”，否则把秒数折成小时/分钟/秒。 */
 function describeCadence(schedule: ScheduleEntry): string {
   if (schedule.at) return "每天 " + schedule.at + " UTC";
   const every = schedule.everySecs || 0;
@@ -25,20 +38,21 @@ function describeCadence(schedule: ScheduleEntry): string {
   return "每 " + every + " 秒";
 }
 
-/* 设置弹窗里的定时任务面板：列表展示下次触发的本地时间，新建用一个独立的小表单。
- * 触发由 Rust 侧 ticker 负责，只在应用运行期间生效；错过的多次只补跑一次。 */
+/** 定时任务面板；表单有“每隔 N 分钟”和“每天 HH:MM”两种互斥的输入。 */
 export function SchedulePanel(props: SchedulePanelProps) {
   const { schedules, state, onCreate, onToggle, onDelete } = props;
   const [prompt, setPrompt] = useState("");
   const [minutes, setMinutes] = useState("60");
   const [at, setAt] = useState("");
 
+  /* 两种输入只允许一种生效：填了 at 就按每日时刻建，否则用分钟数（下限 1 分钟）。 */
   const submit = () => {
     const text = prompt.trim();
     if (!text) return;
     const input: ScheduleInput = at.trim()
       ? { prompt: text, at: at.trim() }
       : { prompt: text, everySecs: Math.max(1, Math.round((Number(minutes) || 60) * 60)) };
+    /* 只有创建成功才清空表单，失败时保留用户输入便于重试。 */
     void onCreate(input).then((ok) => {
       if (!ok) return;
       setPrompt("");

@@ -1,4 +1,5 @@
-//! The workspace watcher turns git movement between snapshots into one event.
+//! WorkspaceWatch 的集成测试：两次快照之间 git 工作区的变化被压成一条
+//! `workspace.changed` 事件；没有变化不写事件，非 git 目录降级为不记录。
 
 use std::path::Path;
 use std::process::Command;
@@ -7,6 +8,7 @@ use drust_runtime::drust_core::SessionId;
 use drust_runtime::drust_session::{read_session, Origin, SessionHeader, SessionWriter};
 use drust_runtime::WorkspaceWatch;
 
+// 用固定身份调用 git，避免依赖开发者本机的 git 配置。
 fn git(dir: &Path, args: &[&str]) {
     let status = Command::new("git")
         .arg("-C")
@@ -18,6 +20,7 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(status.success(), "git {args:?} failed in {}", dir.display());
 }
 
+// 建一个只有 a.txt 的临时 git 仓库，作为快照基线。
 fn repo() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
@@ -27,6 +30,7 @@ fn repo() -> tempfile::TempDir {
     dir
 }
 
+// 在给定根下建 sessions 目录与会话 writer，事件写到临时目录而不是真实数据目录。
 fn writer(root: &Path) -> (SessionId, SessionWriter) {
     let sessions = root.join("sessions");
     std::fs::create_dir_all(&sessions).unwrap();
@@ -44,6 +48,8 @@ fn writer(root: &Path) -> (SessionId, SessionWriter) {
 }
 
 #[test]
+// 两次快照之间改动一个文件，只产生一条 workspace.changed 事件，且带文件路径、
+// 修改状态与行数增量。
 fn a_change_between_snapshots_becomes_one_workspace_event() {
     let repo = repo();
     let (id, mut writer) = writer(repo.path());
@@ -64,6 +70,7 @@ fn a_change_between_snapshots_becomes_one_workspace_event() {
 }
 
 #[test]
+// 工作区没变时 record 返回 0，日志里不新增任何事件。
 fn an_unchanged_tree_records_nothing() {
     let repo = repo();
     let (id, mut writer) = writer(repo.path());
@@ -78,6 +85,7 @@ fn an_unchanged_tree_records_nothing() {
 }
 
 #[test]
+// 非 git 目录：watcher 报告 disabled，record 记 0 且不报错。
 fn a_non_git_root_degrades_to_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let (_, mut writer) = writer(dir.path());

@@ -1,7 +1,7 @@
-//! Reading a session the way a window needs it: a list for the sidebar and a
-//! transcript for the pane.
+//! 按窗口的需要读会话：侧边栏要的列表、面板要的 transcript。
 //!
-//! Both are projections of the log. Nothing here is stored twice.
+//! 两者都是日志的投影，任何内容都不存第二份；标题也在读取时推导，不落盘。本模块
+//! 只读，不写日志，也不做排序之外的任何状态变更。
 
 use std::path::Path;
 
@@ -12,45 +12,50 @@ use serde::Serialize;
 use crate::error::{HeadlessError, Result};
 use crate::stream::UiMessage;
 
-/// One row of the session list, shaped for a UI.
+/// 侧边栏会话列表的一行，字段名按 UI 约定转成 camelCase。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionRow {
-    /// Session id.
+    /// 会话 id。
     pub id: String,
-    /// Recorded title, when one exists.
+    /// 标题；没有记录时已由 [`crate::session_store::list_sessions`] 用首条用户消息推导补齐。
     pub title: Option<String>,
-    /// Creation time, epoch milliseconds.
+    /// 创建时间，epoch 毫秒。
     pub created_at: i64,
-    /// Working directory.
+    /// 工作目录。
     pub cwd: String,
-    /// Durable message count.
+    /// 持久化消息条数。
     pub message_count: usize,
-    /// Highest seq.
+    /// 已折叠事件的最高 seq。
     pub last_seq: u64,
 }
 
-/// A whole session as a pane renders it.
+/// 一个会话在面板里的完整形态：transcript 加全部整值投影。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionViewDto {
-    /// Session id.
+    /// 会话 id。
     pub id: String,
-    /// Recorded title, when one exists.
+    /// 记录下来的标题（存在时才有）。
     pub title: Option<String>,
-    /// Working directory the session was created in.
+    /// 创建会话时的工作目录。
     pub cwd: String,
-    /// Creation time, epoch milliseconds.
+    /// 创建时间，epoch 毫秒。
     pub created_at: i64,
-    /// Highest seq.
+    /// 已记录的最大事件 seq。
     pub last_seq: u64,
-    /// The transcript, oldest first.
+    /// transcript，从旧到新。
     pub messages: Vec<UiMessage>,
-    /// Whole-value projections of the folded session, keyed by projection key.
+    /// 折叠后会话的整值投影，按投影 key 索引；key 集合由 runtime 的
+    /// `ProjectionService` 决定，headless 不写死。
     pub projections: serde_json::Map<String, serde_json::Value>,
 }
 
-/// List sessions, newest first.
+/// 列出会话，从新到旧。
+///
+/// # Errors
+///
+/// 列目录或读会话日志失败时透传错误；单个坏日志由下层跳过。
 pub fn list_rows(data_dir: &Path) -> Result<Vec<SessionRow>> {
     let mut rows: Vec<SessionRow> = crate::session_store::list_sessions(data_dir)?
         .into_iter()
@@ -67,7 +72,12 @@ pub fn list_rows(data_dir: &Path) -> Result<Vec<SessionRow>> {
     Ok(rows)
 }
 
-/// Read one session and project its transcript.
+/// 读一个会话并把 transcript 投影成 UI 结构。
+///
+/// # Errors
+///
+/// id 不合法返回 [`HeadlessError::InvalidSessionId`]，会话不存在返回
+/// [`HeadlessError::UnknownSession`]，日志读不了时透传会话错误。
 pub fn load_view(data_dir: &Path, id: &str) -> Result<SessionViewDto> {
     let parsed =
         SessionId::parse(id).map_err(|_| HeadlessError::InvalidSessionId(id.to_string()))?;
@@ -97,11 +107,10 @@ pub fn load_view(data_dir: &Path, id: &str) -> Result<SessionViewDto> {
     })
 }
 
-/// The title a session shows before one is recorded: the first line of the
-/// first thing the user said.
+/// 会话尚未记录标题时显示的标题：用户说的第一件事的第一行。
 ///
-/// It is derived, never stored, so the log stays the only fact. Deterministic:
-/// the same transcript always yields the same title.
+/// 只推导、不存储，日志仍是唯一事实来源；同一份 transcript 必然得到同一个标题，
+/// 所以前端可以放心地用它做去重与排序。
 pub fn derive_title(messages: &[drust_core::Message]) -> Option<String> {
     for message in messages {
         if message.role != drust_core::Role::User {
@@ -142,10 +151,10 @@ pub fn derive_title(messages: &[drust_core::Message]) -> Option<String> {
     None
 }
 
-/// How much of the first line a derived title keeps.
+/// 推导标题保留首行的字符数上限。
 const TITLE_CHARS: usize = 30;
 
-/// Strip the quotes and brackets people wrap a pasted prompt in.
+/// 去掉人们粘贴 prompt 时常包上的引号与括号，只剥首尾，不动中间内容。
 fn unquote(line: &str) -> &str {
     fn is_wrapper(ch: char) -> bool {
         matches!(
@@ -165,6 +174,7 @@ fn unquote(line: &str) -> &str {
 }
 #[cfg(test)]
 mod tests {
+    // 标题推导的纯函数测试，外加一条端到端检查：load_view 覆盖全部内建投影。
     use super::{derive_title, load_view};
     use drust_core::{Message, MessageSource};
 
@@ -184,6 +194,7 @@ mod tests {
     }
 
     #[test]
+    /// 没有记录标题时，取首条用户消息的第一行（跳过 assistant 消息）。
     fn a_session_without_a_title_derives_one_from_the_first_user_line() {
         let messages = vec![
             assistant("hello"),
@@ -194,6 +205,7 @@ mod tests {
     }
 
     #[test]
+    /// 过长首行按固定字符数截断并加 `…`，重复调用结果不变。
     fn a_long_first_line_is_truncated_deterministically() {
         let long = "x".repeat(40);
         let title = derive_title(&[user(&long)]).expect("a title");
@@ -202,18 +214,22 @@ mod tests {
     }
 
     #[test]
+    /// 空 transcript 或只有空白内容时没有标题。
     fn an_empty_transcript_has_no_title() {
         assert_eq!(derive_title(&[]), None);
         assert_eq!(derive_title(&[user("   \n  ")]), None);
     }
 
     #[test]
+    /// 粘进来的成对引号不属于标题内容。
     fn pasted_quotes_are_not_part_of_the_title() {
         let messages = vec![user("\" 解释一下为什么\n第二行")];
         assert_eq!(derive_title(&messages).as_deref(), Some("解释一下为什么"));
     }
 
     #[test]
+    /// 写一段包含标题、模型、todo、交付物、计划模式、目标的事件日志，验证视图
+    /// 覆盖内建投影集合且取值正确。
     fn load_view_exposes_the_builtin_projections() {
         use crate::paths::sessions_dir;
         use drust_core::{RunId, StepId, TraceId, TurnId};

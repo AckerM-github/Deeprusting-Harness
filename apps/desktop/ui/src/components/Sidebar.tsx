@@ -1,18 +1,33 @@
+/** 左侧会话栏：新会话按钮、会话列表（含行内重命名/删除）、搜索（最近 + 全文命中）、底部设置入口。
+ * 所有动作都是回调，状态由 App 持有；搜索输入每次按键都上抛，防抖/丢弃过期结果在 App/store 侧。
+ * 折叠时用 aria-hidden 隐藏内容（宽度动画在 CSS），DOM 保留以避免列表重建。
+ */
 import { useEffect, useRef } from "react";
 import type { ReactNode } from "react";
 import { toMillis } from "../store";
 import type { SearchHit, SessionSummary } from "../types";
 
+/** 会话栏入参；sessions 是已排序的摘要列表，搜索态与列表态互斥展示。 */
 export interface SidebarProps {
+  /** 会话摘要列表（App 已排序）。 */
   sessions: SessionSummary[];
+  /** 当前选中的会话 id；null 表示草稿态。 */
   currentId: string | null;
+  /** 侧栏是否折叠。 */
   collapsed: boolean;
+  /** 正在行内重命名的会话 id；null 表示没有。 */
   renamingId: string | null;
+  /** 搜索框的值（受控）。 */
   searchQuery: string;
+  /** 搜索请求是否在途。 */
   searchLoading: boolean;
+  /** 搜索结果；null 表示还没发起搜索。 */
   searchResults: SearchHit[] | null;
+  /** 搜索失败文案；空串表示无错误。 */
   searchError: string;
+  /** 数据来源标签（tauri / mock），显示在底部。 */
   modeLabel: string;
+  /** 版本号，显示在底部。 */
   version: string;
   onNew(): void;
   onSelect(id: string): void;
@@ -25,7 +40,7 @@ export interface SidebarProps {
   onSettings(): void;
 }
 
-/* icon sprite lives in index.html; every glyph is a <use> reference */
+/** 图标占位：sprite 定义在 index.html，这里只生成 <use> 引用。 */
 function Icon({ name }: { name: string }) {
   return (
     <svg className="icon" aria-hidden="true">
@@ -34,6 +49,7 @@ function Icon({ name }: { name: string }) {
   );
 }
 
+/** 会话时间 → 相对文案：1 分钟内“刚刚”，之后分钟/小时/天，超过一周显示日期。 */
 function relativeTime(millis: number): string {
   const diff = Date.now() - (Number(millis) || 0);
   if (diff < 60000) return "刚刚";
@@ -44,6 +60,7 @@ function relativeTime(millis: number): string {
   return date.getMonth() + 1 + " 月 " + date.getDate() + " 日";
 }
 
+/** 搜索结果条目里显示的消息角色。 */
 function roleLabel(role: string): string {
   if (role === "user") return "你";
   if (role === "assistant") return "助手";
@@ -52,8 +69,8 @@ function roleLabel(role: string): string {
   return role || "";
 }
 
-/* same algorithm as the legacy appendHighlighted(): case-insensitive
- * substring matches wrapped in <mark>, plain text in between */
+/* 与旧 appendHighlighted() 相同的算法：大小写不敏感的子串匹配包 <mark>，
+ * 其余部分作为纯文本节点插入（React 会自动转义，不能拼 HTML 字符串）。 */
 function highlight(text: string, query: string): ReactNode[] {
   const source = String(text || "");
   const needle = String(query || "");
@@ -75,8 +92,8 @@ function highlight(text: string, query: string): ReactNode[] {
   return nodes;
 }
 
-/* The inline editor keeps its own focus: the list must not steal it when a
- * background session refresh re-renders the row. */
+/* 行内重命名输入框自己管理焦点：后台会话刷新导致行重渲染时，列表不能把焦点抢走。
+ * 用 defaultValue 受控一次即可，避免每次父层刷新都覆盖用户正在输入的内容。 */
 function RenameInput({
   sessionId,
   title,
@@ -125,6 +142,7 @@ function RenameInput({
   );
 }
 
+/** 会话栏；搜索框有值时用命中列表替换“最近”列表，两者不并存。 */
 export function Sidebar({
   sessions,
   currentId,
@@ -150,6 +168,7 @@ export function Sidebar({
   const searchActive = query !== "";
   const hits = searchResults && Array.isArray(searchResults) ? searchResults : [];
 
+  /* 搜索态占位文案的优先级：加载中 > 错误 > 无结果 > 命中总数。 */
   let searchEmptyText = "";
   if (searchActive) {
     if (searchLoading) searchEmptyText = "搜索中…";
@@ -220,7 +239,7 @@ export function Sidebar({
                   if (!target || typeof target.closest !== "function") return;
                   if (target.closest(".session-rename-input")) return;
                   if (target.closest("[data-act]")) return;
-                  /* clicking elsewhere in the list abandons an inline rename */
+                  /* 点击列表其他位置等同放弃行内重命名（与旧页面一致）。 */
                   if (renamingId) onCancelRename();
                   onSelect(session.id);
                 }}

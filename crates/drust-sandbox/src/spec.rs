@@ -1,40 +1,44 @@
+//! 沙箱策略与命令规格的数据类型。
+//!
+//! 这里只定义“能做什么”和“要跑什么”，不做策略判断；判断在 [`crate::check_path`]
+//! 与具体沙箱实现里。序列化统一用 kebab-case，便于原样转发进会话事件。
+
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// What a caller intends to do with a path.
+/// 调用方想对路径做什么。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PathAccess {
-    /// Open for reading.
+    /// 以读取方式打开。
     Read,
-    /// Create, modify or delete.
+    /// 创建、修改或删除。
     Write,
-    /// Launch or otherwise treat as executable.
+    /// 启动，或按可执行文件对待。
     Execute,
 }
 
-/// How much a sandbox is allowed to do.
+/// 沙箱被允许做到什么程度。
 ///
-/// Serialisation uses kebab-case names (`read-only`, `workspace-write`,
-/// `danger-full-access`) so the wire form can be forwarded to session events
-/// unchanged.
+/// 序列化用 kebab-case 名字（`read-only`、`workspace-write`、`danger-full-access`），
+/// 这样线上格式可以原样转发给会话事件。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SandboxMode {
-    /// Read anywhere, write nowhere.
+    /// 任何位置可读，任何位置不可写。
     ReadOnly,
-    /// Read anywhere, write only below `root`.
+    /// 任何位置可读，只在 `root` 之下可写。
     WorkspaceWrite {
-        /// Workspace root; writes are confined below it.
+        /// 工作区根；写入被限制在其下。
         root: PathBuf,
     },
-    /// No confinement at all.
+    /// 完全没有隔离。
     DangerFullAccess,
 }
 
 impl SandboxMode {
-    /// Wire name, e.g. `"workspace-write"`.
+    /// 线上名字，例如 `"workspace-write"`。
     pub fn name(&self) -> &'static str {
         match self {
             Self::ReadOnly => "read-only",
@@ -43,7 +47,7 @@ impl SandboxMode {
         }
     }
 
-    /// The writable root of a workspace sandbox, if any.
+    /// 工作区沙箱的可写根（若有）。
     pub fn workspace_root(&self) -> Option<&std::path::Path> {
         match self {
             Self::WorkspaceWrite { root } => Some(root.as_path()),
@@ -51,30 +55,29 @@ impl SandboxMode {
         }
     }
 
-    /// Whether writes are confined by the workspace root.
+    /// 写入是否被工作区根限制。
     pub fn is_workspace_write(&self) -> bool {
         matches!(self, Self::WorkspaceWrite { .. })
     }
 }
 
-/// One command to run inside a sandbox.
+/// 一条要在沙箱里运行的命令。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandSpec {
-    /// Executable path or bare program name.
+    /// 可执行文件路径或裸程序名。
     pub program: String,
-    /// Arguments, already split; the sandbox quotes them for the platform.
+    /// 已拆分好的参数；由沙箱按平台规则加引号。
     pub args: Vec<String>,
-    /// Working directory for the child.
+    /// 子进程的工作目录。
     pub cwd: PathBuf,
-    /// Extra environment variables; `("K","V")` sets `K=V` in addition to the
-    /// inherited environment.
+    /// 额外环境变量；`("K","V")` 在继承的环境之上设置 `K=V`。
     pub env: Vec<(String, String)>,
-    /// Kill the child after this many milliseconds. `None` means no timeout.
+    /// 超过这么多毫秒就杀死子进程。`None` 表示不超时。
     pub timeout_ms: Option<u64>,
 }
 
 impl CommandSpec {
-    /// Build a spec without environment overrides or a timeout.
+    /// 构造一个不带环境覆盖、不带超时的规格。
     pub fn new(program: impl Into<String>, cwd: impl Into<PathBuf>) -> Self {
         Self {
             program: program.into(),
@@ -85,13 +88,13 @@ impl CommandSpec {
         }
     }
 
-    /// Append one argument.
+    /// 追加一个参数。
     pub fn arg(mut self, arg: impl Into<String>) -> Self {
         self.args.push(arg.into());
         self
     }
 
-    /// Append many arguments.
+    /// 追加多个参数。
     pub fn args<I, S>(mut self, args: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -101,7 +104,7 @@ impl CommandSpec {
         self
     }
 
-    /// Add or replace one environment variable.
+    /// 添加或替换一个环境变量（同键后者覆盖前者）。
     pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         let key = key.into();
         let value = value.into();
@@ -110,26 +113,26 @@ impl CommandSpec {
         self
     }
 
-    /// Set the timeout in milliseconds.
+    /// 设置超时（毫秒）。
     pub fn timeout_ms(mut self, timeout_ms: u64) -> Self {
         self.timeout_ms = Some(timeout_ms);
         self
     }
 }
 
-/// Result of one sandboxed command.
+/// 一条沙箱命令的结果。
 ///
-/// A timed-out command keeps whatever output was captured before the kill and
-/// reports `status: None`; the caller decides whether that is a failure.
+/// 超时被杀的进程保留杀死前捕获的输出，并报告 `status: None`；由调用方决定
+/// 这是否算失败。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CommandOutput {
-    /// Exit code, if the process exited on its own and reported one.
+    /// 退出码；仅当进程自行退出并报告了退出码时存在。
     pub status: Option<i32>,
-    /// Captured standard output, decoded as UTF-8 with lossy replacement.
+    /// 捕获的标准输出，按 UTF-8 解码，非法字节用替换字符。
     pub stdout: String,
-    /// Captured standard error, decoded as UTF-8 with lossy replacement.
+    /// 捕获的标准错误，按 UTF-8 解码，非法字节用替换字符。
     pub stderr: String,
-    /// Whether the command was killed because it exceeded its timeout.
+    /// 命令是否因超过超时而被杀。
     pub timed_out: bool,
 }
 
@@ -139,6 +142,7 @@ mod tests {
 
     use super::*;
 
+    // 线上名字和 JSON 形式是协议的一部分，改动即破坏兼容。
     #[test]
     fn mode_wire_names_are_kebab_case() {
         assert_eq!(SandboxMode::ReadOnly.name(), "read-only");
@@ -163,6 +167,7 @@ mod tests {
         );
     }
 
+    // builder 依次合并参数；env 同键时后者覆盖前者。
     #[test]
     fn spec_builder_collects_args_and_env() {
         let spec = CommandSpec::new("cmd", Path::new("C:\\"))
@@ -177,6 +182,7 @@ mod tests {
         assert_eq!(spec.timeout_ms, Some(300));
     }
 
+    // 规格与输出都必须能 JSON 往返，事件日志依赖这一点。
     #[test]
     fn spec_and_output_round_trip_through_json() {
         let spec = CommandSpec::new("cmd", Path::new("C:\\work"))

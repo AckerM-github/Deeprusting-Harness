@@ -1,4 +1,7 @@
-//! What the loop writes, and does not write, when a tool needs approval.
+//! 工具需要审批时，循环写入（以及不写入）哪些事件。
+//!
+//! 覆盖 Allow / Deny / Ask 三种策略与审批超时；断言的是事件序列、配对结果与
+//! 折叠后的视图，而不只是返回值。
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -84,7 +87,7 @@ fn done_reply() -> ModelReply {
     reply("done", vec![], FinishReason::Stop)
 }
 
-/// A tool that always needs approval and counts how often it actually ran.
+/// 总是需要审批的工具，并统计它实际运行了几次。
 struct Danger {
     executed: Arc<AtomicUsize>,
 }
@@ -119,7 +122,7 @@ impl Tool for Danger {
     }
 }
 
-/// An approver that never answers, so only the timeout can settle the request.
+/// 永远不回答的 approver，因此只有超时能结束这次请求。
 struct NeverApprover;
 
 #[async_trait]
@@ -192,6 +195,7 @@ fn danger_registry(executed: Arc<AtomicUsize>) -> Registry {
     tools
 }
 
+/// Allow 策略直接执行工具，不写任何 `approval.` 事件。
 #[tokio::test]
 async fn allow_policy_runs_the_tool_without_approval_events() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -212,6 +216,7 @@ async fn allow_policy_runs_the_tool_without_approval_events() {
     );
 }
 
+/// Deny 策略不执行工具，但仍写一条失败且与调用配对的 tool.result。
 #[tokio::test]
 async fn deny_policy_skips_the_tool_and_pairs_the_result() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -245,6 +250,7 @@ async fn deny_policy_skips_the_tool_and_pairs_the_result() {
     assert!(view.issues.is_empty());
 }
 
+/// Ask + AllowAll 记录 requested/decided 两条事件，决定紧跟在请求之后，工具成功执行。
 #[tokio::test]
 async fn ask_with_allow_all_records_request_and_decision() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -292,6 +298,7 @@ async fn ask_with_allow_all_records_request_and_decision() {
     assert!(results[0].error_code.is_none());
 }
 
+/// Ask + DenyAll 记录拒绝决定，工具不执行、结果错误码为 approval_rejected。
 #[tokio::test]
 async fn ask_with_deny_all_records_rejection_and_skips_the_tool() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -319,6 +326,7 @@ async fn ask_with_deny_all_records_rejection_and_skips_the_tool() {
     assert_eq!(results[0].error_code.as_deref(), Some("approval_rejected"));
 }
 
+/// approver 不回答时超时记为 Unavailable，工具跳过且结果带 approval_unavailable。
 #[tokio::test]
 async fn ask_with_timeout_records_unavailable_and_skips_the_tool() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -349,6 +357,7 @@ async fn ask_with_timeout_records_unavailable_and_skips_the_tool() {
     );
 }
 
+/// 审批 id 由 call id 确定性推导，格式为 `apv_` 加 16 位小写十六进制。
 #[test]
 fn approval_id_is_deterministic_and_well_formed() {
     let call = CallId::new();
@@ -366,6 +375,7 @@ fn approval_id_is_deterministic_and_well_formed() {
     assert_ne!(first, approval_id_for(&CallId::new()));
 }
 
+/// Ask 的 run 日志保持 seq 连续、fold 无 issue，最终 checkpoint 记下审批决定。
 #[tokio::test]
 async fn ask_run_keeps_the_log_foldable_and_records_the_decision() {
     let dir = tempfile::tempdir().expect("tempdir");

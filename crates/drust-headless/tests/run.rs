@@ -1,7 +1,8 @@
-//! Headless turns driven end to end against a scripted OpenAI-compatible server.
+//! headless 单轮 turn 的端到端测试：真实 HTTP 流式、真实 loop、真实会话日志、
+//! 真实 fold 与遥测文件；唯一被替换掉的是模型（用本地假 server 回放固定响应）。
 //!
-//! These tests exercise the real path: HTTP streaming, the loop, the session
-//! log, the fold, and the telemetry files. The only thing faked is the model.
+//! 不变量：测试自己起 TCP 监听，不访问外网；每个用例用独立临时数据目录，互不
+//! 污染；断言覆盖会话日志、trace、usage 三份落盘产物。
 
 use std::path::Path;
 use std::sync::Arc;
@@ -16,16 +17,15 @@ use drust_headless::{
     HeadlessError, OutputMode, TurnEvent,
 };
 
-/// One canned streaming reply: a text delta, then a usage-bearing stop chunk.
+/// 一段固定的 OpenAI 兼容流式响应：文本增量，然后带 usage 的 stop 帧。
 const HELLO_BODY: &str = concat!(
     "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello \"},\"finish_reason\":null}]}\n\n",
     "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"world\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\n",
     "data: [DONE]\n\n"
 );
 
-/// One canned streaming reply in the Anthropic Messages wire shape: the start
-/// frame carries the input usage, the delta frame carries the text, and the
-/// finish frames carry the stop reason and the output usage.
+/// 同一轮对话的 Anthropic Messages 协议形态：start 帧带输入 usage，delta 帧带
+/// 文本，收尾帧带 stop reason 与输出 usage。
 const ANTHROPIC_BODY: &str = concat!(
     "event: message_start\n",
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"test-model\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\n",
@@ -47,7 +47,7 @@ struct FakeServer {
 }
 
 impl FakeServer {
-    /// Serve `body` as an SSE response to every request, recording each one.
+    /// 对每个请求都回同一段 SSE 响应，同时把收到的请求原文记录下来供断言。
     async fn start(body: &'static str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("addr");
@@ -79,8 +79,7 @@ impl FakeServer {
     }
 }
 
-/// Read one HTTP request completely so the client is never writing into a
-/// half-closed socket.
+/// 完整读完一个 HTTP 请求再返回，避免客户端还在写时服务端已关闭连接。
 async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<String> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -101,12 +100,14 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<String> {
     }
 }
 
+// 只从请求头里取 Content-Length；取不到时按 0 处理，请求没有 body 也能继续。
 fn content_length(head: &str) -> Option<usize> {
     head.lines()
         .find_map(|line| line.strip_prefix("Content-Length: "))
         .and_then(|value| value.trim().parse().ok())
 }
 
+// 测试用配置：指向本地假 server、关闭 workspace diff、不装沙箱，其余取默认值。
 fn config(root: &Path, base_url: &str) -> HeadlessConfig {
     HeadlessConfig {
         data_dir: root.to_path_buf(),
@@ -135,6 +136,7 @@ fn config(root: &Path, base_url: &str) -> HeadlessConfig {
     }
 }
 
+// 按行读文本文件；日志与 trace 都是 JSONL，一行一个事件。
 fn read_lines(path: &Path) -> Vec<String> {
     std::fs::read_to_string(path)
         .expect("read file")
@@ -143,6 +145,8 @@ fn read_lines(path: &Path) -> Vec<String> {
         .collect()
 }
 
+// 一轮跑完应同时留下会话日志（12 行）、trace（3 条）与 usage 账本（1 条），且
+// trace 不含 prompt 原文。
 #[tokio::test]
 async fn a_turn_writes_the_log_the_trace_and_the_usage_ledger() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -199,6 +203,7 @@ async fn a_turn_writes_the_log_the_trace_and_the_usage_ledger() {
     assert!(bodies[0].contains("be brief"));
 }
 
+// 指定已有会话再跑一轮：复用同一文件，事件追加而新开文件。
 #[tokio::test]
 async fn a_named_session_accumulates_turns_in_one_file() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -223,6 +228,7 @@ async fn a_named_session_accumulates_turns_in_one_file() {
     assert_eq!(sessions[0].messages, 4);
 }
 
+// 已完成的会话没有可续的 run：报 NothingToResume，且日志一个字节都不变。
 #[tokio::test]
 async fn resuming_a_finished_session_is_refused_without_writing() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -241,6 +247,7 @@ async fn resuming_a_finished_session_is_refused_without_writing() {
     assert_eq!(read_lines(Path::new(&outcome.session_path)), before);
 }
 
+// 空白 prompt 在装配 provider 之前就按 BadUsage 拒绝，假 server 收不到任何请求。
 #[tokio::test]
 async fn an_empty_prompt_never_reaches_the_provider() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -251,6 +258,7 @@ async fn an_empty_prompt_never_reaches_the_provider() {
     assert!(server.request_bodies().await.is_empty());
 }
 
+// 缺端点/缺 key 时在写任何文件之前就报 Provider 错误，sessions 目录都不会创建。
 #[tokio::test]
 async fn a_config_without_an_endpoint_is_rejected_before_any_file() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -263,6 +271,8 @@ async fn a_config_without_an_endpoint_is_rejected_before_any_file() {
     assert!(matches!(error, HeadlessError::Provider(_)));
     assert!(!dir.path().join("sessions").exists());
 }
+// 流式路径的事件顺序：turn_started → 文本增量/assistant 消息/usage → turn_finished，
+// 且 JSON 字段名（camelCase、type/kind）是前端依赖的 wire 形状。
 #[tokio::test]
 async fn a_stream_reports_a_turn_in_order_and_ends_with_the_reason() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -331,7 +341,7 @@ async fn a_stream_reports_a_turn_in_order_and_ends_with_the_reason() {
         other => panic!("last event should be turn_finished, got {other:?}"),
     }
 
-    // The wire shape the window switches on.
+    // 前端按这些字段名分支，改字段等于破坏协议。
     let json = serde_json::to_value(events.last().expect("last")).expect("json");
     assert_eq!(json["type"], "turn_finished");
     assert_eq!(json["status"], "completed");
@@ -343,8 +353,8 @@ async fn a_stream_reports_a_turn_in_order_and_ends_with_the_reason() {
     assert!(started["sessionId"].is_string());
     assert!(started["runId"].is_string());
 }
-/// Children are real logs, but they belong to the delegation tree, not the
-/// sidebar: `list_sessions` must hide sessions whose origin is `subagent`.
+// 子 agent 会话是真实日志，但属于委派树而不是侧边栏：list_sessions 必须过滤掉
+// origin = subagent 的会话。
 #[test]
 fn subagent_sessions_stay_out_of_the_session_list() {
     use drust_core::{now_ms, SessionId};
@@ -381,6 +391,8 @@ fn subagent_sessions_stay_out_of_the_session_list() {
     assert_eq!(rows[0].origin, "headless");
 }
 
+// 配置了单价后 usage 记录带 priced=true 与 cost_usd，且顶层会话不带
+// parent_session_id。
 #[tokio::test]
 async fn a_configured_price_table_prices_the_usage_record() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -395,11 +407,12 @@ async fn a_configured_price_table_prices_the_usage_record() {
     let record: serde_json::Value = serde_json::from_str(&usage[0]).expect("usage json");
     assert_eq!(record["priced"], true);
     let cost = record["cost_usd"].as_f64().expect("cost");
-    // 5 input tokens at $1/M plus 2 output tokens at $2/M.
+    // 5 个输入 token × $1/M + 2 个输出 token × $2/M = 0.000009 美元。
     assert!((cost - 0.000_009).abs() < 1e-12, "cost was {cost}");
     assert!(record.get("parent_session_id").is_none());
 }
 
+// 价格表里没有的模型记为 priced=false、cost_usd=0，而不是报错或猜一个价格。
 #[tokio::test]
 async fn an_unknown_model_is_recorded_as_unpriced() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -414,6 +427,7 @@ async fn an_unknown_model_is_recorded_as_unpriced() {
     assert_eq!(record["cost_usd"], 0.0);
 }
 
+// plan_mode 既要写进会话日志（plan.mode 事件），也要真的出现在发给模型的提示词里。
 #[tokio::test]
 async fn plan_mode_is_recorded_and_reaches_the_prompt() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -435,6 +449,7 @@ async fn plan_mode_is_recorded_and_reaches_the_prompt() {
     );
 }
 
+// 没有 goal 时即使 goal_rounds=4 也只跑一轮：自动续跑只由 active goal 触发。
 #[tokio::test]
 async fn a_session_without_a_goal_runs_only_one_turn() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -453,7 +468,7 @@ async fn a_session_without_a_goal_runs_only_one_turn() {
     assert_eq!(server.request_bodies().await.len(), 1);
 }
 
-/// The provider/model pair the log recorded as selected.
+/// 从日志里取出 model.selected 记录的 provider/model 组合。
 fn selected_model(lines: &[String]) -> (String, String) {
     for line in lines {
         let event: serde_json::Value = serde_json::from_str(line).expect("log json");
@@ -473,8 +488,8 @@ fn selected_model(lines: &[String]) -> (String, String) {
     panic!("no model.selected event in {lines:#?}");
 }
 
-/// The registry turns two fields -- the kind and the endpoint -- into a
-/// different wire. Everything else about the turn stays the same.
+// 注册表把 kind 与端点两个字段翻译成不同的 wire 协议；一轮 turn 的其它行为不变。
+// deepseek 与 anthropic 各走各的路径与鉴权头；日志只记 kind、绝不落 api key。
 #[tokio::test]
 async fn the_provider_kind_selects_the_wire_and_appears_in_the_log() {
     let deepseek_dir = tempfile::tempdir().expect("tempdir");
@@ -485,7 +500,7 @@ async fn the_provider_kind_selects_the_wire_and_appears_in_the_log() {
         .expect("deepseek turn");
     assert_eq!(deepseek.text, "hello world");
 
-    // The same config, switching only the kind and the endpoint.
+    // 同一份配置，只改 kind 与端点。
     let anthropic_dir = tempfile::tempdir().expect("tempdir");
     let anthropic_server = FakeServer::start(ANTHROPIC_BODY).await;
     let mut anthropic_config = config(anthropic_dir.path(), &anthropic_server.base_url);
@@ -497,7 +512,7 @@ async fn the_provider_kind_selects_the_wire_and_appears_in_the_log() {
     assert_eq!(anthropic.input_tokens, 7);
     assert_eq!(anthropic.output_tokens, 3);
 
-    // Each kind spoke its own wire.
+    // 两种 kind 各自使用自己的协议。
     let deepseek_requests = deepseek_server.request_bodies().await;
     assert!(
         deepseek_requests[0].starts_with("POST /v1/chat/completions"),
@@ -515,7 +530,7 @@ async fn the_provider_kind_selects_the_wire_and_appears_in_the_log() {
         "anthropic sent its key header"
     );
 
-    // The log names the kind, never the key.
+    // 日志只记 kind，不记 key。
     let deepseek_lines = read_lines(Path::new(&deepseek.session_path));
     assert_eq!(
         selected_model(&deepseek_lines),
@@ -531,6 +546,7 @@ async fn the_provider_kind_selects_the_wire_and_appears_in_the_log() {
     }
 }
 
+// 未知 kind 在开工前失败：错误里点名坏 kind 并列出已知 kind，且不写会话、不发请求。
 #[tokio::test]
 async fn an_unknown_provider_kind_is_refused_with_the_known_kinds() {
     let dir = tempfile::tempdir().expect("tempdir");

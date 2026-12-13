@@ -1,16 +1,20 @@
-/// Settings for an OpenAI-compatible chat-completions endpoint.
+//! OpenAI 兼容 chat-completions 端点的配置类型。
+//!
+//! 只存值，不做校验；`/chat/completions` 的拼接与去重斜杠在 `provider` 里。
+
+/// OpenAI 兼容 chat-completions 端点的配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenAiConfig {
-    /// Endpoint root, without a trailing slash; `/chat/completions` is appended.
+    /// 端点根，末尾不带斜杠；使用时会拼上 `/chat/completions`。
     pub base_url: String,
-    /// Bearer token sent in the `Authorization` header.
+    /// 放在 `Authorization` 头里的 Bearer token。
     pub api_key: String,
-    /// Default model id used when a request does not name one.
+    /// 请求未指定模型时使用的默认模型 id。
     pub model: String,
 }
 
 impl OpenAiConfig {
-    /// DeepSeek's OpenAI-compatible endpoint.
+    /// DeepSeek 的 OpenAI 兼容端点。
     pub fn deepseek(api_key: impl Into<String>) -> Self {
         Self {
             base_url: "https://api.deepseek.com/v1".to_string(),
@@ -19,7 +23,7 @@ impl OpenAiConfig {
         }
     }
 
-    /// OpenAI's own endpoint.
+    /// OpenAI 官方端点。
     pub fn openai(api_key: impl Into<String>) -> Self {
         Self {
             base_url: "https://api.openai.com/v1".to_string(),

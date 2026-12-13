@@ -1,8 +1,9 @@
-//! The event stream a desktop draws: the loop's callbacks as JSON.
+//! 桌面端要画的事件流：把 agent loop 的回调翻译成 JSON 事件。
 //!
-//! The session log is the record of what happened; this stream is how it
-//! arrives. It carries no state of its own, so a dropped event never costs a
-//! turn — the log can always be re-read to rebuild the view.
+//! 会话日志是“发生了什么”的记录，本模块只是它到达 UI 的方式。事件本身不携带
+//! 权威状态，丢一条也不会丢一轮：任何时候都能重读日志重建视图。
+//!
+//! 本模块不写日志、不做持久化；唯一的跨调用状态是累计 token 数与当前 run_id。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -16,32 +17,35 @@ use drust_runtime::drust_tools::ToolOutcome;
 use serde::Serialize;
 use tokio::sync::mpsc::UnboundedSender;
 
-/// One message as a UI needs it: flattened text, calls, and flags.
+/// 按 UI 需要摊平的一条消息：文本、工具调用与标志位。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiMessage {
-    /// Conversation role.
+    /// 角色，小写字符串（system / user / assistant / tool / developer）。
     pub role: String,
-    /// Text parts joined with a blank line.
+    /// 所有文本部分用空行拼成的一段文本。
     pub text: String,
-    /// Reasoning text, when the model produced some.
+    /// 推理文本；模型没给推理内容时序列化时省略该字段。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
-    /// Tool calls the assistant asked for.
+    /// assistant 发起的工具调用；为空时序列化时省略该字段。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<UiToolCall>,
-    /// For a tool result, the call it answers.
+    /// tool result 对应回答的调用 id；非 tool 消息为 `None`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
-    /// Whether a tool result is an error.
+    /// 该 tool result 是否为错误；为 false 时序列化时省略该字段。
     #[serde(skip_serializing_if = "is_false")]
     pub is_error: bool,
-    /// Creation time, epoch milliseconds.
+    /// 创建时间，epoch 毫秒。
     pub created_at: i64,
 }
 
 impl UiMessage {
-    /// Flatten a durable message for display.
+    /// 把一条持久化消息摊平成展示用结构。
+    ///
+    /// 图片部分会被丢弃：事件流只承载可序列化的文本与调用，UI 需要图时自己按
+    /// 会话日志取。
     pub fn from_message(message: &Message) -> Self {
         let mut text = String::new();
         let mut reasoning = String::new();
@@ -91,19 +95,19 @@ impl UiMessage {
     }
 }
 
-/// One tool call inside a message.
+/// 消息里的一次工具调用。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiToolCall {
-    /// Call id the result will answer.
+    /// 调用 id，tool result 用它配对。
     pub id: String,
-    /// Tool name.
+    /// 工具名。
     pub name: String,
-    /// Raw argument JSON, exactly as the model produced it.
+    /// 原始参数 JSON，与模型产出时逐字节一致，不做解析或重排。
     pub arguments: String,
 }
 
-/// Why a turn stopped, in the shape a UI switches on.
+/// 一轮停止的原因，形状便于前端直接按 `kind` 分支处理。
 #[derive(Debug, Clone, Serialize)]
 #[serde(
     tag = "kind",
@@ -111,44 +115,44 @@ pub struct UiToolCall {
     rename_all_fields = "camelCase"
 )]
 pub enum UiTurnReason {
-    /// The model finished answering.
+    /// 模型正常答完。
     Completed,
-    /// A human or the process stopped the turn.
+    /// 被人或进程中止。
     Aborted {
-        /// Who stopped it.
+        /// 谁中止的（user / provider / disposed）。
         by: String,
-        /// Optional detail.
+        /// 可选说明；没有时序列化省略。
         #[serde(skip_serializing_if = "Option::is_none")]
         message: Option<String>,
     },
-    /// Something failed.
+    /// 出错导致本轮结束。
     Error {
-        /// Human-readable failure.
+        /// 可读的失败信息。
         message: String,
-        /// Stable code.
+        /// 稳定的错误码，脚本可据此分支；没有时省略。
         #[serde(skip_serializing_if = "Option::is_none")]
         code: Option<String>,
     },
-    /// The step budget ran out.
+    /// 撞到步数预算。
     MaxSteps {
-        /// Configured limit.
+        /// 配置的上限。
         limit: u32,
     },
-    /// The token budget ran out.
+    /// 撞到 token 预算。
     MaxTokens {
-        /// Configured limit.
+        /// 配置的上限。
         #[serde(skip_serializing_if = "Option::is_none", rename = "limit")]
         limit: Option<u64>,
     },
-    /// A policy blocked the turn.
+    /// 被策略拦截。
     Blocked {
-        /// Why.
+        /// 拦截原因。
         message: String,
     },
 }
 
 impl UiTurnReason {
-    /// Project a durable turn reason.
+    /// 把持久化的停止原因投影成 UI 结构，枚举分支一一对应。
     pub fn from_reason(reason: &TurnReason) -> Self {
         match reason {
             TurnReason::Completed => Self::Completed,
@@ -169,7 +173,7 @@ impl UiTurnReason {
     }
 }
 
-/// Everything a running turn reports, in order.
+/// 运行中的一轮按顺序上报的全部事件。
 #[derive(Debug, Clone, Serialize)]
 #[serde(
     tag = "type",
@@ -177,119 +181,116 @@ impl UiTurnReason {
     rename_all_fields = "camelCase"
 )]
 pub enum TurnEvent {
-    /// A run began in a session.
+    /// 会话里开始了一轮 run。
     TurnStarted {
-        /// Session the run belongs to.
+        /// run 所属会话 id。
         session_id: String,
-        /// Run id.
+        /// run id。
         run_id: String,
     },
-    /// Streaming assistant text.
+    /// assistant 文本增量（流式）。
     TextDelta {
-        /// Appended text.
+        /// 本次追加的文本。
         text: String,
     },
-    /// Streaming reasoning text.
+    /// assistant 推理文本增量（流式）。
     ReasoningDelta {
-        /// Appended text.
+        /// 本次追加的推理文本。
         text: String,
     },
-    /// One durable assistant message.
+    /// 一条已落盘的 assistant 消息（增量结束后给出完整消息）。
     AssistantMessage {
-        /// The message.
+        /// 摊平后的消息。
         message: UiMessage,
     },
-    /// A tool is about to run.
+    /// 一个工具即将执行。
     ToolCallStarted {
-        /// Call id.
+        /// 调用 id，与随后的 ToolFinished 配对。
         call_id: String,
-        /// Tool name.
+        /// 工具名。
         name: String,
-        /// Raw argument JSON.
+        /// 原始参数 JSON。
         arguments: String,
     },
-    /// A tool returned.
+    /// 一个工具执行完毕。
     ToolFinished {
-        /// Call id.
+        /// 调用 id，与 ToolFinished 的 call_id 配对。
         call_id: String,
-        /// Tool name.
+        /// 工具名。
         name: String,
-        /// Whether the tool failed.
+        /// 该调用是否失败。
         is_error: bool,
-        /// Result text.
+        /// 结果文本；错误时是错误信息。
         content: String,
-        /// Wall-clock milliseconds.
+        /// 工具执行耗时，毫秒。
         duration_ms: u64,
     },
-    /// Running token totals.
+    /// 截止当前的累计 token 用量。
     Usage {
-        /// Prompt tokens so far.
+        /// 累计输入 token。
         input_tokens: u64,
-        /// Completion tokens so far.
+        /// 累计输出 token。
         output_tokens: u64,
     },
-    /// Older messages were replaced by a summary.
+    /// 旧消息被摘要替换（压缩完成）。
     Compacted {
-        /// Deterministic compaction id.
+        /// 确定性的压缩 id。
         id: String,
-        /// How many messages were replaced.
+        /// 被替换掉的消息条数。
         covered: usize,
-        /// Estimated size of the summary.
+        /// 摘要的估算 token 数。
         summary_tokens: u64,
     },
-    /// The run reached a terminal status.
+    /// 本轮到达终止状态；由 runner 而不是 loop 发出。
     TurnFinished {
-        /// Terminal status.
+        /// 终止状态。
         status: String,
-        /// Final assistant text.
+        /// 最终的 assistant 文本。
         final_text: String,
-        /// Why it stopped.
+        /// 停止原因。
         reason: UiTurnReason,
     },
-    /// The run failed outside the loop's own reporting.
+    /// loop 自身报告之外发生的失败（装配、驱动错误等）。
     Error {
-        /// Human-readable failure.
+        /// 可读的失败信息。
         message: String,
     },
-    /// A running subagent reported one step (transient, never in the log).
+    /// 运行中的子 agent 上报了一个步骤（瞬态事件，永不进日志）。
     ///
-    /// Only the fields that apply to the event kind are present; a front end
-    /// keys on `kind`: `tool_started`, `tool_finished`, `text_delta`, or
-    /// `finished`.
+    /// 只有与该 `kind` 相关的字段会出现，前端按 `kind` 分支：`tool_started`、
+    /// `tool_finished`、`text_delta`、`finished`。
     #[serde(rename = "subagent_progress")]
     SubagentProgress {
-        /// Runtime name of the child, such as `agent-1`.
+        /// 子 agent 的运行时名字，例如 `agent-1`。
         agent: String,
-        /// What happened: `tool_started`, `tool_finished`, `text_delta`,
-        /// or `finished`.
+        /// 发生了什么：`tool_started`、`tool_finished`、`text_delta` 或 `finished`。
         kind: String,
-        /// Call id shared by a tool start and its result.
+        /// 工具开始与结果共用的调用 id，仅工具事件有。
         #[serde(skip_serializing_if = "Option::is_none")]
         call_id: Option<String>,
-        /// Tool name for a tool event.
+        /// 工具名，仅工具事件有。
         #[serde(skip_serializing_if = "Option::is_none")]
         tool: Option<String>,
-        /// Whether a finished tool call failed.
+        /// 工具调用是否失败，仅 `tool_finished` 有。
         #[serde(skip_serializing_if = "Option::is_none")]
         ok: Option<bool>,
-        /// Appended child text for `text_delta`.
+        /// 子 agent 追加的文本，仅 `text_delta` 有。
         #[serde(skip_serializing_if = "Option::is_none")]
         delta: Option<String>,
-        /// Terminal status for `finished`.
+        /// 终止状态，仅 `finished` 有。
         #[serde(skip_serializing_if = "Option::is_none")]
         status: Option<String>,
-        /// Final text or failure reason for `finished`.
+        /// 最终文本或失败原因，仅 `finished` 有。
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
 }
 
 impl TurnEvent {
-    /// Project one live subagent progress event into the turn stream.
+    /// 把一条实时的子 agent 进度投影成 turn 事件。
     ///
-    /// Progress is transient: this event is never written to the session log,
-    /// which keeps only the child's terminal `task.state`. The fields shared by
-    /// all kinds (agent, kind) are always present; the rest depend on `kind`.
+    /// 进度是瞬态的：这类事件永不写进会话日志，日志只留子 agent 最终的
+    /// `task.state`。所有 kind 共有 agent、kind 两个字段，其余字段随 kind 变化。
     pub fn from_agent_progress(progress: &AgentProgress) -> Self {
         match progress {
             AgentProgress::ToolStarted { agent, call, tool } => Self::SubagentProgress {
@@ -345,7 +346,7 @@ impl TurnEvent {
     }
 }
 
-/// Turns loop callbacks into events on a channel.
+/// 把 loop 回调转成 channel 上的事件。
 pub struct StreamHooks {
     tx: UnboundedSender<TurnEvent>,
     session_id: String,
@@ -355,7 +356,7 @@ pub struct StreamHooks {
 }
 
 impl StreamHooks {
-    /// Build a stream for one session.
+    /// 为某个会话构造一条事件流。
     pub fn new(session_id: impl Into<String>, tx: UnboundedSender<TurnEvent>) -> Self {
         Self {
             tx,
@@ -366,12 +367,14 @@ impl StreamHooks {
         }
     }
 
-    /// Send one event, ignoring a closed receiver.
+    /// 发送一个事件；接收端已关闭时静默丢弃。
+    ///
+    /// 前端断开不应让 turn 失败，所以这里不返回错误。
     pub fn send(&self, event: TurnEvent) {
         let _ = self.tx.send(event);
     }
 
-    /// Report the terminal state; called by the runner, not the loop.
+    /// 上报终止状态；由 runner 调用，loop 不负责这一步。
     pub fn finished(&self, status: RunStatus, text: &str, reason: &TurnReason) {
         self.send(TurnEvent::TurnFinished {
             status: status_name(status).to_string(),
@@ -380,7 +383,7 @@ impl StreamHooks {
         });
     }
 
-    /// Report a failure the loop could not turn into a session event.
+    /// 上报 loop 没能转成会话事件的失败。
     pub fn failed(&self, message: impl Into<String>) {
         self.send(TurnEvent::Error {
             message: message.into(),
@@ -474,10 +477,12 @@ impl RunHooks for StreamHooks {
     }
 }
 
+// serde 的 skip_serializing_if 需要按引用判断；false 是默认值，不必出现在 JSON 里。
 fn is_false(value: &bool) -> bool {
     !*value
 }
 
+// 这些字面量是 JSON 输出的取值，属对外契约。
 fn role_name(role: Role) -> &'static str {
     match role {
         Role::System => "system",
@@ -488,6 +493,7 @@ fn role_name(role: Role) -> &'static str {
     }
 }
 
+// 同上：中止来源的字符串取值前端会直接展示或匹配，别改拼写。
 fn abort_by(by: AbortBy) -> &'static str {
     match by {
         AbortBy::User => "user",
@@ -496,6 +502,7 @@ fn abort_by(by: AbortBy) -> &'static str {
     }
 }
 
+// 终止状态字符串；run.rs 的文本摘要与 JSON 共用同一套拼写。
 fn status_name(status: RunStatus) -> &'static str {
     match status {
         RunStatus::Running => "running",
@@ -505,13 +512,14 @@ fn status_name(status: RunStatus) -> &'static str {
     }
 }
 
-/// Seconds since the epoch, for the UI's relative timestamps.
+/// 当前时间，epoch 毫秒，供 UI 算相对时间。
 pub fn now_millis() -> i64 {
     now_ms()
 }
 
 #[cfg(test)]
 mod tests {
+    // 只测子 agent 进度 → 事件的映射与 JSON 形状（前端按这些字段解析）。
     use super::*;
     use drust_core::CallId;
 
@@ -520,6 +528,7 @@ mod tests {
     }
 
     #[test]
+    /// 工具开始事件序列化后带 `type=subagent_progress`、kind、agent、callId、tool。
     fn a_tool_start_serializes_as_subagent_progress() {
         let progress = AgentProgress::ToolStarted {
             agent: "agent-1".to_string(),
@@ -540,6 +549,7 @@ mod tests {
     }
 
     #[test]
+    /// 四种进度各自映射成对应的 kind，不会串台。
     fn every_progress_kind_maps_to_its_own_event() {
         let tool_finished = AgentProgress::ToolFinished {
             agent: "agent-1".to_string(),

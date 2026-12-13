@@ -1,4 +1,9 @@
-//! The model-facing view of a team: several subagents in one tool call.
+//! 团队的「模型可见」一层：一次工具调用扇出多个子代理。
+//!
+//! 本文件只做参数解析（任务数、并发上限）、调用 [`run_all_with_limit`] 和
+//! 生成 `task.state` / `task.handoff` / `task.handoff.result` 效果；它不写日志，
+//! 也不实现并发控制本身。关键不变量：任务数 ≤ `MAX_TASKS`，返回结果顺序与请求
+//! 顺序一致，单个任务失败不影响其他任务。
 
 use std::sync::Arc;
 
@@ -10,36 +15,35 @@ use drust_tools::{Result, Tool, ToolContext, ToolError, ToolOutcome};
 
 use crate::{run_all_with_limit, ParentInfo, SubagentHost, SubagentSpec, TeamError};
 
-/// How many children run at once when the model does not ask for a number.
+/// 模型没指定数量时同时运行的子代理数。
 const DEFAULT_MAX_CONCURRENCY: usize = 4;
 
-/// Upper bound on both the number of tasks and the concurrency.
+/// 任务数与并发数的共同上限。
 const MAX_TASKS: usize = 8;
 
-/// How much of each child's final text is folded back into the parent context.
+/// 每个子代理最终文本折回父上下文的字符上限。
 const TEXT_LIMIT: usize = 1500;
 
-/// How long a handoff note or detail may be.
+/// 交接备注与详情允许的最大长度。
 const NOTE_LIMIT: usize = 200;
 
-/// The `team` tool: fan several delegations out, bounded and in parallel.
+/// `team` 工具：有界并发地一次扇出多个委派。
 ///
-/// Each task gets its own child session, exactly like the `subagent` tool; the
-/// difference is that the parent asks for the whole batch at once and gets one
-/// result per task back, in the order it asked for them.
+/// 每个任务像 `subagent` 工具那样各起独立子会话；区别在于父会话一次要一整批，
+/// 并按请求顺序拿回每个任务的结果。
 pub struct TeamTool {
     host: Arc<SubagentHost>,
     parent: ParentInfo,
 }
 
 impl TeamTool {
-    /// Bind the tool to a host and the parent that is calling it.
+    /// 把工具绑定到 host 与调用它的父会话。
     pub(crate) fn new(host: Arc<SubagentHost>, parent: ParentInfo) -> Self {
         Self { host, parent }
     }
 }
 
-/// The `task.state` status a finished child run reports.
+/// 子 run 结束时上报的 `task.state` 状态名。
 fn task_status(status: RunStatus) -> &'static str {
     match status {
         RunStatus::Running => "running",
@@ -49,7 +53,7 @@ fn task_status(status: RunStatus) -> &'static str {
     }
 }
 
-/// Collapse whitespace and keep at most `limit` characters.
+/// 折叠空白后只保留前 `limit` 个字符。
 fn summarize(text: &str, limit: usize) -> Option<String> {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
@@ -58,7 +62,7 @@ fn summarize(text: &str, limit: usize) -> Option<String> {
     Some(collapsed.chars().take(limit).collect())
 }
 
-/// Keep the first `limit` characters of a child's text verbatim.
+/// 原样保留子代理文本的前 `limit` 个字符，超出部分标出截断。
 fn clip(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         return text.to_string();
@@ -68,7 +72,7 @@ fn clip(text: &str, limit: usize) -> String {
     clipped
 }
 
-/// The `task.state` effect the runner turns into an event.
+/// 构造 `task.state` 效果，由 runner 统一落成事件。
 fn task_state_effect(task_id: &str, status: &str, title: String, detail: Option<String>) -> Value {
     json!({
         "task_id": task_id,
@@ -78,7 +82,7 @@ fn task_state_effect(task_id: &str, status: &str, title: String, detail: Option<
     })
 }
 
-/// One parent-to-child handoff.
+/// 一次父到子的任务交接。
 fn handoff_effect(task_id: &str, from: &str, to: &str, note: Option<String>) -> Value {
     json!({
         "task_id": task_id,
@@ -88,7 +92,7 @@ fn handoff_effect(task_id: &str, from: &str, to: &str, note: Option<String>) -> 
     })
 }
 
-/// How that handoff ended.
+/// 该次交接的结果。
 fn handoff_result_effect(
     task_id: &str,
     from: &str,
@@ -105,13 +109,14 @@ fn handoff_result_effect(
     })
 }
 
-/// One parsed task request.
+/// 一个解析后的任务请求。
 struct TaskRequest {
     prompt: String,
     system: Option<String>,
     model: Option<String>,
 }
 
+/// 校验并解析 `tasks` 参数；空数组、超过 `MAX_TASKS` 或缺少 prompt 都算参数错误。
 fn parse_tasks(value: Option<&Value>) -> Result<Vec<TaskRequest>> {
     let Some(items) = value.and_then(Value::as_array) else {
         return Err(ToolError::InvalidArgs(

@@ -1,12 +1,19 @@
+/** 工具调用确认弹窗：App 收到 bridge 的 approval 请求后，把请求塞进队列，本组件一次展示一条。
+ * 交互约束（fail-closed）：Esc、关闭按钮、点击背景、超时未答都按“拒绝”处理；
+ * 只有显式点“允许”才放行。展示上只做参数格式化，不做任何判断逻辑。
+ */
 import { useEffect, useRef } from "react";
 import type { ApprovalRequestPayload } from "../types";
 
+/** 弹窗入参：request 为 null 表示没有待确认的调用，弹窗关闭。 */
 export interface ApprovalDialogProps {
+  /** 当前要展示的审批请求；队列由 App 负责串行化。 */
   request: ApprovalRequestPayload | null;
+  /** allowed=true 表示允许，false 表示拒绝/取消。 */
   onDecide(allowed: boolean): void;
 }
 
-/* 旧 prettyArguments：能解析成 JSON 就缩进，否则原样展示。 */
+/** 工具参数格式化：能解析成 JSON 就缩进展示，否则原样输出，保证任何输入都能显示。 */
 function prettyArguments(raw: string): string {
   if (!raw) return "(无参数)";
   try {
@@ -16,7 +23,7 @@ function prettyArguments(raw: string): string {
   }
 }
 
-/* 工具调用确认：Esc / 关闭按钮 / 背景点击都按拒绝处理（fail-closed）。 */
+/** 工具调用确认弹窗。请求切换时用 showModal/close 同步原生 dialog 状态。 */
 export function ApprovalDialog({ request, onDecide }: ApprovalDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const denyRef = useRef<HTMLButtonElement | null>(null);

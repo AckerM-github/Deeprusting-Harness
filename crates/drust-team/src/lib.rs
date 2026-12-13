@@ -1,18 +1,9 @@
-//! Subagents: same-process delegation into an independent session.
+//! 子代理：在同一进程内把任务委派给一个独立会话。
 //!
-//! A subagent is not a thread and not a tool call in disguise. It is a full
-//! child session with its own log, its own context window, and its own run of
-//! the agent loop. Only a final text crosses back to the caller, so exploring a
-//! question cannot pollute the caller's transcript.
-//!
-//! [`SubagentHost`] owns what every child shares: the provider, the model, the
-//! tool set, and the directory session logs live in. [`SubagentHost::tool`]
-//! exposes the same capability to a model as the `subagent` tool, and
-//! [`run_all`] fans several specs out concurrently.
-//!
-//! [`TeamRuntime`] is the background counterpart: spawning returns at once with
-//! a name, and later calls list, wait for, message, or interrupt the children
-//! by name.
+//! 子代理不是伪装的工具调用：它有独立日志、上下文窗口与完整 agent 循环，
+//! 只有最终文本回到调用方，因此探索不会污染父会话。本模块只做委派编排，
+//! 不写父会话日志、不定义事件。[`SubagentHost`] 持有共享 provider/模型/工具集/
+//! 日志目录；[`run_all`] 并发扇出，[`TeamRuntime`] 提供后台 spawn 与按名寻址。
 
 mod error;
 mod host;
@@ -29,68 +20,72 @@ use drust_agent::BudgetLimits;
 use drust_core::{RunId, SessionId};
 use drust_session::RunStatus;
 
+/// 委派失败的错误类型与结果别名。
 pub use error::{Result, TeamError};
+/// 持有共享依赖的 host，以及按子会话构造 hooks 的工厂。
 pub use host::{HooksFactory, SubagentHost};
+/// 运行中子代理的实时进度事件、广播通道与 hooks 适配器。
 pub use progress::{
     AgentProgress, ProgressHooks, ProgressReceiver, ProgressState, ProgressTx, PROGRESS_CAPACITY,
 };
+/// 后台运行时：句柄、spawn 结果与工具种类。
 pub use runtime::{AgentHandle, SpawnedAgent, TeamRuntime, ToolKind};
+/// 面向模型的 `team` 工具：一次调用扇出多个子代理。
 pub use team_tool::TeamTool;
+/// 面向模型的 `subagent` 工具：委派一个子代理并取回其最终文本。
 pub use tool::SubagentTool;
 
-/// Where a subagent sits in the delegation tree, as seen by the caller.
+/// 子代理在委派树中的位置，以调用方视角描述。
 #[derive(Debug, Clone)]
 pub struct ParentInfo {
-    /// Session id of the caller; recorded as the child's `parent_id`.
+    /// 调用方的会话 id，会被记成子会话的 `parent_id`。
     pub session_id: SessionId,
-    /// How deep the caller already is; a child runs at `depth + 1`.
+    /// 调用方已有的委派深度；子会话在 `depth + 1` 上运行。
     pub depth: u32,
-    /// Working directory the child inherits.
+    /// 子会话继承的工作目录。
     pub cwd: PathBuf,
 }
 
-/// One request to spawn a subagent.
+/// 启动一个子代理的请求。
 #[derive(Debug, Clone, Default)]
 pub struct SubagentSpec {
-    /// The user prompt that starts the child run.
+    /// 启动子代理那一轮的用户提示词。
     pub prompt: String,
-    /// Optional system prompt; the child inherits nothing else from the parent.
+    /// 可选系统提示；除它之外子会话不从父会话继承任何内容。
     pub system: Option<String>,
-    /// Model id override; `None` uses the host's model.
+    /// 模型 id 覆盖；`None` 表示使用 host 的默认模型。
     pub model: Option<String>,
-    /// Budget caps for the child run.
+    /// 子 run 的预算上限。
     pub limits: BudgetLimits,
 }
 
-/// What a finished subagent returns to its caller.
+/// 子代理结束后回传给调用方的结果。
 ///
-/// Only this text crosses back into the parent context; the child's full
-/// transcript stays in the child's own log.
+/// 只有这里的文本会回到父上下文；子会话的完整记录留在它自己的日志里。
 #[derive(Debug, Clone)]
 pub struct SubagentOutcome {
-    /// Session id of the child log.
+    /// 子会话日志的会话 id。
     pub session_id: SessionId,
-    /// Run id inside the child session.
+    /// 子会话内的 run id。
     pub run_id: RunId,
-    /// Terminal status of the child run.
+    /// 子 run 的终态。
     pub status: RunStatus,
-    /// Last assistant text of the child run.
+    /// 子 run 最后一条 assistant 文本。
     pub text: String,
-    /// Model calls the child made.
+    /// 子会话发起的模型调用次数。
     pub steps: u32,
-    /// Tool calls the child executed.
+    /// 子会话执行的工具调用次数。
     pub tool_calls: u32,
-    /// Prompt tokens the child spent.
+    /// 子会话消耗的 prompt token 数。
     pub input_tokens: u64,
-    /// Completion tokens the child spent.
+    /// 子会话消耗的 completion token 数。
     pub output_tokens: u64,
 }
 
-/// Run several specs concurrently against the same host.
+/// 在同一个 host 上并发运行多个 spec。
 ///
-/// Every spec gets its own session, so the results are independent. Order of
-/// the returned vector matches the order of `specs`; a failure in one spec
-/// does not stop the others.
+/// 每个 spec 各起独立会话，结果互不影响；返回向量与 `specs` 顺序一致，
+/// 单个 spec 失败不会中断其他 spec。
 pub async fn run_all(
     host: &Arc<SubagentHost>,
     parent: &ParentInfo,
@@ -104,11 +99,10 @@ pub async fn run_all(
     futures::future::join_all(tasks).await
 }
 
-/// Run several specs concurrently, never more than `max_concurrency` at once.
+/// 并发运行多个 spec，同时最多 `max_concurrency` 个。
 ///
-/// Order of the returned vector matches the order of `specs`; a failure in one
-/// spec does not stop the others. Once `cancel` flips, queued specs are refused
-/// and children that are already running are stopped.
+/// 返回向量与 `specs` 顺序一致，单个 spec 失败不影响其他 spec；`cancel`
+/// 一旦置位，排队中的 spec 直接被拒绝，已在运行的子会话被停止。
 pub async fn run_all_with_limit(
     host: &Arc<SubagentHost>,
     parent: &ParentInfo,

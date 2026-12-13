@@ -1,4 +1,9 @@
-//! Loading and assembling a preset from its layers.
+//! 预设的加载与装配：把内置 TOML + 用户层折叠成一个可运行的 kernel。
+//!
+//! 负责：按“由宽到窄”的顺序叠层、把层解析成 bundle、装配 kernel、取出工具表。
+//! 不负责：运行时行（provider/policy/telemetry…）的装配——那由 runtime 工厂注册表做，
+//! 因此本文件在装配前只保留 `kind == tool` 的行。
+//! 关键不变量：加载只读，缺用户层不算错误，也绝不创建任何文件/目录。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,31 +17,31 @@ use drust_tools::{Registry, ToolSpecView};
 use crate::error::PresetError;
 use crate::host::{HostPlugin, ToolHost, HOST_PLUGIN_ID};
 
-/// The standard preset, compiled into the binary.
+/// 标准预设，编译期从仓库 `presets/standard.toml` 嵌入二进制。
 const STANDARD_PRESET: &str = include_str!("../../../presets/standard.toml");
 
-/// The minimal preset, compiled into the binary.
+/// 最小预设，编译期从仓库 `presets/minimal.toml` 嵌入二进制。
 const MINIMAL_PRESET: &str = include_str!("../../../presets/minimal.toml");
 
+// 内置预设名的白名单；顺序即产品展示顺序。
 const BUILTIN_NAMES: &[&str] = &["standard", "minimal"];
 
-/// Names of the presets compiled into the binary, in product order.
+/// 编译进二进制的内置预设名，按产品展示顺序排列。
 pub fn builtin_names() -> &'static [&'static str] {
     BUILTIN_NAMES
 }
 
-/// Everything [`load`] needs, bundled for hosts that pass loading options
-/// around.
+/// [`load`] 所需的全部输入，打包成结构体便于宿主传递。
 #[derive(Debug, Clone, Default)]
 pub struct PresetOptions {
-    /// Directory that may contain `presets/<name>.toml` and `plugins.toml`.
+    /// 可能包含 `presets/<name>.toml` 与 `plugins.toml` 的数据目录。
     pub data_dir: Option<PathBuf>,
-    /// Built-in preset name.
+    /// 内置预设名（`standard` / `minimal`）。
     pub name: String,
 }
 
 impl PresetOptions {
-    /// Options for the named built-in preset, with no user layer.
+    /// 指定内置预设名、不带用户层的选项。
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             data_dir: None,
@@ -44,14 +49,14 @@ impl PresetOptions {
         }
     }
 
-    /// Set the directory user layers are read from.
+    /// 设置用户层（`presets/<name>.toml`、`plugins.toml`）的读取目录。
     pub fn with_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Self {
         self.data_dir = Some(data_dir.into());
         self
     }
 }
 
-/// A kernel assembled from a preset, plus the tool registry its plugins filled.
+/// 由预设装配出来的 kernel，以及其插件填充好的工具表。
 #[derive(Debug)]
 pub struct Preset {
     kernel: Kernel,
@@ -59,10 +64,9 @@ pub struct Preset {
 }
 
 impl Preset {
-    /// Ids of the preset's plugins in the order they were applied.
+    /// 预设插件 id，按实际 apply 顺序排列。
     ///
-    /// The internal host plugin is not a preset row and is omitted, so this is
-    /// exactly the set of ids the bundle composed.
+    /// 内部 host 插件不是预设行，故被过滤掉；返回值正好是 bundle 组合出的 id 集合。
     pub fn ids(&self) -> Vec<&'static str> {
         self.kernel
             .applied()
@@ -72,62 +76,51 @@ impl Preset {
             .collect()
     }
 
-    /// The assembled tool registry.
+    /// 装配完成的工具表。
     ///
-    /// The returned registry is a snapshot: later [`ToolHost`] mutations are
-    /// not reflected in it, and mutating it does not affect the preset.
+    /// 返回的是快照：之后对 [`ToolHost`] 的修改不会反映进来，改这份表也不影响预设。
     pub fn tools(&self) -> Registry {
         self.host.registry().clone()
     }
 
-    /// Tool specs of every registered tool, sorted by tool name.
+    /// 所有已注册工具规格，按工具名排序。
     pub fn tool_specs(&self) -> Vec<ToolSpecView> {
         self.host.registry().specs()
     }
 
-    /// The running kernel.
+    /// 已装配、可运行的 kernel。
     pub fn kernel(&self) -> &Kernel {
         &self.kernel
     }
 }
 
-/// Load a preset and assemble it into a kernel.
+/// 加载预设并装配成 kernel。
 ///
-/// Layers are folded from broadest to narrowest, exactly as the kernel bundle
-/// model documents:
+/// 叠层顺序由宽到窄，与 kernel bundle 模型一致：
 ///
-/// 1. the built-in preset named `name` ([`builtin_names`]); an unknown name
-///    fails with [`PresetError::UnknownPreset`] before the filesystem is
-///    touched;
-/// 2. `<data_dir>/presets/<name>.toml`, when it exists, patched over the
-///    built-in rows;
-/// 3. `<data_dir>/plugins.toml`, when it exists, patched over the result.
+/// 1. 名为 `name` 的内置预设（[builtin_names]）；名字未知时在碰文件系统之前就失败；
+/// 2. `<data_dir>/presets/<name>.toml`（若存在），补丁到内置行之上；
+/// 3. `<data_dir>/plugins.toml`（若存在），再补丁到结果之上。
 ///
-/// A row that repeats an id in a later layer is a patch: its config is
-/// merge-patched, its `critical` flag is or-ed, its `before`/`after` lists
-/// replace only when the later layer sets them, and it keeps its first
-/// position. Assembly then mounts the internal tool host and every row, and
-/// builds the kernel.
+/// 后一层重复某个 id 即视为补丁：config 做合并补丁，`critical` 取或，
+/// `before`/`after` 仅在后一层显式给出时替换，行位置沿用首次出现的位置。
+/// 装配阶段挂载内部工具 host 与所有行，最后构建 kernel。
 ///
-/// Loading is read-only. A missing user layer is not an error, and no file or
-/// directory is ever created, so repeated calls on the same data directory
-/// behave identically.
+/// 加载是只读的：缺用户层不算错误，也不创建任何文件或目录，因此对同一数据目录
+/// 反复调用结果一致。
 ///
 /// # Errors
 ///
-/// - [`PresetError::UnknownPreset`] when `name` is not a built-in preset;
-/// - [`PresetError::Io`] when a layer file exists but cannot be read;
-/// - [`PresetError::Toml`] with the layer file path when a user layer is not
-///   valid TOML or cannot be composed (invalid id, unknown order target,
-///   missing critical factory, rejected plugin configuration);
-/// - [`PresetError::Bundle`] or [`PresetError::Kernel`] for a failure that
-///   cannot be attributed to a user file;
-/// - [`PresetError::MissingService`] when the built kernel lost the tool host.
+/// - [`PresetError::UnknownPreset`]：`name` 不是内置预设；
+/// - [`PresetError::Io`]：层文件存在但读不了；
+/// - [`PresetError::Toml`]（带层文件路径）：用户层 TOML 非法，或无法组合
+///   （非法 id、未知排序目标、critical 工厂缺失、插件配置被拒）；
+/// - [`PresetError::Bundle`] / [`PresetError::Kernel`]：无法归因到用户文件的失败；
+/// - [`PresetError::MissingService`]：构建出的 kernel 丢了工具 host。
 pub fn load(data_dir: Option<&Path>, name: &str) -> Result<Preset, PresetError> {
     let (layers, paths) = layers_with_paths(data_dir, name)?;
-    // This loader owns the tool host only: runtime rows are assembled by the
-    // runtime factory registry, so passing them to the tool factories would
-    // report every runtime row as a missing factory.
+    // 本加载器只管工具 host：运行时行由 runtime 工厂注册表装配，
+    // 若把它们交给工具工厂，会被逐个报成“缺工厂”。
     let layers: Vec<Bundle> = layers.into_iter().map(tool_layer).collect();
 
     tracing::debug!(preset = name, layers = layers.len(), "assembling preset");
@@ -144,26 +137,25 @@ pub fn load(data_dir: Option<&Path>, name: &str) -> Result<Preset, PresetError> 
     Ok(Preset { kernel, host })
 }
 
-/// Load the raw layers for a preset without assembling them.
+/// 只加载预设的原始层，不做装配。
 ///
-/// The returned vector holds the layers from broadest to narrowest, exactly as
-/// [`load`] folds them: the built-in preset first, then
-/// `<data_dir>/presets/<name>.toml`, then `<data_dir>/plugins.toml`, each only
-/// when the file exists. Rows are unmerged and keep their `kind`, so a host
-/// that assembles plugins of several kinds can read the same composition the
-/// preset sees.
+/// 返回的向量由宽到窄排列，与 [load] 折叠的顺序一致：先内置预设，再
+/// `<data_dir>/presets/<name>.toml`，最后 `<data_dir>/plugins.toml`，
+/// 每个文件都只在存在时出现。行未合并且保留 `kind`，方便同时装配多种
+/// 插件类型的宿主读到与预设相同的组合。
 ///
 /// # Errors
 ///
-/// - [`PresetError::UnknownPreset`] when `name` is not a built-in preset;
-/// - [`PresetError::Io`] when a layer file exists but cannot be read;
-/// - [`PresetError::Toml`] with the layer file path when a user layer is not
-///   valid TOML.
+/// - [`PresetError::UnknownPreset`]：`name` 不是内置预设；
+/// - [`PresetError::Io`]：层文件存在但读不了；
+/// - [`PresetError::Toml`]（带层文件路径）：用户层 TOML 非法。
 pub fn layers(data_dir: Option<&Path>, name: &str) -> Result<Vec<Bundle>, PresetError> {
     layers_with_paths(data_dir, name).map(|(layers, _)| layers)
 }
 
-/// Load layers plus the file each user layer came from.
+/// 加载各层，并记录每个用户层来自哪个文件（内置层对应 `None`）。
+///
+/// 路径向量与层向量一一对应，供后续归因失败用。
 fn layers_with_paths(
     data_dir: Option<&Path>,
     name: &str,
@@ -186,7 +178,7 @@ fn layers_with_paths(
     Ok((layers, paths))
 }
 
-/// Keep only tool rows; this loader mounts tool plugins.
+/// 只保留 `kind == tool` 的行：本加载器只装配工具插件（运行时行另有主人）。
 fn tool_layer(layer: Bundle) -> Bundle {
     Bundle {
         plugins: layer
@@ -197,15 +189,16 @@ fn tool_layer(layer: Bundle) -> Bundle {
     }
 }
 
-/// Load a preset from [`PresetOptions`].
+/// 按 [PresetOptions] 加载预设。
 ///
 /// # Errors
 ///
-/// The same errors as [`load`].
+/// 与 [load] 相同。
 pub fn load_with(options: &PresetOptions) -> Result<Preset, PresetError> {
     load(options.data_dir.as_deref(), &options.name)
 }
 
+// 用字节串匹配而不是字符串：避免为两个固定名字分配，也保证 match 是常量模式。
 const fn builtin_text(name: &str) -> Option<&'static str> {
     match name.as_bytes() {
         b"standard" => Some(STANDARD_PRESET),
@@ -214,7 +207,7 @@ const fn builtin_text(name: &str) -> Option<&'static str> {
     }
 }
 
-/// Parse the compiled-in preset for `name`.
+/// 解析 `name` 对应的内嵌预设 TOML。
 fn builtin_layer(name: &str) -> Result<Bundle, PresetError> {
     let text = builtin_text(name).ok_or_else(|| PresetError::UnknownPreset {
         name: name.to_string(),
@@ -222,7 +215,7 @@ fn builtin_layer(name: &str) -> Result<Bundle, PresetError> {
     toml::from_str(text).map_err(|source| PresetError::Bundle(BundleError::Toml(source)))
 }
 
-/// Read and parse one user layer.
+/// 读取并解析一个用户层文件。
 fn read_layer(path: &Path) -> Result<Bundle, PresetError> {
     let text = std::fs::read_to_string(path).map_err(|source| PresetError::Io {
         path: path.to_path_buf(),
@@ -234,13 +227,10 @@ fn read_layer(path: &Path) -> Result<Bundle, PresetError> {
     })
 }
 
-/// Assemble every layer, attributing a failure to the narrowest layer that
-/// reproduces it.
+/// 装配全部层，并把失败归因到能复现它的最窄那一层。
 ///
-/// The final assembly is the source of truth; only when it fails do the
-/// prefixes get re-assembled to find the first layer that cannot stand on its
-/// own. That keeps the happy path linear and still reports a user file path for
-/// every composition failure.
+/// 以最终装配为准；只有它失败时，才逐个重装前缀层，找到第一个“自己就站不住”
+/// 的层。这样成功路径保持线性，同时每个组合失败都能报出用户文件路径。
 fn assemble_located(
     registry: &FactoryRegistry,
     layers: &[Bundle],
@@ -252,6 +242,8 @@ fn assemble_located(
     }
 }
 
+// 从最宽的前缀开始重装，第一个失败的前缀即问题层：
+// 内置层（paths 为 None）失败则退化为 Bundle/Kernel 错误。
 fn locate_failure(
     registry: &FactoryRegistry,
     layers: &[Bundle],
@@ -274,6 +266,7 @@ fn locate_failure(
     bundle_error(error)
 }
 
+// KernelError 里的 Bundle 子错误原样上抛，其余包装成 Kernel 变体。
 fn bundle_error(error: KernelError) -> PresetError {
     match error {
         KernelError::Bundle(source) => PresetError::Bundle(source),

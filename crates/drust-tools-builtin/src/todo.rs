@@ -1,23 +1,25 @@
-//! `todo_write`: replace the session's todo list.
+//! `todo_write`：整体替换会话的待办清单。
 //!
-//! The tool only owns the argument shape and the text the model sees. Recording
-//! the list is the loop's job: the call attaches a `todo.written` effect and
-//! the runner turns that into an event.
+//! 工具只负责参数校验与给模型看的清单文本；真正记账是 loop 的事：
+//! 调用携带一条 `todo.written` 副作用，由 runner 转写成事件。
+//! 关键不变量：每次调用都是全量替换（空数组即清空），上限 MAX_TODOS 条。
 
 use serde_json::{json, Value};
 
 use drust_tools::{Result, Tool, ToolContext, ToolError, ToolOutcome};
 
-/// Longest todo list a single call may write.
+/// 单次调用能写入的最长清单条数；与 schema 的 `maxItems` 保持一致。
 const MAX_TODOS: usize = 100;
 
-/// Statuses the schema accepts.
+/// schema 接受的状态集合；同时用于校验与枚举声明。
 const STATUSES: [&str; 3] = ["pending", "in_progress", "completed"];
 
+// 统一的参数错误构造：保持错误文案一致，也省去到处写 ToolError::InvalidArgs。
 fn invalid(message: impl Into<String>) -> ToolError {
     ToolError::InvalidArgs(message.into())
 }
 
+// 解析并校验 todos 参数，产出规整过的 JSON 数组；错误信息带下标便于模型定位。
 fn parse_todos(args: &Value) -> Result<Vec<Value>> {
     let items = args
         .get("todos")
@@ -54,6 +56,7 @@ fn parse_todos(args: &Value) -> Result<Vec<Value>> {
     Ok(todos)
 }
 
+// 状态到清单标记的映射，分隔符固定为半角，保证文本可被稳定断言。
 fn marker(status: &str) -> &'static str {
     match status {
         "completed" => "[x]",
@@ -83,7 +86,7 @@ fn checklist(todos: &[Value]) -> String {
         .join("\n")
 }
 
-/// Replace the whole todo list.
+/// 整体替换会话待办清单的工具。
 pub struct TodoWrite;
 
 #[async_trait::async_trait]
@@ -141,12 +144,14 @@ mod tests {
     use super::*;
     use drust_tools::{Registry, ToolEffect};
 
+    // 通过完整注册表调用，顺带验证工具名与注册路径。
     fn registry() -> Registry {
         let mut registry = Registry::new();
         crate::register_builtin(&mut registry).unwrap();
         registry
     }
 
+    // schema 的状态枚举、上限与封闭对象必须与常量一致。
     #[test]
     fn schema_enforces_the_status_enum() {
         let schema = TodoWrite.schema();
@@ -161,6 +166,7 @@ mod tests {
         assert_eq!(schema["additionalProperties"], json!(false));
     }
 
+    // 成功路径：清单文本带标记，副作用里是规整后的 todos。
     #[tokio::test]
     async fn writes_a_checklist_and_a_todo_effect() {
         let dir = tempfile::tempdir().unwrap();
@@ -195,6 +201,7 @@ mod tests {
         );
     }
 
+    // 空数组是合法输入，语义是清空清单。
     #[tokio::test]
     async fn empty_list_clears_the_todos() {
         let dir = tempfile::tempdir().unwrap();
@@ -214,6 +221,7 @@ mod tests {
         );
     }
 
+    // 上限本身可接受：100 条正好通过。
     #[tokio::test]
     async fn accepts_one_hundred_items() {
         let dir = tempfile::tempdir().unwrap();
@@ -233,6 +241,7 @@ mod tests {
         assert_eq!(written.len(), MAX_TODOS);
     }
 
+    // 超过上限 1 条即拒绝，避免一次写入撑爆上下文。
     #[tokio::test]
     async fn rejects_more_than_one_hundred_items() {
         let dir = tempfile::tempdir().unwrap();
@@ -249,6 +258,7 @@ mod tests {
         assert!(matches!(out, Err(ToolError::InvalidArgs(_))));
     }
 
+    // 未知状态必须是参数错误，而不是静默归一化。
     #[tokio::test]
     async fn rejects_an_unknown_status() {
         let dir = tempfile::tempdir().unwrap();

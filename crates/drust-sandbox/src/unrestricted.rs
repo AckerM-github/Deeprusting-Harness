@@ -1,3 +1,9 @@
+//! 逃生舱实现：直接用 `std::process` 运行命令，不做任何隔离。
+//!
+//! [`Unrestricted`] 用于 [`SandboxMode::DangerFullAccess`]，也是非 Windows 平台的实现。
+//! 环境变量继承、stdin 关闭（避免子进程等待输入而死锁）；超时由本模块自己轮询执行。
+//! 它不负责任何隔离：需要约束时请走路径检查或真实的沙箱实现。
+
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -9,17 +15,15 @@ use crate::{
     check_path, CommandOutput, CommandSpec, PathAccess, Sandbox, SandboxError, SandboxMode,
 };
 
-/// The escape hatch: runs commands with plain `std::process` and applies no
-/// isolation.
+/// 逃生舱：用普通 `std::process` 运行命令，不施加隔离。
 ///
-/// Used for [`SandboxMode::DangerFullAccess`] and as the non-Windows
-/// implementation. The environment is inherited and stdin is closed so a child
-/// cannot block waiting for input.
+/// 用于 [`SandboxMode::DangerFullAccess`]，也是非 Windows 平台的实现。环境变量继承，
+/// stdin 被关闭，子进程无法因等待输入而阻塞。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Unrestricted;
 
 impl Unrestricted {
-    /// Create the sandbox.
+    /// 创建该沙箱。
     pub fn new() -> Self {
         Self
     }
@@ -43,11 +47,15 @@ impl Sandbox for Unrestricted {
     }
 }
 
-/// Spawn `spec` without isolation, capture its output and enforce its timeout.
+/// 无隔离地启动 `spec`，捕获输出并执行超时。
 ///
-/// Exposed so an isolating implementation can delegate its
-/// [`SandboxMode::DangerFullAccess`] branch here instead of keeping a second
-/// copy of the process plumbing.
+/// 暴露出来是为了让隔离实现把 [`SandboxMode::DangerFullAccess`] 分支委托到这里，
+/// 而不是维护第二份进程管线代码。
+///
+/// # Errors
+///
+/// 进程无法创建、等待失败或流读取失败时返回 [`SandboxError`]；超时后无法杀死
+/// 子进程时返回 [`SandboxError::Spawn`]。
 pub fn run_unrestricted(spec: &CommandSpec) -> std::result::Result<CommandOutput, SandboxError> {
     let mut command = Command::new(&spec.program);
     command
@@ -62,6 +70,7 @@ pub fn run_unrestricted(spec: &CommandSpec) -> std::result::Result<CommandOutput
         .spawn()
         .map_err(|error| SandboxError::spawn(format!("{}: {error}", spec.program)))?;
 
+    // 先起读线程再等待：子进程输出写满管道缓冲时会阻塞，必须持续有人读。
     let pipe_sender = spawn_reader_threads(&mut child)?;
     let mut timed_out = false;
 
@@ -74,6 +83,7 @@ pub fn run_unrestricted(spec: &CommandSpec) -> std::result::Result<CommandOutput
             match wait_with_timeout(&mut child, deadline)? {
                 Some(status) => status,
                 None => {
+                    // 超时后必须 kill 并回收，否则留下孤儿进程；kill 失败按 Spawn 报错。
                     timed_out = true;
                     child.kill().map_err(|error| {
                         SandboxError::spawn(format!(
@@ -98,7 +108,9 @@ pub fn run_unrestricted(spec: &CommandSpec) -> std::result::Result<CommandOutput
     })
 }
 
-/// Poll the child until it exits or `timeout` elapses.
+/// 轮询子进程，直到它退出或 `timeout` 到期。
+///
+/// Windows 没有可靠的带超时阻塞等待，5ms 轮询简单且误差可接受到百毫秒级。
 fn wait_with_timeout(
     child: &mut Child,
     timeout: Duration,
@@ -114,18 +126,19 @@ fn wait_with_timeout(
         if start.elapsed() >= timeout {
             return Ok(None);
         }
+        // 轮询间隔：足够细以让超时测试稳定，又不至于烧 CPU。
         thread::sleep(Duration::from_millis(5));
     }
 }
 
-/// The receiver end of the stdout/stderr pipe threads.
+/// stdout/stderr 读线程的接收端。
 struct PipeOutput {
     stdout: mpsc::Receiver<io::Result<Vec<u8>>>,
     stderr: mpsc::Receiver<io::Result<Vec<u8>>>,
 }
 
 impl PipeOutput {
-    /// Wait for both readers and decode the captured bytes.
+    /// 等待两个读线程结束并解码捕获的字节。
     fn collect(self) -> std::result::Result<(String, String), SandboxError> {
         let stdout = self
             .stdout
@@ -144,8 +157,8 @@ impl PipeOutput {
     }
 }
 
-/// Drain the child's stdout and stderr on two threads so a chatty child cannot
-/// fill a pipe buffer and deadlock while we wait for it to exit.
+/// 用两个线程分别抽干子进程的 stdout 与 stderr，避免话多的子进程写满管道缓冲后
+/// 与等待它退出的父进程互相死锁。
 fn spawn_reader_threads(child: &mut Child) -> std::result::Result<PipeOutput, SandboxError> {
     let mut stdout = child
         .stdout
@@ -192,8 +205,7 @@ mod tests {
 
     #[cfg(windows)]
     fn sleep_spec(cwd: &Path) -> CommandSpec {
-        // ping is present on every supported Windows and never returns faster
-        // than its interval count.
+        // ping 在所有受支持的 Windows 上都存在，且不会比间隔计数更快返回。
         CommandSpec::new("ping", cwd).args(["-n", "10", "127.0.0.1"])
     }
 
@@ -202,6 +214,7 @@ mod tests {
         CommandSpec::new("sh", cwd).args(["-c", "sleep 5"])
     }
 
+    // 名字与模式体现它就是 danger-full-access 的直通实现。
     #[test]
     fn name_and_mode_describe_the_escape_hatch() {
         let sandbox = Unrestricted::new();
@@ -209,6 +222,7 @@ mod tests {
         assert_eq!(sandbox.mode(), SandboxMode::DangerFullAccess);
     }
 
+    // 正常命令：退出码 0，stdout 被捕获，stderr 为空。
     #[test]
     fn runs_a_command_and_captures_stdout() {
         let dir = TestDir::new("echo");
@@ -219,6 +233,7 @@ mod tests {
         assert!(output.stderr.is_empty(), "stderr: {:?}", output.stderr);
     }
 
+    // 非零退出码原样报告，不算执行错误。
     #[test]
     fn reports_non_zero_exit_status() {
         let dir = TestDir::new("false");
@@ -231,6 +246,7 @@ mod tests {
         assert_eq!(output.status, Some(3));
     }
 
+    // 超时命令被杀死：timed_out=true 且 status=None。
     #[test]
     fn kills_a_command_after_its_timeout() {
         let dir = TestDir::new("timeout");
@@ -242,6 +258,7 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(4));
     }
 
+    // 程序不存在时报 Spawn，而不是静默成功。
     #[test]
     fn spawn_failure_is_an_error() {
         let dir = TestDir::new("missing");
@@ -252,6 +269,7 @@ mod tests {
         assert!(matches!(error, SandboxError::Spawn { .. }), "{error}");
     }
 
+    // 额外环境变量会传给子进程。
     #[test]
     fn pass_through_child_environment() {
         let dir = TestDir::new("env");

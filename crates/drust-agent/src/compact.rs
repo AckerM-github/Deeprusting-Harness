@@ -1,13 +1,11 @@
-//! Compaction: replacing an old stretch of the transcript with a summary.
+//! 压缩：用一段摘要替换对话里较旧的一截。
 //!
-//! The decision half of this module is pure: [`select_range`] says which
-//! messages a summary may replace, [`select_range_by_budget`] narrows that
-//! choice to a target size, [`estimate_tokens`] is the one message-only
-//! estimator both use, and [`compaction_id`] derives the id the log will
-//! record. The execution half, [`compact`], asks the same provider for one
-//! tool-free summarisation call and returns a ready-to-append value. Nothing
-//! here writes to the log; the loop only records the event after the summary
-//! text actually arrived, so a failed summarisation leaves no trace.
+//! 决策部分是纯函数：[`select_range`] 决定摘要可以替换哪些消息，
+//! [`select_range_by_budget`] 把选择收窄到目标大小，[`estimate_tokens`] 是两者
+//! 共用的、只按消息计数的估算器，[`compaction_id`] 推导日志要记录的 id。
+//! 执行部分 [`compact`] 向同一个 provider 要一次无工具的摘要调用并返回可直接
+//! 追加的值。这里不写日志：只有摘要文本真的到达后循环才记录事件，所以摘要
+//! 失败不会留下任何痕迹。
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,28 +18,25 @@ use drust_llm::{LlmError, LlmProvider, ModelRequest};
 
 use crate::error::{AgentError, Result};
 
-/// Tokens set aside for the summary message when a block is chosen by budget.
+/// 按预算选块时，为摘要消息预留的 token 数。
 ///
-/// The post-compaction request is the retained tail plus one summary whose
-/// real size is only known after the provider replies. A generous constant
-/// keeps the selection from over-compacting just because the summary happened
-/// to come back long.
+/// 压缩后的请求是保留下来的尾部再加一条摘要，而摘要的真实大小要等 provider
+/// 回复后才知道。留一个宽松的常量，避免仅仅因为这次摘要偏长就选得过度压缩。
 pub const SUMMARY_RESERVE_TOKENS: u64 = 512;
 
-/// When to compact, and how much of the transcript to keep.
+/// 什么时候压缩，以及保留多少对话。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompactionPolicy {
-    /// Compact once the estimated request size exceeds this many tokens.
-    /// Zero disables compaction.
+    /// 估算的请求大小超过这个 token 数就压缩；置零表示关闭压缩。
     pub threshold_tokens: u64,
-    /// Newest messages always kept, never summarised.
+    /// 最新的消息始终保留，绝不进摘要。
     pub keep_recent: usize,
-    /// A block is only worth a summary at this size or larger.
+    /// 只有达到这个条数的块才值得做摘要。
     pub min_messages: usize,
-    /// Desired size of the request after compaction, summary included.
+    /// 压缩后请求的期望大小，含摘要。
     ///
-    /// `None` keeps the message-count-only behaviour of [`select_range`];
-    /// `Some` opts into [`select_range_by_budget`].
+    /// `None` 保持 [`select_range`] 只按消息条数的行为；`Some` 才会用
+    /// [`select_range_by_budget`]。
     pub target_tokens: Option<u64>,
 }
 
@@ -57,7 +52,7 @@ impl Default for CompactionPolicy {
 }
 
 impl CompactionPolicy {
-    /// A zero threshold turns compaction off.
+    /// 阈值为零即关闭压缩。
     pub fn is_disabled(&self) -> bool {
         self.threshold_tokens == 0
     }
@@ -147,30 +142,27 @@ pub fn prune_tool_results(messages: &mut Vec<Message>, policy: &PrunePolicy) -> 
     pruned
 }
 
-/// Rough token estimate for a message list: four characters per token, 256
-/// tokens per image, and four tokens of per-message framing.
+/// 消息列表的粗略 token 估算：四个字符一个 token，每张图片 256 token，每条消息
+/// 再加 4 token 的框架开销。
 ///
-/// This is the message-only view of the crate's one estimator:
-/// [`crate::context::estimate_tokens`] applies the same rule and adds tool and
-/// system-prompt overhead. Selection and the recorded summary size both use it
-/// so the loop never compares two different estimates.
+/// 这是本 crate 唯一估算器的「只看消息」视角：
+/// [`crate::context::estimate_tokens`] 用同样的规则，另加工具与系统提示开销。
+/// 范围选择和记录摘要大小都用它，保证循环不会拿两种不同的估算值相互比较。
 pub fn estimate_tokens(messages: &[Message]) -> u64 {
     crate::context::estimate_tokens(messages, &[], None)
 }
 
-/// The contiguous block a summary would replace, as a half-open range.
+/// 摘要愿意替换的连续块，用半开区间表示。
 ///
-/// The block always starts at the oldest message and always stops before the
-/// newest `keep_recent` messages, so the most recent exchange is never lost.
-/// `None` means there is nothing worth compacting this round.
+/// 块总是从最旧的消息开始，并且总停在最新 `keep_recent` 条消息之前，所以最近
+/// 一轮对话绝不会丢。返回 `None` 表示这一轮没有值得压缩的内容。
 ///
-/// The one adjustment: a model turn that asked for tools and the tool results
-/// that answer it must stay together. If the boundary would fall between such
-/// an assistant message and its following tool message, the boundary moves
-/// earlier, giving up one more message rather than producing a dangling pair.
+/// 唯一的修正：模型请求工具的 assistant 消息与回答它的工具结果必须待在一起。
+/// 如果边界会落在这样一对消息之间，就把边界往前挪、多让出一条消息，而不是
+/// 产出一个悬空的配对。
 ///
-/// This is the count-based boundary. [`select_range_by_budget`] narrows it
-/// further when a target size is configured.
+/// 这是按条数的边界；配置了目标大小时，[`select_range_by_budget`] 会把它收得
+/// 更紧。
 pub fn select_range(messages: &[Message], policy: &CompactionPolicy) -> Option<(usize, usize)> {
     if policy.is_disabled() {
         return None;
@@ -194,14 +186,12 @@ pub fn select_range(messages: &[Message], policy: &CompactionPolicy) -> Option<(
     Some((0, end))
 }
 
-/// Tool-pair safety for every cut position in `messages`.
+/// `messages` 里每个切分位置对工具配对是否安全。
 ///
-/// `safe[i]` describes the cut immediately before `messages[i]`, so the
-/// returned vector has `messages.len() + 1` entries and the last one is the
-/// cut after the final message. A cut is safe when every tool call opened
-/// before it has already been answered and when the message right after the cut
-/// is not a tool result: a summary range may begin neither inside nor on a
-/// dangling tool exchange.
+/// `safe[i]` 描述紧挨在 `messages[i]` 之前的切分点，所以返回向量有
+/// `messages.len() + 1` 项，最后一项是最后一条消息之后的切分点。切分点安全
+/// 的条件是：它之前打开的所有工具调用都已得到回答，且它之后紧跟的消息不是
+/// 工具结果——摘要范围既不能开在一段悬空工具交换的中间，也不能开在它上面。
 fn tool_safe_cuts(messages: &[Message]) -> Vec<bool> {
     let mut safe = Vec::with_capacity(messages.len() + 1);
     let mut open: HashSet<&str> = HashSet::new();
@@ -220,19 +210,17 @@ fn tool_safe_cuts(messages: &[Message]) -> Vec<bool> {
     safe
 }
 
-/// Select the oldest block by token budget instead of by message count.
+/// 按 token 预算（而不是消息条数）选择最旧的块。
 ///
-/// The block still starts at the oldest message and keeps every cut safe: it
-/// never splits a tool call from its result and never ends past the boundary
-/// [`select_range`] allows, so the newest `keep_recent` messages stay
-/// verbatim. Among the allowed cuts the function picks the one whose estimate
-/// for the retained tail plus [`SUMMARY_RESERVE_TOKENS`] is closest to
-/// `policy.target_tokens`; on a tie it prefers the larger prefix, i.e. the
-/// cut that compacts more.
+/// 块仍从最旧的消息开始，并且每个切分点都保持安全：绝不拆开工具调用与它的
+/// 结果，也绝不越过 [`select_range`] 允许的边界，所以最新的 `keep_recent` 条
+/// 消息原样保留。在所有允许的切分点里，选择「保留尾部估算 +
+/// [`SUMMARY_RESERVE_TOKENS`]」最接近 `policy.target_tokens` 的那个；距离相同
+/// 时偏好更大的前缀，也就是压得更狠的切法。
 ///
-/// With `target_tokens = None` the result is exactly [`select_range`]. If the
-/// target sits outside the estimates the allowed cuts can produce, no cut can
-/// approach it and the count-based [`select_range`] is returned unchanged.
+/// `target_tokens = None` 时结果与 [`select_range`] 完全一致。如果目标落在允许
+/// 切分点能产生的估算范围之外，没有切法能靠近它，就原样返回按条数的
+/// [`select_range`] 结果。
 pub fn select_range_by_budget(
     messages: &[Message],
     policy: &CompactionPolicy,
@@ -267,16 +255,15 @@ pub fn select_range_by_budget(
     let Some((_, end)) = best else {
         return select_range(messages, policy);
     };
-    // Outside the achievable range every cut misses by at least as much as the
-    // nearest endpoint, so there is nothing to approximate: use the legacy cut.
+    // 目标落在可达区间之外时，每个切点的偏差都不小于最近端点，没什么可逼近的：
+    // 退回旧的按条数选择。
     if target < cheapest || target > dearest {
         return select_range(messages, policy);
     }
     Some((0, end))
 }
 
-/// Deterministic compaction id: a prefix of sha256 over the session id and the
-/// ids of the first and last covered message.
+/// 确定性的压缩 id：对 session id 与被覆盖首尾消息的 id 求 sha256 后取前缀。
 pub fn compaction_id(session_id: &str, first: &MessageId, last: &MessageId) -> String {
     let mut hasher = Sha256::new();
     hasher.update(session_id.as_bytes());
@@ -288,32 +275,37 @@ pub fn compaction_id(session_id: &str, first: &MessageId, last: &MessageId) -> S
     format!("cmp_{}", hex::encode(&digest[..8]))
 }
 
-/// One summary ready to be appended as a `compaction.done` event.
+/// 一条可以追加为 `compaction.done` 事件的摘要。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Compaction {
-    /// Deterministic id derived from the session and the covered bounds.
+    /// 由会话与覆盖边界推导出的确定性 id。
     pub compaction_id: String,
-    /// Message ids the summary replaces, in view order.
+    /// 被摘要替换的消息 id，按视图顺序排列。
     pub covers: Vec<MessageId>,
-    /// The summary message that now stands where the block stood.
+    /// 顶替原来那一块位置的摘要消息。
     pub message: Message,
-    /// Number of messages the summary replaces.
+    /// 被摘要替换的消息条数。
     pub covered: usize,
-    /// Estimated size of the summary itself.
+    /// 摘要自身的估算大小。
     pub summary_tokens: u64,
 }
 
-/// Standing instruction for the summarisation call.
+/// 摘要调用的固定指令。
 pub(crate) const SUMMARY_SYSTEM_PROMPT: &str = "You compress a long agent transcript into a brief that lets another agent continue the same work without the original messages.
 
 Keep, and only where the transcript carries them: the user's goal and any change to it, decisions already made and why, key file paths and symbols, open TODOs, and errors or lessons learned.
 
 Reply with the summary body only. No greeting, no preamble, no markdown fences, no meta commentary about summarising.";
 
-/// Ask the provider for one summary of `covered`.
+/// 向 provider 要一份覆盖 `covered` 的摘要。
 ///
-/// Returns `None` when the model produced no usable text: the caller must then
-/// leave the log alone rather than record a placeholder event.
+/// 模型没有产出可用文本时返回 `None`：调用方必须让日志保持原样，而不是记录
+/// 一条占位事件。
+///
+/// # Errors
+///
+/// 取消标志已置位时返回 [`AgentError::Cancelled`]；provider 失败或流式任务
+/// panic 时返回 [`AgentError::Provider`]。
 pub(crate) async fn compact(
     provider: &Arc<dyn LlmProvider>,
     model: &str,
@@ -484,7 +476,7 @@ mod tests {
             1_700_000_000_012,
             MessageSource::User,
         ));
-        // len 5, keep 2 => boundary at 3, which would split call/result => move to 2.
+        // 5 条消息、保留 2 条：边界本在 3，但会把 call/result 拆开，于是退到 2。
         assert_eq!(select_range(&messages, &policy), Some((0, 2)));
     }
 
@@ -513,7 +505,7 @@ mod tests {
             false,
             1_700_000_000_011,
         ));
-        // len 4, keep 2 => boundary at 2, right after the two user messages.
+        // 4 条消息、保留 2 条：边界在 2，正好在两条用户消息之后。
         assert_eq!(select_range(&messages, &policy), Some((0, 2)));
     }
 
@@ -570,12 +562,12 @@ mod tests {
 
     #[test]
     fn a_relaxed_budget_compacts_less() {
-        // Every message estimates to 4 + 400 / 4 = 104 tokens, the reserve is
-        // 512, so cuts 2..=8 retain between 1344 and 720 tokens.
+        // 每条消息估算为 4 + 400 / 4 = 104 tokens，预留 512，因此切点 2..=8
+        // 保留的估算量在 1344 到 720 之间。
         let messages = sized_users(10, 400);
         let relaxed = select_range_by_budget(&messages, &budget_policy(1200));
         let tight = select_range_by_budget(&messages, &budget_policy(750));
-        // Nearest to 1200 is cut 3 (1240); nearest to 750 is cut 8 (720).
+        // 离 1200 最近的是切点 3（1240）；离 750 最近的是切点 8（720）。
         assert_eq!(relaxed, Some((0, 3)));
         assert_eq!(tight, Some((0, 8)));
     }
@@ -614,9 +606,8 @@ mod tests {
             1_700_000_000_011,
         ));
         messages.extend(sized_users(2, 400));
-        // len 6, keep 1 => the legacy boundary is 5. The cut before index 3
-        // would split the call from its result and its estimate (830) is only
-        // 6 tokens from the target, so the selection must step back to index 2.
+        // 6 条消息、保留 1 条：旧边界是 5。index 3 前的切点会把 call 与 result
+        // 拆开，而它估算 830、距目标只差 6 tokens，所以选择必须退到 index 2。
         let cuts = tool_safe_cuts(&messages);
         assert!(!cuts[3], "the call/result cut must be unsafe");
         assert_eq!(select_range_by_budget(&messages, &policy), Some((0, 2)));
@@ -624,9 +615,9 @@ mod tests {
 
     #[test]
     fn an_equidistant_budget_prefers_the_larger_prefix() {
-        // Every message estimates to 4 + 32 / 4 = 12 tokens.
+        // 每条消息估算为 4 + 32 / 4 = 12 tokens。
         let messages = sized_users(10, 32);
-        // Retained estimates: cut 2 -> 608, cut 3 -> 596; both are 6 from 602.
+        // 保留估算：切点 2 -> 608，切点 3 -> 596；两者距 602 都是 6。
         assert_eq!(
             select_range_by_budget(&messages, &budget_policy(602)),
             Some((0, 3))

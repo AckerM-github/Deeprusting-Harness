@@ -1,356 +1,362 @@
-//! The event payloads. `type` is the tag, `data` the payload object.
+//! 事件载荷的定义。`type` 是标签，`data` 是载荷对象。
+//!
+//! 本文件只负责线上形状与关联规则，不负责折叠语义（见 fold）或文件读写（见
+//! reader/writer）。两个不变量：事件类型集合是闭集，未知 `type` 一律拒绝；
+//! 每种事件必须携带且只能携带 [Correlation] 规定的关联 ID。
 
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
 use drust_core::{CallId, Message, MessageId};
 
-/// Why a turn stopped.
+/// turn 停止的原因。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TurnReason {
-    /// The model answered and no tool call is outstanding.
+    /// 模型已作答，且没有未完成的工具调用。
     Completed,
-    /// A human or the process stopped the turn.
+    /// 人类或进程中止了该 turn。
     Aborted {
-        /// Who stopped it.
+        /// 中止发起方。
         by: AbortBy,
-        /// Optional detail.
+        /// 可选的补充说明。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
     },
-    /// Something failed.
+    /// 出错导致 turn 结束。
     Error {
-        /// Human-readable failure.
+        /// 面向人的失败描述。
         message: String,
-        /// Stable code for programmatic handling.
+        /// 供程序判断的稳定错误码。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         code: Option<String>,
     },
-    /// The step budget ran out.
+    /// step 预算耗尽。
     MaxSteps {
-        /// Configured limit.
+        /// 配置的上限。
         limit: u32,
     },
-    /// The token budget ran out.
+    /// token 预算耗尽。
     MaxTokens {
-        /// Configured limit.
+        /// 配置的上限；未设置时为 `None`。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u64>,
     },
-    /// A policy blocked the turn before it could continue.
+    /// 策略在 turn 继续之前将其拦截。
     Blocked {
-        /// Why.
+        /// 拦截原因。
         message: String,
     },
 }
 
-/// Who aborted a turn.
+/// 中止 turn 的发起方。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AbortBy {
-    /// A human pressed stop.
+    /// 人类按下停止。
     User,
-    /// The provider stream broke.
+    /// provider 的流中断。
     Provider,
-    /// The owning process went away.
+    /// 所属进程消失。
     Disposed,
 }
 
-/// Why the model stopped generating.
+/// 模型停止生成的原因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FinishReason {
-    /// Natural end of message.
+    /// 消息自然结束。
     Stop,
-    /// The model wants tools.
+    /// 模型要求调用工具。
     ToolCalls,
-    /// The output token cap was hit.
+    /// 达到输出 token 上限。
     Length,
-    /// The provider reported an error.
+    /// provider 报告错误。
     Error,
-    /// Generation was interrupted.
+    /// 生成被中断。
     Aborted,
-    /// A safety filter stopped generation.
+    /// 安全过滤中止了生成。
     ContentFilter,
 }
 
-/// Terminal status of a run.
+/// run 的终态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
-    /// Still executing.
+    /// 仍在执行。
     Running,
-    /// Finished successfully.
+    /// 成功结束。
     Completed,
-    /// Finished with an error.
+    /// 以错误结束。
     Failed,
-    /// Cancelled by a human.
+    /// 被人类取消。
     Cancelled,
 }
 
-/// Outcome of an approval request.
+/// 审批请求的结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalOutcome {
-    /// The call may run.
+    /// 允许执行该调用。
     Allowed,
-    /// The call must not run.
+    /// 禁止执行该调用。
     Rejected,
-    /// Nobody answered.
+    /// 无人作答。
     Cancelled,
-    /// No approver is configured.
+    /// 没有配置审批者。
     Unavailable,
 }
 
-/// Who a question's answer came from.
+/// 问题的回答来源。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuestionAnsweredBy {
-    /// A human answered.
+    /// 人类作答。
     User,
-    /// The question timed out before anyone answered.
+    /// 无人作答前已超时。
     Timeout,
-    /// No answerer was available at all.
+    /// 根本没有可用的作答者。
     Unavailable,
 }
 
-/// Execution state of one tool call, as recorded in a checkpoint.
+/// 单个工具调用的执行状态，记录在 checkpoint 里。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolCallStatus {
-    /// Requested, not started.
+    /// 已请求，尚未开始。
     Pending,
-    /// Executing.
+    /// 执行中。
     Running,
-    /// Finished successfully.
+    /// 成功完成。
     Completed,
-    /// Finished with an error.
+    /// 以错误结束。
     Failed,
 }
 
-/// Token, cost, and wall-clock accounting for one run.
+/// 单次 run 的 token、费用与耗时统计。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budgets {
-    /// Prompt tokens billed across the run.
+    /// 整个 run 计费的 prompt token 数。
     pub input_tokens: u64,
-    /// Completion tokens billed across the run.
+    /// 整个 run 计费的 completion token 数。
     pub output_tokens: u64,
-    /// Estimated cost in USD.
+    /// 估算费用，单位美元。
     pub cost_usd: f64,
-    /// Tool calls executed.
+    /// 已执行的工具调用次数。
     pub tool_calls: u32,
-    /// Wall-clock duration.
+    /// 实际耗时，单位毫秒。
     pub wall_ms: u64,
 }
 
-/// One tool call in a checkpoint.
+/// checkpoint 里的一个工具调用。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolCallRecord {
-    /// Call id.
+    /// 调用 ID。
     pub call_id: CallId,
-    /// Tool name.
+    /// 工具名。
     pub name: String,
-    /// Current state.
+    /// 当前状态。
     pub state: ToolCallStatus,
-    /// Key used to deduplicate a retried call.
+    /// 用于对重试调用去重的键。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
 }
 
-/// One approval in a checkpoint.
+/// checkpoint 里的一次审批。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalRecord {
-    /// Approval id.
+    /// 审批 ID。
     pub approval_id: String,
-    /// Current state.
+    /// 当前结果。
     pub outcome: ApprovalOutcome,
 }
 
-/// Payload of `run.started`.
+/// `run.started` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunStartedData {
-    /// Provider serving the run.
+    /// 服务该 run 的 provider。
     pub provider: String,
-    /// Model serving the run.
+    /// 服务该 run 的模型。
     pub model: String,
 }
 
-/// Payload of `run.checkpoint`.
+/// `run.checkpoint` 的载荷；是崩溃恢复时重建 run 状态的完整快照。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunCheckpointData {
-    /// Highest seq durably written before this checkpoint.
+    /// 本 checkpoint 之前已持久化的最大 seq。
     pub last_seq: u64,
-    /// Status at checkpoint time.
+    /// checkpoint 时刻的状态。
     pub status: RunStatus,
-    /// Running totals.
+    /// 截至此刻的累计统计。
     pub budgets: Budgets,
-    /// Every tool call of the run so far.
+    /// 该 run 至此的全部工具调用。
     pub tool_calls: Vec<ToolCallRecord>,
-    /// Every approval decision of the run so far.
+    /// 该 run 至此的全部审批决定。
     pub approvals: Vec<ApprovalRecord>,
-    /// Last durable message.
+    /// 最后一条已持久化的消息。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_message_id: Option<MessageId>,
 }
 
-/// Payload of `run.finished`.
+/// `run.finished` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunFinishedData {
-    /// Final status.
+    /// 最终状态。
     pub status: RunStatus,
-    /// Why the last turn stopped.
+    /// 最后一个 turn 停止的原因。
     pub reason: TurnReason,
 }
 
-/// Payload of `turn.ended`.
+/// `turn.ended` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TurnEndedData {
-    /// Why the turn stopped.
+    /// 该 turn 停止的原因。
     pub reason: TurnReason,
 }
 
-/// Payload carrying a single message.
+/// 携带单条消息的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MessageData {
-    /// The message.
+    /// 消息本体。
     pub message: Message,
 }
 
-/// Payload of `assistant.message`.
+/// `assistant.message` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AssistantMessageData {
-    /// The message.
+    /// 消息本体。
     pub message: Message,
-    /// Why generation stopped.
+    /// 生成停止的原因。
     pub finish_reason: FinishReason,
 }
 
-/// Payload of `tool.call`.
+/// `tool.call` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolCallData {
-    /// Call id, shared with the assistant message and the result.
+    /// 调用 ID，与 assistant 消息中的调用及其结果共用。
     pub call_id: CallId,
-    /// Tool name.
+    /// 工具名。
     pub name: String,
-    /// Raw JSON arguments, exactly as the model emitted them.
+    /// 原始 JSON 参数，保持模型输出的原样（不解析、不重排）。
     pub arguments: String,
 }
 
-/// Payload of `tool.result`.
+/// `tool.result` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolResultData {
-    /// Call being answered.
+    /// 被应答的调用。
     pub call_id: CallId,
-    /// The result message.
+    /// 结果消息。
     pub message: Message,
-    /// Stable error code when the tool failed.
+    /// 工具失败时的稳定错误码。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
 }
 
-/// Payload of `hook.denied`.
+/// `hook.denied` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HookDeniedData {
-    /// Name of the handler that vetoed the call.
+    /// 否决该调用的 hook 名。
     pub hook: String,
-    /// Call that was vetoed.
+    /// 被否决的调用。
     pub call: CallId,
-    /// Tool name.
+    /// 工具名。
     pub tool: String,
-    /// Why the call was vetoed; empty when the handler gave no reason.
+    /// 否决原因；hook 未给原因时为空串。
     pub reason: String,
 }
 
-/// Payload of `model.selected`.
+/// `model.selected` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelSelectedData {
-    /// Provider id.
+    /// provider ID。
     pub provider: String,
-    /// Model id.
+    /// 模型 ID。
     pub model: String,
 }
 
-/// Payload of `workspace.cwd_changed`.
+/// `workspace.cwd_changed` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CwdChangedData {
-    /// New absolute working directory.
+    /// 新的绝对工作目录。
     pub cwd: String,
 }
 
-/// Payload of `approval.requested`.
+/// `approval.requested` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalRequestedData {
-    /// Approval id a decision will reference.
+    /// 审批 ID，后续决定会用同一 ID 引用。
     pub approval_id: String,
-    /// Call that needs approval.
+    /// 需要审批的调用。
     pub tool_call_id: CallId,
-    /// Tool name.
+    /// 工具名。
     pub tool_name: String,
-    /// Why approval is needed.
+    /// 为什么需要审批。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
-/// Payload of `approval.decided`.
+/// `approval.decided` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalDecidedData {
-    /// Approval id from the request.
+    /// 来自请求的审批 ID。
     pub approval_id: String,
-    /// What was decided.
+    /// 最终决定。
     pub outcome: ApprovalOutcome,
 }
 
-/// Payload of `question.requested`.
+/// `question.requested` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuestionRequestedData {
-    /// Question id an answer will reference.
+    /// 问题 ID，回答会用同一 ID 引用。
     pub question_id: String,
-    /// The question shown to the user; must not be empty.
+    /// 展示给用户的问题；不允许为空。
     #[serde(deserialize_with = "deserialize_question")]
     pub question: String,
-    /// Options a user may pick from; empty means free-form only.
+    /// 供用户选择的选项；为空表示只能自由作答。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
-    /// Whether a free-form answer is accepted in addition to the options.
+    /// 除选项外是否还接受自由作答。
     #[serde(default = "allow_custom_by_default")]
     pub allow_custom: bool,
-    /// Call that asked the question, when a tool asked it.
+    /// 提出问题的那次调用（若问题由工具发出）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<CallId>,
 }
 
-/// Payload of `question.answered`.
+/// `question.answered` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuestionAnsweredData {
-    /// Question id from the request.
+    /// 来自请求的问题 ID。
     pub question_id: String,
-    /// The chosen option or free-form answer; absent when nobody answered.
+    /// 选中的选项或自由作答；无人作答时缺省。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
-    /// Who produced the answer, or why there is none.
+    /// 回答来源，或没有回答的原因。
     pub by: QuestionAnsweredBy,
 }
 
-/// Reject an empty question at the deserialization boundary.
+/// 在反序列化边界拒绝空问题。
+///
+/// 放在这里而不是在业务层校验，是为了让任何写入路径都不可能产出空问题。
 fn deserialize_question<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -362,33 +368,32 @@ where
     Ok(question)
 }
 
-/// `allow_custom` defaults to true: an option list is a hint, not a cage.
+/// `allow_custom` 默认为 true：选项列表是提示而非牢笼。
 fn allow_custom_by_default() -> bool {
     true
 }
 
-/// Prefix shared by every question id.
+/// 所有问题 ID 共用的前缀。
 const QUESTION_ID_PREFIX: &str = "qst_";
 
-/// Generate a fresh `qst_<16hex>` question id.
+/// 生成新的 `qst_<16hex>` 问题 ID。
 pub fn new_question_id() -> String {
-    // Hash a random uuid instead of using it raw so the id has the same
-    // 8-byte shape as every other hex id in the session schema.
+    // 对随机 uuid 再做一次哈希，而不是直接用 uuid：这样 ID 与 session schema 里
+    // 其他十六进制 ID 一样是 8 字节形状。
     let digest = sha2::Sha256::digest(uuid::Uuid::new_v4().as_bytes());
     format!("{}{}", QUESTION_ID_PREFIX, hex::encode(&digest[..8]))
 }
 
-/// The deterministic question id for one tool call.
+/// 某次工具调用对应的确定性问题 ID。
 ///
-/// Derived, not random, for the same reason `approval_id_for` is: replaying the
-/// same log twice must produce the same ids, so a retried or replayed call
-/// deduplicates against its own earlier question.
+/// 与 `approval_id_for` 同理用派生而非随机：同一份日志重放两次必须得到相同 ID，
+/// 从而让重试或重放的调用能与它先前的问题去重。
 pub fn question_id_for(call: &CallId) -> String {
     let digest = sha2::Sha256::digest(call.as_str().as_bytes());
     format!("{}{}", QUESTION_ID_PREFIX, hex::encode(&digest[..8]))
 }
 
-/// True when `value` is `qst_` followed by exactly 16 lowercase hex digits.
+/// 判断 `value` 是否为 `qst_` 加恰好 16 位小写十六进制。
 pub fn is_question_id(value: &str) -> bool {
     let Some(rest) = value.strip_prefix(QUESTION_ID_PREFIX) else {
         return false;
@@ -399,375 +404,378 @@ pub fn is_question_id(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Payload of `message.replaced`.
+/// `message.replaced` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MessageReplacedData {
-    /// Message being rewritten.
+    /// 被重写的消息。
     pub message_id: MessageId,
-    /// Replacement content.
+    /// 替换后的内容。
     pub message: Message,
 }
 
-/// Payload of `compaction.done`.
+/// `compaction.done` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompactionDoneData {
-    /// Stable id for this compaction.
+    /// 本次压缩的稳定 ID。
     pub compaction_id: String,
-    /// Messages it replaces, contiguous and distinct.
+    /// 被它替换的消息，要求连续且互不重复。
     pub covers: Vec<MessageId>,
-    /// The summary that stands in for them.
+    /// 代替这些消息的摘要消息。
     pub message: Message,
 }
 
-/// Payload of `preset.selected`.
+/// `preset.selected` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PresetSelectedData {
-    /// Preset id.
+    /// preset ID。
     pub preset: String,
-    /// How it applies, e.g. replace or extend.
+    /// 生效方式，例如替换或扩展。
     pub mode: String,
-    /// Revision of the preset definition.
+    /// preset 定义的修订号。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,
-    /// Preset it replaced.
+    /// 被它替换掉的 preset。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous: Option<String>,
 }
 
-/// Payload of `permission.policy`.
+/// `permission.policy` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionPolicyData {
-    /// Policy name.
+    /// 策略名。
     pub policy: String,
 }
 
-/// Payload of `sandbox.mode`.
+/// `sandbox.mode` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxModeData {
-    /// Sandbox mode name.
+    /// 沙箱模式名。
     pub mode: String,
 }
 
-/// Payload of `session.title`.
+/// `session.title` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TitleData {
-    /// New title.
+    /// 新标题。
     pub title: String,
-    /// Where it came from, e.g. user or model.
+    /// 标题来源，例如 user 或 model。
     pub source: String,
 }
 
-/// Payload of `session.forked`.
+/// `session.forked` 的载荷。
 ///
-/// Recorded on the **source** session when a fork is created; the forked
-/// session keeps its origin in the header (`parent_id` + `fork_at`) instead,
-/// so the copy itself folds exactly like the prefix it was cut from.
+/// 记录在 **源** 会话上；被 fork 出的会话则把来历写在 header（`parent_id` +
+/// `fork_at`）里，这样副本自身折叠出来的结果与它切下来的前缀完全一致。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionForkedData {
-    /// Session the prefix was copied from.
+    /// 前缀被复制出来的源会话。
     pub from: String,
-    /// Last event index (1-based) copied into the new session.
+    /// 复制进新会话的最后一个事件序号（1-based）。
     pub at_event: u64,
-    /// Session created by the fork.
+    /// fork 产生的新会话。
     pub new_session: String,
 }
 
-/// A goal as recorded by `goal.changed`.
+/// `goal.changed` 中记录的目标。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GoalData {
-    /// Goal id.
+    /// 目标 ID。
     pub goal_id: String,
-    /// What completing it means.
+    /// 完成该目标意味着什么。
     pub objective: String,
-    /// Bumped on every edit.
+    /// 每次编辑递增。
     pub revision: u64,
-    /// active, paused, or done.
+    /// active、paused 或 done。
     pub status: String,
 }
 
-/// Payload of `goal.changed`.
+/// `goal.changed` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GoalChangedData {
-    /// The goal, or null when it was cleared.
+    /// 目标；被清除时为 null。
     pub goal: Option<GoalData>,
-    /// Automatic continuation rounds started.
+    /// 已开始的自动续跑轮数。
     pub rounds_started: u32,
 }
 
-/// Payload of `plan.mode`.
+/// `plan.mode` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanModeData {
-    /// Plan mode name.
+    /// 计划模式名。
     pub mode: String,
 }
 
-/// One todo entry.
+/// 一条 todo 条目。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TodoData {
-    /// Item text.
+    /// 条目文本。
     pub content: String,
-    /// pending, in_progress, or completed.
+    /// pending、in_progress 或 completed。
     pub status: String,
 }
 
-/// Payload of `todo.written`.
+/// `todo.written` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TodoWrittenData {
-    /// The whole list, replacing the previous one.
+    /// 整份列表，替换掉先前那份（不是增量）。
     pub todos: Vec<TodoData>,
 }
 
-/// One presented file.
+/// 一个被交付给用户的文件。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeliverableData {
-    /// Path handed to the user.
+    /// 交给用户的路径。
     pub path: String,
-    /// Optional caption.
+    /// 可选的说明文字。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 }
 
-/// Payload of `deliverable.presented`.
+/// `deliverable.presented` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeliverablePresentedData {
-    /// Files handed to the user.
+    /// 交给用户的文件。
     pub files: Vec<DeliverableData>,
 }
 
-/// Payload of `workspace.changed`.
+/// `workspace.changed` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceChangedData {
-    /// Files the turn touched, relative to the repository root.
+    /// 该 turn 触碰的文件，路径相对于仓库根。
     pub files: Vec<WorkspaceFileData>,
 }
 
-/// One file inside `workspace.changed`.
+/// `workspace.changed` 里的单个文件。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceFileData {
-    /// Path relative to the repository root.
+    /// 相对于仓库根的路径。
     pub path: String,
-    /// One of added / modified / deleted / renamed / untracked.
+    /// added / modified / deleted / renamed / untracked 之一。
     pub status: String,
-    /// Lines added, 0 when git does not say.
+    /// 新增行数；git 未给出时为 0（0 不代表未改动）。
     pub additions: u64,
-    /// Lines removed, 0 when git does not say.
+    /// 删除行数；git 未给出时为 0。
     pub deletions: u64,
 }
 
-/// Payload of `schedule.fired`.
+/// `schedule.fired` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScheduleFiredData {
-    /// Id of the schedule that fired.
+    /// 触发的定时任务 ID。
     pub schedule: String,
-    /// When the run was due, UTC epoch seconds.
+    /// 该 run 的应触发时间，UTC epoch 秒（注意这里是秒，事件 ts 是毫秒）。
     pub scheduled_for: i64,
-    /// Occurrences skipped because the app was not running.
+    /// 因应用未运行而跳过的触发次数。
     pub missed: u32,
 }
 
-/// Payload of `mcp.server`.
+/// `mcp.server` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpServerData {
-    /// Server name from mcp.toml.
+    /// 来自 mcp.toml 的服务器名。
     pub server: String,
-    /// One of starting / ready / failed / stopped.
+    /// starting / ready / failed / stopped 之一。
     pub state: String,
-    /// Reason or stderr tail, when the state has one.
+    /// 该状态对应的原因或 stderr 尾部；没有时缺省。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
-/// Payload of `task.state`.
+/// `task.state` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskStateData {
-    /// Stable task id the log assigns.
+    /// 日志分配的稳定 task ID。
     pub task_id: String,
-    /// One of pending / running / completed / failed / cancelled.
+    /// pending / running / completed / failed / cancelled 之一。
     pub status: String,
-    /// Human-facing task title.
+    /// 面向人的任务标题。
     pub title: String,
-    /// Who currently owns the task.
+    /// 任务当前负责人。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
-    /// Free-form progress detail.
+    /// 自由格式的进度说明。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
 
-/// Payload of `task.handoff`.
+/// `task.handoff` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskHandoffData {
-    /// Task being handed over.
+    /// 被交接的任务。
     pub task_id: String,
-    /// Who gives it up.
+    /// 交出任务的一方。
     pub from: String,
-    /// Who takes it over.
+    /// 接手任务的一方。
     pub to: String,
-    /// Optional context passed along with the handoff.
+    /// 随交接传递的可选上下文。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
 
-/// Payload of `task.handoff.result`.
+/// `task.handoff.result` 的载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskHandoffResultData {
-    /// Task whose handoff finished.
+    /// 交接已结束的任务。
     pub task_id: String,
-    /// Who gave it up.
+    /// 交出任务的一方。
     pub from: String,
-    /// Who took it over.
+    /// 接手任务的一方。
     pub to: String,
-    /// Whether the receiver accepted the handoff.
+    /// 接手方是否接受该交接。
     pub ok: bool,
-    /// Optional reason or outcome detail.
+    /// 可选的原因或结果说明。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
 
-/// Payload of an event that carries nothing.
+/// 不带载荷的事件使用的空载荷。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Empty {}
 
-/// One recorded event, discriminated by `type`.
+/// 一个已记录事件，用 `type` 区分。
+///
+/// 变体顺序即 schema 顺序；新增事件类型必须同时给出 `type` 名与
+/// [EventKind::correlation] 里所属的关联组，否则 [crate::envelope::Event::validate]
+/// 会拒绝写入。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum EventKind {
-    /// A run began.
+    /// run 开始。
     #[serde(rename = "run.started")]
     RunStarted(RunStartedData),
-    /// A durable progress marker.
+    /// 可持久化的进度标记。
     #[serde(rename = "run.checkpoint")]
     RunCheckpoint(RunCheckpointData),
-    /// A run ended.
+    /// run 结束。
     #[serde(rename = "run.finished")]
     RunFinished(RunFinishedData),
-    /// A turn began.
+    /// turn 开始。
     #[serde(rename = "turn.started")]
     TurnStarted(Empty),
-    /// A turn ended.
+    /// turn 结束。
     #[serde(rename = "turn.ended")]
     TurnEnded(TurnEndedData),
-    /// A step began.
+    /// step 开始。
     #[serde(rename = "step.started")]
     StepStarted(Empty),
-    /// A step ended.
+    /// step 结束。
     #[serde(rename = "step.ended")]
     StepEnded(Empty),
-    /// A human message.
+    /// 人类消息。
     #[serde(rename = "user.message")]
     UserMessage(MessageData),
-    /// A system prompt snapshot.
+    /// 系统提示词快照。
     #[serde(rename = "system.message")]
     SystemMessage(MessageData),
-    /// A harness-injected capability notice.
+    /// harness 注入的能力说明。
     #[serde(rename = "developer.message")]
     DeveloperMessage(MessageData),
-    /// A model message.
+    /// 模型消息。
     #[serde(rename = "assistant.message")]
     AssistantMessage(AssistantMessageData),
-    /// A tool was requested.
+    /// 请求调用工具。
     #[serde(rename = "tool.call")]
     ToolCall(ToolCallData),
-    /// A tool returned.
+    /// 工具返回。
     #[serde(rename = "tool.result")]
     ToolResult(ToolResultData),
-    /// A policy hook vetoed a tool call.
+    /// 策略 hook 否决了工具调用。
     #[serde(rename = "hook.denied")]
     HookDenied(HookDeniedData),
-    /// Approval was requested.
+    /// 请求审批。
     #[serde(rename = "approval.requested")]
     ApprovalRequested(ApprovalRequestedData),
-    /// Approval was decided.
+    /// 审批已决定。
     #[serde(rename = "approval.decided")]
     ApprovalDecided(ApprovalDecidedData),
-    /// A question was asked of the user.
+    /// 向用户提问。
     #[serde(rename = "question.requested")]
     QuestionRequested(QuestionRequestedData),
-    /// A question was answered, or nobody could answer it.
+    /// 问题已作答，或确认无人能作答。
     #[serde(rename = "question.answered")]
     QuestionAnswered(QuestionAnsweredData),
-    /// The active model changed.
+    /// 当前模型变更。
     #[serde(rename = "model.selected")]
     ModelSelected(ModelSelectedData),
-    /// The working directory changed.
+    /// 工作目录变更。
     #[serde(rename = "workspace.cwd_changed")]
     CwdChanged(CwdChangedData),
-    /// A recorded message was rewritten in place.
+    /// 已记录的消息被就地重写。
     #[serde(rename = "message.replaced")]
     MessageReplaced(MessageReplacedData),
-    /// Messages were folded into a summary.
+    /// 多条消息被折叠成摘要。
     #[serde(rename = "compaction.done")]
     CompactionDone(CompactionDoneData),
-    /// The active preset changed.
+    /// 当前 preset 变更。
     #[serde(rename = "preset.selected")]
     PresetSelected(PresetSelectedData),
-    /// The permission policy changed.
+    /// 权限策略变更。
     #[serde(rename = "permission.policy")]
     PermissionPolicy(PermissionPolicyData),
-    /// The sandbox mode changed.
+    /// 沙箱模式变更。
     #[serde(rename = "sandbox.mode")]
     SandboxMode(SandboxModeData),
-    /// The session title changed.
+    /// 会话标题变更。
     #[serde(rename = "session.title")]
     SessionTitle(TitleData),
-    /// A forked copy of this session was created.
+    /// 本会话被 fork 出一份副本。
     #[serde(rename = "session.forked")]
     SessionForked(SessionForkedData),
-    /// The goal changed.
+    /// 目标变更。
     #[serde(rename = "goal.changed")]
     GoalChanged(GoalChangedData),
-    /// The plan mode changed.
+    /// 计划模式变更。
     #[serde(rename = "plan.mode")]
     PlanMode(PlanModeData),
-    /// The todo list was rewritten.
+    /// todo 列表被重写。
     #[serde(rename = "todo.written")]
     TodoWritten(TodoWrittenData),
-    /// Files were presented.
+    /// 文件已交付。
     #[serde(rename = "deliverable.presented")]
     DeliverablePresented(DeliverablePresentedData),
-    /// The turn changed files in the working tree.
+    /// 该 turn 改动了工作区文件。
     #[serde(rename = "workspace.changed")]
     WorkspaceChanged(WorkspaceChangedData),
-    /// A schedule fired and started this session.
+    /// 定时任务触发并启动了本会话。
     #[serde(rename = "schedule.fired")]
     ScheduleFired(ScheduleFiredData),
-    /// An MCP server changed state.
+    /// MCP 服务器状态变更。
     #[serde(rename = "mcp.server")]
     McpServer(McpServerData),
-    /// A task's state was recorded.
+    /// 记录 task 状态。
     #[serde(rename = "task.state")]
     TaskState(TaskStateData),
-    /// A task changed hands.
+    /// task 交接。
     #[serde(rename = "task.handoff")]
     TaskHandoff(TaskHandoffData),
-    /// A task handoff finished.
+    /// task 交接结束。
     #[serde(rename = "task.handoff.result")]
     TaskHandoffResult(TaskHandoffResultData),
 }
 
 impl EventKind {
-    /// The wire name.
+    /// 线上事件名。
     pub fn name(&self) -> &'static str {
         match self {
             EventKind::RunStarted(_) => "run.started",
@@ -810,7 +818,7 @@ impl EventKind {
         }
     }
 
-    /// Which correlation ids this event requires.
+    /// 该事件必须携带的关联 ID 组。
     pub fn correlation(&self) -> Correlation {
         match self {
             EventKind::RunStarted(_) | EventKind::RunCheckpoint(_) | EventKind::RunFinished(_) => {
@@ -852,27 +860,27 @@ impl EventKind {
         }
     }
 
-    /// True for events that must not appear inside a step.
+    /// 是否属于“不得出现在 step 内”的事件。
     pub fn is_run_scoped(&self) -> bool {
         matches!(self.correlation(), Correlation::RunOnly)
     }
 
-    /// True when the event must carry a run id.
+    /// 是否必须携带 run ID。
     pub fn needs_run(&self) -> bool {
         !matches!(self.correlation(), Correlation::Free)
     }
 }
 
-/// Which envelope ids an event must (or must not) carry.
+/// 事件必须（或不得）携带哪些信封 ID。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Correlation {
-    /// run + trace required; turn and step forbidden.
+    /// 必须带 run + trace；禁止带 turn 与 step。
     RunOnly,
-    /// run + turn + trace required; step forbidden.
+    /// 必须带 run + turn + trace；禁止带 step。
     TurnOnly,
-    /// run + turn + step + trace all required.
+    /// run + turn + step + trace 全部必须带。
     StepOnly,
-    /// Nothing required, nothing forbidden.
+    /// 无必填、无禁止。
     Free,
 }
 
@@ -880,6 +888,7 @@ pub enum Correlation {
 mod tests {
     use super::*;
 
+    // 空载荷事件也必须写出 \"data\":{}，读取方才能统一按 data 取值。
     #[test]
     fn empty_payload_events_serialize_with_data_object() {
         let event = EventKind::TurnStarted(Empty {});
@@ -889,6 +898,7 @@ mod tests {
         assert_eq!(back, event);
     }
 
+    // TurnReason 是内容标签（kind），与事件类型标签（type）互不干扰。
     #[test]
     fn turn_ended_carries_a_kind_tag() {
         let event = EventKind::TurnEnded(TurnEndedData {
@@ -904,6 +914,7 @@ mod tests {
         assert_eq!(back, event);
     }
 
+    // 三种 task 事件在线上往返后完全相等，且都属于 Free 关联组。
     #[test]
     fn task_events_round_trip_through_the_wire() {
         let state = EventKind::TaskState(TaskStateData {
@@ -957,6 +968,7 @@ mod tests {
         assert_eq!(back, result);
     }
 
+    // workspace.changed 与 schedule.fired 走同一条 Free 关联路径。
     #[test]
     fn workspace_and_schedule_events_round_trip_through_the_wire() {
         let changed = EventKind::WorkspaceChanged(WorkspaceChangedData {
@@ -987,6 +999,7 @@ mod tests {
         assert_eq!(fired.correlation(), Correlation::Free);
     }
 
+    // 可选字段缺省时整键省略，而不是写成 null。
     #[test]
     fn task_state_omits_absent_optional_fields() {
         let state = EventKind::TaskState(TaskStateData {
@@ -1003,12 +1016,14 @@ mod tests {
         );
     }
 
+    // 事件类型是闭集：未知 type 必须解析失败，避免旧版本静默吞掉新事件。
     #[test]
     fn unknown_event_type_is_rejected() {
         let json = r#"{"type":"telepathy.fired","data":{}}"#;
         assert!(serde_json::from_str::<EventKind>(json).is_err());
     }
 
+    // 关联分组是写入校验的基础，三组的代表性取值必须稳定。
     #[test]
     fn correlation_groups_are_stable() {
         assert_eq!(
@@ -1033,6 +1048,7 @@ mod tests {
         );
     }
 
+    // 问答事件往返；\"by\" 用 snake_case，未作答时不写 answer 键。
     #[test]
     fn question_events_round_trip_through_the_wire() {
         let call = CallId::new();
@@ -1079,6 +1095,7 @@ mod tests {
         }
     }
 
+    // 旧日志可能没有 options/allow_custom：缺省为“只能自由作答 + 允许自定义”。
     #[test]
     fn question_request_defaults_options_and_allow_custom() {
         let json = r#"{"type":"question.requested","data":{"question_id":"qst_0123456789abcdef","question":"Deploy?"}}"#;
@@ -1091,12 +1108,14 @@ mod tests {
         assert_eq!(data.tool_call_id, None);
     }
 
+    // 空问题在反序列化层就被拒，任何写入路径都产不出来。
     #[test]
     fn empty_question_is_rejected() {
         let json = r#"{"type":"question.requested","data":{"question_id":"qst_0123456789abcdef","question":""}}"#;
         assert!(serde_json::from_str::<EventKind>(json).is_err());
     }
 
+    // 选项为空时省略该键，但 allow_custom 永远显式写出。
     #[test]
     fn question_request_omits_empty_options() {
         let event = EventKind::QuestionRequested(QuestionRequestedData {
@@ -1112,12 +1131,14 @@ mod tests {
         assert!(json.contains(r#""allow_custom":true"#), "{json}");
     }
 
+    // by 是闭集枚举，未知来源必须拒绝。
     #[test]
     fn question_answer_rejects_unknown_by() {
         let json = r#"{"type":"question.answered","data":{"question_id":"qst_0123456789abcdef","answer":"yes","by":"robot"}}"#;
         assert!(serde_json::from_str::<EventKind>(json).is_err());
     }
 
+    // 随机 ID 各不相同，派生 ID 稳定；形状校验必须是严格的 16 位小写十六进制。
     #[test]
     fn question_ids_are_well_formed_and_stable() {
         let generated = new_question_id();
@@ -1136,6 +1157,7 @@ mod tests {
         assert!(!is_question_id(""));
     }
 
+    // hook.denied 属于 step 关联组，且 reason 允许为空串。
     #[test]
     fn hook_denied_round_trips_and_is_step_scoped() {
         let call = CallId::new();
@@ -1157,6 +1179,7 @@ mod tests {
         assert_eq!(event.correlation(), Correlation::StepOnly);
     }
 
+    // hook 未给原因时用空串而不是 null，折叠侧无需判空。
     #[test]
     fn hook_denied_accepts_an_empty_reason() {
         let call = CallId::new();

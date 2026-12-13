@@ -1,4 +1,7 @@
-//! Tests drive the client and adapter through a scripted in-memory transport.
+//! client 与 adapter 的单元测试，全部通过脚本化的内存传输层驱动。
+//!
+//! 覆盖 JSON-RPC 往返、工具名清洗与截断、内容块拼接、错误映射、配置解析，
+//! 以及「一个 server 失败不影响其他 server」的 connect_all 语义；不联网。
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +19,7 @@ use crate::{
     McpToolAdapter, MAX_DESCRIPTION_CHARS, MAX_TOOL_NAME_LEN,
 };
 
-/// A transport that replays canned responses and records what it was sent.
+/// 回放预置响应、并记录收到过什么的传输层。
 struct ScriptTransport {
     responses: Mutex<VecDeque<Value>>,
     requests: Mutex<Vec<Value>>,
@@ -25,6 +28,7 @@ struct ScriptTransport {
 }
 
 impl ScriptTransport {
+    /// 按顺序回放 `responses` 的传输层。
     fn new(responses: Vec<Value>) -> Self {
         Self {
             responses: Mutex::new(responses.into()),
@@ -89,6 +93,7 @@ fn sample_tool(name: &str, description: &str) -> McpTool {
     }
 }
 
+/// 握手先发 initialize，成功后再发 initialized 通知。
 #[tokio::test]
 async fn start_sends_initialize_then_initialized() {
     let script = Arc::new(ScriptTransport::new(vec![response(
@@ -112,6 +117,7 @@ async fn start_sends_initialize_then_initialized() {
     assert!(notifications[0].get("id").is_none());
 }
 
+/// tools/list 正确映射名称、描述与 schema，缺省时给出兜底值。
 #[tokio::test]
 async fn list_tools_maps_name_description_and_schema() {
     let script = Arc::new(ScriptTransport::new(vec![
@@ -147,6 +153,7 @@ async fn list_tools_maps_name_description_and_schema() {
     assert_eq!(requests[1]["id"], 2);
 }
 
+/// tools/call 解码全部内容块并保留 isError。
 #[tokio::test]
 async fn call_tool_returns_content_blocks_and_is_error() {
     let script = Arc::new(ScriptTransport::new(vec![
@@ -178,6 +185,7 @@ async fn call_tool_returns_content_blocks_and_is_error() {
     assert_eq!(result.content[2].text.as_deref(), Some("line two"));
 }
 
+/// tools/call 原样发送上游工具名与参数。
 #[tokio::test]
 async fn call_tool_sends_upstream_name_and_arguments_verbatim() {
     let script = Arc::new(ScriptTransport::new(vec![
@@ -200,6 +208,7 @@ async fn call_tool_sends_upstream_name_and_arguments_verbatim() {
     );
 }
 
+/// JSON-RPC error 对象转成 McpError::Rpc 并保留码与消息。
 #[tokio::test]
 async fn rpc_error_response_becomes_mcp_error_rpc() {
     let script = Arc::new(ScriptTransport::new(vec![
@@ -217,6 +226,7 @@ async fn rpc_error_response_becomes_mcp_error_rpc() {
     }
 }
 
+/// 读响应会跳过通知，流结束返回 Closed。
 #[tokio::test]
 async fn read_response_skips_notifications_and_reports_eof() {
     let mut bytes = Vec::new();
@@ -234,6 +244,8 @@ async fn read_response_skips_notifications_and_reports_eof() {
     assert!(matches!(error, McpError::Closed));
 }
 
+/// 工具名清洗非法字符后合法且稳定，并去掉非 ASCII。
+/// 工具名清洗非法字符后合法且稳定，并去掉非 ASCII。
 #[test]
 fn tool_name_sanitizes_and_is_stable() {
     let name = tool_name("my server", "do/it");
@@ -246,6 +258,7 @@ fn tool_name_sanitizes_and_is_stable() {
     assert!(!unicode.contains('é'));
 }
 
+/// 超长工具名按注册表上限截断且仍合法。
 #[test]
 fn tool_name_truncates_to_registry_limit() {
     let name = tool_name(&"s".repeat(80), &"t".repeat(80));
@@ -254,6 +267,7 @@ fn tool_name_truncates_to_registry_limit() {
     assert!(name.starts_with("mcp__"));
 }
 
+/// adapter 暴露清洗后的名字、截断后的描述与原始 schema。
 #[tokio::test]
 async fn adapter_exposes_metadata() {
     let script = Arc::new(ScriptTransport::new(vec![response(1, json!({}))]));
@@ -273,6 +287,7 @@ async fn adapter_exposes_metadata() {
     assert!(adapter.parallel_safe());
 }
 
+/// adapter 只拼接 text 块，并保留 isError。
 #[tokio::test]
 async fn adapter_joins_text_content_and_reports_tool_errors() {
     let script = Arc::new(ScriptTransport::new(vec![
@@ -300,6 +315,7 @@ async fn adapter_joins_text_content_and_reports_tool_errors() {
     assert_eq!(outcome.content, "first\nsecond");
 }
 
+/// adapter 把 RPC 错误转成模型可见的错误结果。
 #[tokio::test]
 async fn adapter_maps_rpc_error_to_visible_outcome() {
     let script = Arc::new(ScriptTransport::new(vec![
@@ -317,6 +333,7 @@ async fn adapter_maps_rpc_error_to_visible_outcome() {
     assert_eq!(outcome.content, "mcp rpc error -32000: tool exploded");
 }
 
+/// adapter 把传输层失败转成 ToolError::Io。
 #[tokio::test]
 async fn adapter_maps_transport_failure_to_tool_io_error() {
     let script = Arc::new(ScriptTransport::new(vec![response(1, json!({}))]));
@@ -335,6 +352,7 @@ async fn adapter_maps_transport_failure_to_tool_io_error() {
     }
 }
 
+/// 配置解析读出 servers 的 args 与 env，空配置也合法。
 #[test]
 fn settings_parse_reads_servers_args_and_env() {
     let text = r#"
@@ -375,6 +393,7 @@ command = "echo"
         .is_empty());
 }
 
+/// 配置解析拒绝未知的 server 字段与根字段。
 #[test]
 fn settings_parse_rejects_unknown_fields() {
     let unknown_server_field = r#"
@@ -396,6 +415,7 @@ command = "npx"
     assert!(matches!(error, McpError::Config(_)));
 }
 
+/// startup 缺省为 Warn，显式 warn/fail 能正确映射。
 #[test]
 fn settings_parse_reads_the_startup_policy() {
     let failing = McpSettings::parse(r#"startup = "fail""#).expect("parse startup");
@@ -410,6 +430,7 @@ fn settings_parse_reads_the_startup_policy() {
     assert_eq!(missing.startup_policy(), McpStartupPolicy::Warn);
 }
 
+/// 未知的 startup 取值在解析期报配置错误。
 #[test]
 fn settings_parse_rejects_an_unknown_startup_policy() {
     let error = McpSettings::parse(r#"startup = "yolo""#).expect_err("bad startup policy");
@@ -422,6 +443,7 @@ fn settings_parse_rejects_an_unknown_startup_policy() {
     }
 }
 
+/// 启动失败的 server 被跳过，其余的照常注册。
 #[tokio::test]
 async fn connect_all_skips_a_failing_server_and_registers_the_rest() {
     let settings = McpSettings {
@@ -477,6 +499,7 @@ async fn connect_all_skips_a_failing_server_and_registers_the_rest() {
     assert_eq!(requests[1]["method"], "tools/list");
 }
 
+/// 各错误变体的展示文本保持可读且稳定。
 #[test]
 fn error_messages_are_readable() {
     assert_eq!(
@@ -509,9 +532,9 @@ fn error_messages_are_readable() {
     );
 }
 
-/// End-to-end check of the stdio transport against a real child process.
+/// stdio 传输层对真实子进程的端到端检查。
 ///
-/// Ignored by default because it depends on a Windows PowerShell install.
+/// 默认 `#[ignore]`，因为它依赖 Windows PowerShell 的安装。
 #[tokio::test]
 #[ignore = "spawns a real child process; Windows PowerShell must be on PATH"]
 async fn stdio_transport_roundtrips_with_a_real_process() {

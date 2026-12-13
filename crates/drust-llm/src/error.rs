@@ -1,37 +1,37 @@
 use thiserror::Error;
 
-/// Everything a model provider can fail with.
+/// 模型 provider 可能失败的所有情况。
 #[derive(Debug, Error)]
 pub enum LlmError {
-    /// The request could not be built or handed to the transport layer.
+    /// 请求无法构建，或无法交给传输层。
     #[error("http error: {0}")]
     Http(String),
-    /// The provider answered with a non-success status code.
+    /// provider 返回了非成功状态码。
     #[error("provider returned status {code}: {body}")]
     Status {
-        /// HTTP status code.
+        /// HTTP 状态码。
         code: u16,
-        /// Response body, truncated for readability.
+        /// 响应体，为可读性做了截断。
         body: String,
     },
-    /// A response chunk did not parse into the expected shape.
+    /// 某个响应分块无法解析成预期形状。
     #[error("decode error: {0}")]
     Decode(String),
-    /// The provider or request configuration violates the wire contract.
+    /// provider 或请求配置违反了线上协议契约。
     #[error("protocol error: {0}")]
     Protocol(String),
-    /// The transport failed below the HTTP status layer (connection, body read).
+    /// 传输层在 HTTP 状态码之下失败（连接、读 body）。
     #[error("transport error: {0}")]
     Transport(String),
-    /// The consumer dropped the event receiver, so streaming stopped.
+    /// 消费端 drop 了事件接收端，流式中止。
     #[error("model stream cancelled")]
     Cancelled,
-    /// No provider is registered under the requested spec kind.
+    /// 请求的 spec kind 没有注册任何 provider。
     #[error("unknown provider kind {kind:?}: known kinds are {}", known.join(", "))]
     UnknownProvider {
-        /// The requested kind, exactly as it appeared in the spec.
+        /// 请求的 kind，保持 spec 里的原样。
         kind: String,
-        /// Every kind that is registered, sorted.
+        /// 所有已注册的 kind，已排序。
         known: Vec<String>,
     },
 }

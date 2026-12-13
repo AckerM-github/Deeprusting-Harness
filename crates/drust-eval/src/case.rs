@@ -1,9 +1,8 @@
-//! One replay case: prompt in, assertions out.
+//! 一个回放用例：输入 prompt，输出断言。
 //!
-//! run_case drives the real drust_agent::AgentLoop over a ReplayProvider, writes
-//! the session into a throwaway directory under the system temp dir, and turns
-//! the run result into a CaseOutcome. The session directory is removed again on
-//! the way out, so a case leaves no trace on disk.
+//! `run_case` 在 `ReplayProvider` 之上驱动真实的 `drust_agent::AgentLoop`，把会话写进
+//! 系统临时目录下的一次性目录，并把运行结果转成 `CaseOutcome`。退出时目录会被删除，
+//! 用例不在磁盘上留下痕迹。
 
 use std::sync::Arc;
 
@@ -18,97 +17,95 @@ use drust_tools::Registry;
 use crate::replay::REPLAY_MODEL;
 use crate::temp::TempDir;
 
-/// What a replayed run must produce.
+/// 一次回放运行必须产出什么。
 ///
-/// Every field is optional so a fixture only states what it actually cares
-/// about. The two text lists apply to the final assistant text of the run.
+/// 所有字段都可选，夹具只声明它真正关心的部分。两个文本列表作用于运行结束时的
+/// 最终助手文本。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Expectation {
-    /// Substrings that must appear in the final assistant text.
+    /// 最终助手文本中必须出现的子串。
     #[serde(default)]
     pub must_contain: Vec<String>,
-    /// Substrings that must not appear in the final assistant text.
+    /// 最终助手文本中不得出现的子串。
     #[serde(default)]
     pub must_not_contain: Vec<String>,
-    /// Upper bound on model calls made during the run.
+    /// 本次运行模型调用次数上限。
     #[serde(default)]
     pub max_steps: Option<u32>,
-    /// Upper bound on tool calls executed during the run.
+    /// 本次运行工具调用次数上限。
     #[serde(default)]
     pub max_tool_calls: Option<u32>,
-    /// Expected terminal status, compared case-insensitively against the
-    /// snake_case wire name ("completed", "failed", "cancelled").
+    /// 期望的终态，按 snake_case 线上名字（"completed"、"failed"、"cancelled"）
+    /// 做大小写不敏感比较。
     #[serde(default)]
     pub final_status: Option<String>,
 }
 
-/// One replay case, usually loaded from a fixture file.
+/// 一个回放用例，通常从夹具文件加载。
 ///
-/// JSON shape:
+/// JSON 形状：
 ///
 /// {"name":"hello","prompt":"say hi","expect":{"must_contain":["hi"],"final_status":"completed"}}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Case {
-    /// Stable case name used in reports.
+    /// 报告里使用的稳定用例名。
     pub name: String,
-    /// User prompt sent to the agent loop.
+    /// 发给 agent loop 的用户 prompt。
     pub prompt: String,
-    /// Assertions checked against the run.
+    /// 对本次运行检查的断言。
     #[serde(default)]
     pub expect: Expectation,
 }
 
-/// How one case turned out.
+/// 单个用例的结果。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaseOutcome {
-    /// Name copied from the case.
+    /// 从用例复制过来的名字。
     pub name: String,
-    /// True when failures is empty.
+    /// 当 `failures` 为空时为 true。
     pub passed: bool,
-    /// Human-readable assertion failures, in evaluation order.
+    /// 人能读懂的断言失败，按检查顺序排列。
     pub failures: Vec<String>,
-    /// Model calls made.
+    /// 实际发生的模型调用次数。
     pub steps: u32,
-    /// Tool calls executed.
+    /// 实际执行的工具调用次数。
     pub tool_calls: u32,
-    /// Prompt tokens reported by the replayed recordings.
+    /// 回放录制中报告的 prompt token 数。
     pub input_tokens: u64,
-    /// Completion tokens reported by the replayed recordings.
+    /// 回放录制中报告的补全 token 数。
     pub output_tokens: u64,
 }
 
-/// Aggregate result for a list of cases, serializable as JSON.
+/// 一组用例的汇总结果，可序列化为 JSON。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuiteReport {
-    /// Number of cases evaluated.
+    /// 评估过的用例数。
     pub total: usize,
-    /// Cases without failures.
+    /// 没有失败的用例数。
     pub passed: usize,
-    /// Cases with at least one failure.
+    /// 至少有一处失败的用例数。
     pub failed: usize,
-    /// Per-case outcomes, in input order.
+    /// 每个用例的结果，按输入顺序。
     pub cases: Vec<CaseOutcome>,
 }
 
 impl SuiteReport {
-    /// Serialize the report as compact JSON.
+    /// 序列化为紧凑 JSON。
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string(self)
     }
 
-    /// Serialize the report as pretty-printed JSON.
+    /// 序列化为 pretty-print JSON。
     pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string_pretty(self)
     }
 }
 
-/// Replay one case and check its expectations.
+/// 回放一个用例并检查它的期望。
 ///
-/// The run always produces an outcome: infrastructure problems (temporary
-/// directory, session log, or an AgentLoop error such as an empty prompt) are
-/// recorded as a failure instead of aborting the suite. The session log lives
-/// under std::env::temp_dir() for the duration of the call and is deleted
-/// before this function returns.
+/// 无论发生什么都会产出一个结果：基础设施问题（临时目录、会话日志，或 `AgentLoop`
+/// 报错如空 prompt）都记为该用例失败，而不是中断整个套件。会话日志在系统临时目录下
+/// 只存活于本次调用期间，返回前即被删除。
 pub async fn run_case(case: &Case, provider: Arc<dyn LlmProvider>, tools: Registry) -> CaseOutcome {
     let temp = match TempDir::create("case") {
         Ok(temp) => temp,
@@ -144,12 +141,11 @@ pub async fn run_case(case: &Case, provider: Arc<dyn LlmProvider>, tools: Regist
     }
 }
 
-/// Replay every case in order and sum up the results.
+/// 按顺序回放每个用例并汇总结果。
 ///
-/// The factory is called once per case so each case starts from a fresh
-/// provider, which keeps a multi-case suite on the first recording of each
-/// fixture. Use a closure that rebuilds the provider from the fixture path; it
-/// must not return a provider that is shared and already consumed.
+/// 工厂每个用例调用一次，让每个用例都从全新的 provider 开始，多用例套件因此总是从
+/// 各自夹具的第一条录制开始。闭包应按夹具路径重新构造 provider，不能返回共享且已被
+/// 消费过的 provider。
 pub async fn run_suite<F>(cases: &[Case], mut provider: F, tools: Registry) -> SuiteReport
 where
     F: FnMut() -> Arc<dyn LlmProvider>,
@@ -167,6 +163,7 @@ where
     }
 }
 
+// 逐项收集失败而不是短路：一次运行应当报告全部问题。
 fn outcome_for(case: &Case, run: &RunResult) -> CaseOutcome {
     let mut failures = Vec::new();
     for needle in &case.expect.must_contain {
@@ -211,6 +208,7 @@ fn outcome_for(case: &Case, run: &RunResult) -> CaseOutcome {
     }
 }
 
+// 基础设施失败也要产出 CaseOutcome，套件不能因单个用例崩掉。
 fn failed_outcome(case: &Case, failure: String) -> CaseOutcome {
     CaseOutcome {
         name: case.name.clone(),
@@ -223,6 +221,7 @@ fn failed_outcome(case: &Case, failure: String) -> CaseOutcome {
     }
 }
 
+// 终态名字用 snake_case，与日志/JSON 中的写法保持一致。
 fn status_name(status: RunStatus) -> &'static str {
     match status {
         RunStatus::Running => "running",
@@ -309,6 +308,7 @@ mod tests {
         }
     }
 
+    // 录制一条回复即可通过用例，步骤与 token 计数被正确上报。
     #[tokio::test]
     async fn recorded_reply_passes_the_case() {
         let expect = Expectation {
@@ -343,6 +343,7 @@ mod tests {
         assert_eq!(outcome.output_tokens, 3);
     }
 
+    // 缺少必需文本时失败信息可读。
     #[tokio::test]
     async fn missing_text_fails_with_a_readable_failure() {
         let expect = Expectation {
@@ -360,6 +361,7 @@ mod tests {
         assert_eq!(outcome.failures, vec!["missing text: \"secret\""]);
     }
 
+    // 即使必需文本存在，出现禁止文本也算失败。
     #[tokio::test]
     async fn forbidden_text_fails_even_when_required_text_is_present() {
         let expect = Expectation {
@@ -378,6 +380,7 @@ mod tests {
         assert_eq!(outcome.failures, vec!["forbidden text present: \"secret\""]);
     }
 
+    // 超出模型调用上限会作为失败报告。
     #[tokio::test]
     async fn max_steps_violation_is_reported() {
         let expect = Expectation {
@@ -396,6 +399,7 @@ mod tests {
         assert_eq!(outcome.failures, vec!["max_steps exceeded: 2 > 1"]);
     }
 
+    // 超出工具调用上限会作为失败报告。
     #[tokio::test]
     async fn max_tool_calls_violation_is_reported() {
         let expect = Expectation {
@@ -415,6 +419,7 @@ mod tests {
         assert_eq!(outcome.failures, vec!["max_tool_calls exceeded: 1 > 0"]);
     }
 
+    // 终态与期望不符会报告实际状态。
     #[tokio::test]
     async fn final_status_mismatch_is_reported() {
         let expect = Expectation {
@@ -435,6 +440,7 @@ mod tests {
         );
     }
 
+    // 夹具耗尽时运行以 failed 收尾，而不是挂起或假装完成。
     #[tokio::test]
     async fn exhausted_fixture_ends_the_run_as_failed() {
         let expect = Expectation {
@@ -455,6 +461,7 @@ mod tests {
         );
     }
 
+    // 空 prompt 变成失败结果，不 panic。
     #[tokio::test]
     async fn empty_prompt_becomes_a_failure_not_a_panic() {
         let outcome = run_case(
@@ -470,6 +477,7 @@ mod tests {
         assert_eq!(outcome.steps, 0);
     }
 
+    // 夹具 JSON 的可选字段缺失时有合理默认值。
     #[test]
     fn case_parses_from_fixture_json() {
         let json = r#"{"name":"hello","prompt":"say hi","expect":{"must_contain":["hi"],"max_steps":2,"final_status":"completed"}}"#;
@@ -483,6 +491,7 @@ mod tests {
         assert_eq!(parsed.expect.max_tool_calls, None);
     }
 
+    // 空套件的 JSON 形状稳定。
     #[tokio::test]
     async fn empty_suite_serializes_to_json() {
         let factory = || -> Arc<dyn LlmProvider> { replay(Vec::new()) };
@@ -497,6 +506,7 @@ mod tests {
         );
     }
 
+    // 混合套件分别统计通过与失败，并可 JSON 往返。
     #[tokio::test]
     async fn mixed_suite_counts_passes_and_failures() {
         let cases = vec![

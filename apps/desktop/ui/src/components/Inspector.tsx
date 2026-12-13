@@ -1,3 +1,8 @@
+/** 右侧检查器：环境 / 会话 / 子智能体 / 工作区改动 / 后台任务五个折叠小节。
+ * 数据全部来自 App 传入的 props（部分由 session_load 的 projections 经 lib/projections 收窄）。
+ * 约束：每个小节都是条件渲染，且面板整体在“没有任何内容”时把自己藏起来——
+ * 空浮层只是噪音；可见性通过 onVisibleChange 回抛，让消息流留出右边距。
+ */
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import {
@@ -9,32 +14,50 @@ import {
 } from "../lib/projections";
 import type { ToolState, TurnStatus } from "../types";
 
+/** 检查器入参；所有字段都是 App 已算好的展示值。 */
 export interface InspectorProps {
-  /** user preference: the panel may still hide itself when it has no content */
+  /** 用户偏好：打开状态；但没有任何可展示内容时面板仍会自己隐藏。 */
   open: boolean;
+  /** 当前会话工作目录，作为“环境”小节的标题值（可点击复制）。 */
   cwd: string;
+  /** 会话 id；草稿态为 null。 */
   sessionId: string | null;
+  /** 当前模型名。 */
   model: string;
+  /** LLM 接口地址。 */
   baseUrl: string;
+  /** 本地数据目录。 */
   dataDir: string;
+  /** 数据来源标签（tauri / mock）。 */
   modeLabel: string;
+  /** shell 工具调用是否需要用户确认。 */
   askShell: boolean;
+  /** 本轮状态。 */
   status: TurnStatus;
+  /** 当前会话消息条数。 */
   messages: number;
+  /** 工具调用总次数。 */
   tools: number;
+  /** 累计输入 token（本轮上下文）。 */
   inputTokens: number;
+  /** 累计输出 token。 */
   outputTokens: number;
+  /** 已完成的待办数。 */
   todosDone: number;
+  /** 待办总数；0 表示没有待办。 */
   todosTotal: number;
-  /** session_load 的 projections：子智能体 section 从这里读 tasks */
+  /** session_load 返回的 projections：子智能体与工作区小节从这里读 tasks/workspace。 */
   projections: Record<string, unknown>;
+  /** 正在运行的工具（后台任务小节上半部分）。 */
   runningTools: ToolState[];
+  /** 最近结束的工具（后台任务小节下半部分，数量由 App 截断）。 */
   recentTools: ToolState[];
   onClose(): void;
-  /** reports whether the panel actually painted, so the transcript can keep clear of it */
+  /** 回抛“是否真的画出来了”，让消息流据此留出右边距，不被浮层遮住。 */
   onVisibleChange?: (visible: boolean) => void;
 }
 
+/** 轮次状态 → 中文文案。 */
 const STATUS_TEXT: Record<TurnStatus, string> = {
   idle: "空闲",
   running: "运行中",
@@ -43,8 +66,10 @@ const STATUS_TEXT: Record<TurnStatus, string> = {
   error: "出错",
 };
 
+/** 可折叠小节的 id，与 sections 状态一一对应。 */
 type SectionId = "env" | "session" | "subagents" | "files" | "jobs";
 
+/** git 文件状态 → 中文；未知状态原样展示。 */
 const FILE_STATUS_LABEL: Record<string, string> = {
   added: "新增",
   modified: "修改",
@@ -53,6 +78,7 @@ const FILE_STATUS_LABEL: Record<string, string> = {
   untracked: "未跟踪",
 };
 
+/** 复制到剪贴板并弹 toast；剪贴板失败不算错误（复制只是锦上添花）。 */
 function copyText(text: string): void {
   if (!text) return;
   const done = () => window.dispatchEvent(new CustomEvent("dr:toast", { detail: { message: "已复制", tone: "info" } }));
@@ -75,6 +101,7 @@ function copyText(text: string): void {
   area.remove();
 }
 
+/** 一行“标签 + 值”；copy 为 true 时值渲染成可点击复制按钮。 */
 interface RowProps {
   label: string;
   value: string;
@@ -82,6 +109,7 @@ interface RowProps {
   copy?: boolean;
 }
 
+/** 检查器里的单行键值；空值统一显示破折号。 */
 function Row({ label, value, mono, copy }: RowProps) {
   const text = value || "—";
   return (
@@ -107,19 +135,23 @@ function Row({ label, value, mono, copy }: RowProps) {
   );
 }
 
+/** 折叠小节入参。 */
 interface SectionProps {
   id: string;
   title: string;
+  /** 标题右侧的值（路径/数量等），可为空。 */
   value?: string;
-  /** header value is a path: clicking it copies */
+  /** 标题右侧的值是路径时，点它复制。 */
   copyValue?: boolean;
+  /** 标题右侧的计数徽标。 */
   count?: number;
+  /** 是否展开。 */
   open: boolean;
   onToggle(): void;
   children: ReactNode;
 }
 
-/* DSH 式折叠小节：标题行永远在，点一下收/放，计数露在标题里。 */
+/** DSH 式折叠小节：标题行永远在，点一下收/放，计数露在标题里。 */
 function Section({ id, title, value, copyValue, count, open, onToggle, children }: SectionProps) {
   return (
     <section className="inspector-section" id={id} data-open={open ? "true" : "false"}>
@@ -150,6 +182,7 @@ function Section({ id, title, value, copyValue, count, open, onToggle, children 
   );
 }
 
+/** 工具状态短文案：运行中/失败/耗时/完成。 */
 function toolStateText(tool: ToolState): string {
   if (tool.status === "running") return "运行中";
   if (tool.status === "error") return "失败";
@@ -157,6 +190,7 @@ function toolStateText(tool: ToolState): string {
   return "完成";
 }
 
+/** 检查器本体；折叠状态是组件本地 state，切会话不重置（同一份偏好）。 */
 export function Inspector({
   open,
   cwd,
@@ -188,9 +222,8 @@ export function Inspector({
   });
   const toggle = (id: SectionId) => setSections((current) => ({ ...current, [id]: !current[id] }));
 
-  /* Every section is conditional, and the panel itself only exists while at
-   * least one section has something to report — an empty floating card is
-   * noise, not information. */
+  /* 每个小节都是条件渲染，面板本身也只有“至少一个小节有内容”时才显示：
+   * 空浮层是噪音，不是信息。 */
   const hasEnv = Boolean(cwd || model);
   const hasSession = Boolean(sessionId || messages > 0 || status !== "idle");
   const subagents = projectionTasks(projections);
@@ -200,6 +233,7 @@ export function Inspector({
   const hasJobs = runningTools.length > 0 || recentTools.length > 0;
   const visible = open && (hasEnv || hasSession || hasSubagents || hasWorkspace || hasJobs);
 
+  /* 把最终可见性回抛给 App（依赖 visible，避免每帧都通知）。 */
   useEffect(() => {
     onVisibleChange?.(visible);
   }, [visible, onVisibleChange]);

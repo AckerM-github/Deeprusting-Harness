@@ -1,46 +1,46 @@
-//! The JSON-RPC 2.0 messages and payload shapes MCP defines over stdio.
+//! MCP 在 stdio 上定义的 JSON-RPC 2.0 消息与载荷形状。
 //!
-//! MCP is line-delimited: one JSON object per line, each a request, response,
-//! or notification. This module only builds outgoing messages and decodes the
-//! incoming ones; framing and id matching live in `transport`.
+//! MCP 按行分隔：一行一个 JSON 对象，分别是请求、响应或通知。本模块只负责构造
+//! 出站消息、解码入站消息；分帧与 id 匹配在 `transport` 里。关键不变量：协议版本
+//! 固定为 `PROTOCOL_VERSION`；解码失败一律给 [`McpError::Protocol`]，不做静默容错。
 
 use serde_json::{json, Value};
 
 use crate::error::McpError;
 
-/// Protocol version sent in the `initialize` request.
+/// `initialize` 请求里发送的协议版本。
 pub(crate) const PROTOCOL_VERSION: &str = "2024-11-05";
 
-/// One tool advertised by an MCP server.
+/// MCP server 声明的一个工具。
 #[derive(Debug, Clone, PartialEq)]
 pub struct McpTool {
-    /// Name the server knows this tool by.
+    /// server 认识该工具所用的名字。
     pub name: String,
-    /// Description shown to the model; empty when the server sent none.
+    /// 展示给模型的描述；server 没给时为空串。
     pub description: String,
-    /// JSON Schema for the tool arguments.
+    /// 工具参数的 JSON Schema。
     pub input_schema: Value,
 }
 
-/// One content block in a tool result.
+/// 工具结果里的一个内容块。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpContent {
-    /// Content type, such as `text` or `image`.
+    /// 内容类型，例如 `text` 或 `image`。
     pub kind: String,
-    /// Text payload; set only when the type is `text`.
+    /// 文本载荷；server 在该内容块里提供 `text` 字段时才有值。
     pub text: Option<String>,
 }
 
-/// The decoded payload of a `tools/call` response.
+/// `tools/call` 响应解码后的载荷。
 #[derive(Debug, Clone, PartialEq)]
 pub struct CallToolResult {
-    /// Content blocks the server returned.
+    /// server 返回的内容块。
     pub content: Vec<McpContent>,
-    /// True when the server reported that the tool call itself failed.
+    /// server 报告工具调用本身失败时为 true。
     pub is_error: bool,
 }
 
-/// Build a JSON-RPC request with a numeric id.
+/// 构造带数字 id 的 JSON-RPC 请求。
 pub(crate) fn request(id: u64, method: &str, params: Value) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -50,7 +50,7 @@ pub(crate) fn request(id: u64, method: &str, params: Value) -> Value {
     })
 }
 
-/// Build a JSON-RPC notification, which carries no id and expects no response.
+/// 构造 JSON-RPC 通知：不带 id，也不期待响应。
 pub(crate) fn notification(method: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -58,7 +58,7 @@ pub(crate) fn notification(method: &str) -> Value {
     })
 }
 
-/// Extract `result` from a response, turning an `error` member into [`McpError::Rpc`].
+/// 从响应里取出 `result`；若有 `error` 成员则转成 [`McpError::Rpc`]。
 pub(crate) fn result_of(response: &Value) -> Result<&Value, McpError> {
     if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
         let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
@@ -76,7 +76,7 @@ pub(crate) fn result_of(response: &Value) -> Result<&Value, McpError> {
         .ok_or_else(|| McpError::Protocol("response has neither result nor error".into()))
 }
 
-/// Decode a `tools/list` response into the tools it advertises.
+/// 把 `tools/list` 响应解码成它声明的工具列表。
 pub(crate) fn parse_tools(response: &Value) -> Result<Vec<McpTool>, McpError> {
     let result = result_of(response)?;
     let tools = result
@@ -106,7 +106,7 @@ pub(crate) fn parse_tools(response: &Value) -> Result<Vec<McpTool>, McpError> {
         .collect()
 }
 
-/// Decode a `tools/call` response.
+/// 解码 `tools/call` 响应。
 pub(crate) fn parse_call_tool_result(response: &Value) -> Result<CallToolResult, McpError> {
     let result = result_of(response)?;
     let content = result

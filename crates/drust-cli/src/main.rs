@@ -1,4 +1,9 @@
-//! The `drust` binary: a headless, log-first coding agent.
+//! `drust` 命令行入口：把无 GUI、以日志为先的 headless 运行时接到终端上。
+//!
+//! 本文件只做三件事：解析参数、把参数覆盖到 [`HeadlessConfig`]、把子命令转交给
+//! drust-headless；它不实现 run loop，也不决定会话日志格式。
+//! 关键不变量：成败统一体现在进程退出码上——只有 turn 状态为 completed、或 eval
+//! 的全部 case 都通过时才是 0。
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -15,6 +20,7 @@ use drust_llm::LlmProvider;
 use drust_mcp::{McpHost, McpServerStatus, McpSettings, ServerState};
 use drust_telemetry::UsageSummary;
 
+/// 命令行参数总表：全局开关加一个子命令。
 #[derive(Parser)]
 #[command(
     name = "drust",
@@ -23,212 +29,220 @@ use drust_telemetry::UsageSummary;
     long_about = "Every turn is appended to a JSONL session log before the next step runs, so a run can always be replayed or resumed."
 )]
 struct Cli {
-    /// Data directory (defaults to $DRUST_HOME or ~/.drust).
+    /// 数据目录（默认取 $DRUST_HOME，否则 ~/.drust）。
     #[arg(long, global = true, value_name = "DIR")]
     data_dir: Option<PathBuf>,
-    /// Model id.
+    /// 模型 id。
     #[arg(long, global = true, value_name = "MODEL")]
     model: Option<String>,
-    /// Wire adapter: deepseek (OpenAI-compatible), anthropic (Messages API), openai.
+    /// wire 适配器：deepseek（OpenAI 兼容）、anthropic（Messages API）、openai。
     ///
-    /// Defaults to $DRUST_PROVIDER, or deepseek when that is unset.
+    /// 默认取 $DRUST_PROVIDER，未设置时用 deepseek。
     #[arg(long, global = true, value_name = "KIND")]
     provider: Option<String>,
-    /// OpenAI-compatible base URL.
+    /// OpenAI 兼容的 base URL。
     #[arg(long, global = true, value_name = "URL")]
     base_url: Option<String>,
-    /// Bearer token.
+    /// Bearer token。
     #[arg(long, global = true, value_name = "KEY")]
     api_key: Option<String>,
-    /// How to print progress.
+    /// 进度输出方式。
     #[arg(long, global = true, value_enum, default_value_t = Mode::Text)]
     mode: Mode,
-    /// Print diagnostics.
+    /// 打印诊断日志。
     #[arg(long, global = true)]
     verbose: bool,
-    /// Estimated tokens before the oldest messages are summarised; 0 disables it.
+    /// 估算 token 超过此值才把最老的消息摘要掉；0 表示关闭压缩。
     #[arg(long, global = true, value_name = "N", default_value_t = 6000)]
     compact_threshold: u64,
-    /// Messages kept verbatim at the tail of the context.
+    /// 上下文尾部逐字保留的消息条数。
     #[arg(long, global = true, value_name = "N", default_value_t = 6)]
     compact_keep_recent: usize,
-    /// Message count below which compaction is never attempted.
+    /// 消息数低于此值时永不尝试压缩。
     #[arg(long, global = true, value_name = "N", default_value_t = 4)]
     compact_min_messages: usize,
-    /// Aim the retained context at this many tokens; unset keeps the count-based cut.
+    /// 把保留上下文瞄准到这个 token 数；不设则按条数裁剪。
     #[arg(long, global = true, value_name = "N")]
     compact_target: Option<u64>,
-    /// Let the model name a new session once its first turn ends.
+    /// 首轮结束后让模型给新会话起标题。
     #[arg(long, global = true)]
     auto_title: bool,
-    /// How tools that want confirmation are treated.
+    /// 需要确认的工具如何处理。
     #[arg(long, global = true, value_enum, default_value_t = Approval::Allow)]
     approval: Approval,
-    /// Do not register the delegation tools.
+    /// 不注册委派类工具。
     #[arg(long, global = true)]
     no_subagents: bool,
-    /// Delegate asynchronously: spawn_agent / wait_agent / list_agents /
-    /// send_message / interrupt_agent instead of the blocking subagent tool.
+    /// 改用异步委派：以 spawn_agent / wait_agent / list_agents / send_message /
+    /// interrupt_agent 取代阻塞式 subagent 工具。
     #[arg(long, global = true)]
     async_agents: bool,
-    /// Do not load <data-dir>/mcp.toml.
+    /// 不加载 <data-dir>/mcp.toml。
     #[arg(long, global = true)]
     no_mcp: bool,
-    /// Assemble the tool set from a preset instead of the built-in registry.
+    /// 从 preset 组装工具集，而不是用内置 registry。
     #[arg(long, global = true, value_name = "NAME")]
     preset: Option<String>,
-    /// Confine every tool call with the OS sandbox.
+    /// 用操作系统沙箱限制每一次工具调用。
     #[arg(long, global = true, value_enum, default_value_t = Sandbox::DangerFullAccess)]
     sandbox: Sandbox,
-    /// Start every new turn in plan mode: read-only until exit_plan_mode.
+    /// 每个新 turn 都从 plan 模式开始：exit_plan_mode 之前只读。
     #[arg(long, global = true)]
     plan: bool,
-    /// Automatic continuation rounds after the model sets a goal (0 disables).
+    /// 模型设置 goal 之后的自动续跑轮数（0 关闭）。
     #[arg(long, global = true, value_name = "N", default_value_t = 1)]
     goal_rounds: u32,
-    /// USD per million input tokens; overrides the built-in price table.
+    /// 每百万输入 token 的美元单价；覆盖内置价目表。
     #[arg(long, global = true, value_name = "USD")]
     price_in: Option<f64>,
-    /// USD per million output tokens; overrides the built-in price table.
+    /// 每百万输出 token 的美元单价；覆盖内置价目表。
     #[arg(long, global = true, value_name = "USD")]
     price_out: Option<f64>,
-    /// Do not record a git snapshot of the working tree around each turn.
+    /// 不在每个 turn 前后记录工作区 git 快照。
     #[arg(long, global = true)]
     no_workspace_diff: bool,
+    /// 要执行的子命令。
     #[command(subcommand)]
     command: Command,
 }
 
+/// 顶层子命令。
 #[derive(Subcommand)]
 enum Command {
-    /// Run one turn, creating a session unless --session names one.
+    /// 跑一个 turn；不指定 --session 时新建会话。
     Run {
-        /// Prompt words; joined with spaces.
+        /// 提示词；多个词按空格拼起来。
         #[arg(value_name = "PROMPT", num_args = 0..)]
         prompt: Vec<String>,
-        /// Continue an existing session instead of starting one.
+        /// 接着已有会话，而不是新开一个。
         #[arg(long, value_name = "ID")]
         session: Option<String>,
-        /// Continue the unfinished run of --session, with no new prompt.
+        /// 继续 --session 里未完成的 run，不带新提示词。
         #[arg(long, requires = "session")]
         resume: bool,
-        /// System prompt for this turn.
+        /// 本 turn 的 system prompt。
         #[arg(long, value_name = "TEXT")]
         system: Option<String>,
-        /// Stop after this many model calls.
+        /// 模型调用达到此数后停止。
         #[arg(long, value_name = "N")]
         max_steps: Option<u32>,
-        /// Stop after this many tokens.
+        /// token 用量达到此值后停止。
         #[arg(long, value_name = "N")]
         max_tokens: Option<u64>,
     },
-    /// List the presets compiled into the binary.
+    /// 列出编译进二进制的 preset。
     Presets,
-    /// Copy a session up to a turn boundary into a new session.
+    /// 把会话按某个 turn 边界复制成一个新会话。
     Fork {
-        /// Session id to branch from.
+        /// 从哪个会话 id 分叉。
         #[arg(value_name = "SESSION")]
         session: String,
-        /// Event seq to branch at; defaults to the last complete turn.
+        /// 分叉处的事件 seq；默认取最后一个完整 turn。
         #[arg(long, value_name = "SEQ")]
         at: Option<u64>,
-        /// Emit JSON instead of a bare id.
+        /// 输出 JSON，而不是裸 id。
         #[arg(long)]
         json: bool,
     },
-    /// List recorded sessions, newest first.
+    /// 列出记录下来的会话，最新的在前。
     Sessions {
-        /// Emit JSON instead of a table.
+        /// 输出 JSON，而不是表格。
         #[arg(long)]
         json: bool,
     },
-    /// Aggregate the usage ledger written next to the sessions.
+    /// 聚合写在会话旁边的用量账本。
     Usage {
-        /// Emit JSON instead of a table.
+        /// 输出 JSON，而不是表格。
         #[arg(long)]
         json: bool,
     },
-    /// Replay recorded model replies against expectations, offline.
+    /// 离线回放录制的模型回复，核对其是否符合预期。
     Eval {
-        /// JSON file holding an array of cases.
+        /// JSON 文件，内容是一个 case 数组。
         #[arg(long, value_name = "FILE")]
         cases: std::path::PathBuf,
-        /// JSONL file holding one recorded reply per line.
+        /// JSONL 文件，每行一条录制的回复。
         #[arg(long, value_name = "FILE")]
         recordings: std::path::PathBuf,
-        /// Emit the report as JSON.
+        /// 报告以 JSON 输出。
         #[arg(long)]
         json: bool,
     },
-    /// Search message text across sessions.
+    /// 跨会话搜索消息文本。
     Search {
-        /// Words to look for; joined with spaces.
+        /// 要搜的词；多个按空格拼起来。
         #[arg(value_name = "QUERY", num_args = 1..)]
         query: Vec<String>,
-        /// Limit the search to one session.
+        /// 只搜一个会话。
         #[arg(long, value_name = "ID")]
         session: Option<String>,
-        /// Maximum number of hits.
+        /// 最多返回的命中数。
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
-        /// Emit JSON instead of a table.
+        /// 输出 JSON，而不是表格。
         #[arg(long)]
         json: bool,
     },
-    /// Inspect or restart the MCP servers configured in mcp.toml.
+    /// 查看或重启 mcp.toml 里配置的 MCP server。
     Mcp {
+        /// MCP 子命令。
         #[command(subcommand)]
         command: McpCommand,
     },
 }
 
+/// `drust mcp` 的子命令。
 #[derive(Subcommand)]
 enum McpCommand {
-    /// Show every configured server with its state and tool count.
+    /// 列出每个已配置 server 的状态与工具数。
     Status {
-        /// Emit JSON instead of a table.
+        /// 输出 JSON，而不是表格。
         #[arg(long)]
         json: bool,
     },
-    /// Start one server again and report its new state.
+    /// 重新拉起一个 server 并报告它的新状态。
     Restart {
-        /// Configured server name.
+        /// 配置里的 server 名。
         #[arg(value_name = "NAME")]
         name: String,
-        /// Emit JSON instead of a line.
+        /// 输出 JSON，而不是一行文本。
         #[arg(long)]
         json: bool,
     },
 }
 
+/// 进度输出方式。
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
 enum Mode {
-    /// Assistant text only.
+    /// 只输出 assistant 文本。
     Text,
-    /// One JSON object per line.
+    /// 每行一个 JSON 对象。
     Json,
-    /// No progress output.
+    /// 不输出任何进度。
     Quiet,
 }
 
+/// 沙箱模式，取值与运行时的沙箱模式一一对应。
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
 enum Sandbox {
-    /// Read anywhere, write nowhere.
+    /// 哪儿都能读，哪儿都不能写。
     ReadOnly,
-    /// Read anywhere, write only below the working directory.
+    /// 哪儿都能读，只能写工作目录之下。
     WorkspaceWrite,
-    /// No confinement; the default.
+    /// 不做限制；这是默认值。
     DangerFullAccess,
 }
 
+/// 需要确认的工具的处置策略。
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
 enum Approval {
-    /// Run tools that want confirmation.
+    /// 执行需要确认的工具。
     Allow,
-    /// Refuse them and record a failed result.
+    /// 拒绝它们，并记一条失败结果。
     Deny,
 }
 
+/// 把 CLI 的 [`Mode`] 映射到运行时的输出模式（逐个变体一一对应）。
 impl From<Mode> for OutputMode {
     fn from(mode: Mode) -> Self {
         match mode {
@@ -239,9 +253,11 @@ impl From<Mode> for OutputMode {
     }
 }
 
+/// 进程入口：verbose 时初始化 tracing，然后把 `run` 的错误打一行 `error: …` 并转成失败码。
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    // 诊断日志只写 stderr：stdout 留给 assistant 文本和 JSON/表格输出。
     if cli.verbose {
         let filter = tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
@@ -259,6 +275,12 @@ async fn main() -> ExitCode {
     }
 }
 
+/// 把 CLI 参数合并进 [`HeadlessConfig`] 并分派子命令。
+///
+/// 命令行上显式给出的值覆盖由环境变量推导出的配置（同名字段逐个覆盖）。
+///
+/// # Errors
+/// 参数组合不合法（如 `--resume` 缺 `--session`）或子命令执行失败时返回 [`HeadlessError`]。
 async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
     let mut config = HeadlessConfig::from_env()?;
     if let Some(dir) = cli.data_dir {
@@ -320,6 +342,7 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
             config.limits.max_steps = max_steps;
             config.limits.max_tokens = max_tokens;
             let prompt = prompt.join(" ");
+            // --resume 续跑的是已存在的 run，语义上不接收新提示词；带了就按用法错误拒掉。
             if resume {
                 if !prompt.trim().is_empty() {
                     return Err(HeadlessError::BadUsage(
@@ -350,6 +373,7 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
                     serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
                 );
             } else {
+                // stdout 只放新会话 id（方便 $(drust fork …) 取值），补充信息走 stderr。
                 println!("{id}");
                 eprintln!("forked {session} at {at:?} into {id}");
             }
@@ -366,6 +390,7 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
                 return Ok(ExitCode::SUCCESS);
             }
             for session in sessions {
+                // 还没有标题时（首轮未结束或关了 auto_title）退回 cwd，保证每行都有可读标识。
                 let title = session.title.clone().unwrap_or_else(|| session.cwd.clone());
                 println!(
                     "{}  messages={:<3} seq={:<4} {}",
@@ -409,6 +434,8 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
             })?;
             drust_eval::ReplayProvider::from_jsonl_str(&recordings_text)
                 .map_err(|err| HeadlessError::BadUsage(format!("bad recordings: {err}")))?;
+            // 录制文件上面已校验过；这里按 case 重新构造 provider，让每个 case 都从回放
+            // 开头开始，不共享回放进度。
             let report = drust_eval::run_suite(
                 &cases,
                 || {
@@ -444,6 +471,7 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
                 }
                 eprintln!("{}/{} case(s) passed", report.passed, report.total);
             }
+            // 有 case 失败就让退出码非 0，CI 可直接据此判定。
             Ok(if report.failed == 0 {
                 ExitCode::SUCCESS
             } else {
@@ -476,6 +504,7 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
                 }
                 println!("  {}", hit.snippet);
             }
+            // 命中明细走 stdout，汇总行走 stderr，管道消费时不会混进结果。
             eprintln!(
                 "{} hit(s) in {} session(s){}",
                 results.hits.len(),
@@ -491,6 +520,8 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
                 McpCommand::Status { json } => {
                     let json = json || cli.mode == Mode::Json;
                     let Some(settings) = read_mcp_settings(&path)? else {
+                        // mcp.toml 不存在是正常情况：JSON 模式同样给出空 servers，
+                        // 保持输出形状稳定，脚本不必区分两种形态。
                         if json {
                             let payload = serde_json::json!({"mcp_toml": false, "servers": []});
                             println!(
@@ -572,7 +603,10 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
     }
 }
 
-/// Read mcp.toml from the data dir; None means the file does not exist.
+/// 从数据目录读 mcp.toml；`Ok(None)` 表示文件不存在（这不是错误）。
+///
+/// # Errors
+/// 文件存在但读不出来或解析失败时返回 [`HeadlessError::BadUsage`]。
 fn read_mcp_settings(path: &std::path::Path) -> Result<Option<McpSettings>, HeadlessError> {
     if !path.exists() {
         return Ok(None);
@@ -585,6 +619,7 @@ fn read_mcp_settings(path: &std::path::Path) -> Result<Option<McpSettings>, Head
         .map_err(|error| HeadlessError::BadUsage(format!("{}: {error}", path.display())))
 }
 
+/// 把 [`ServerState`] 映射成稳定的字符串，供表格与 JSON 两种输出共用。
 fn mcp_state_name(state: &ServerState) -> &'static str {
     match state {
         ServerState::Starting => "starting",
@@ -593,8 +628,7 @@ fn mcp_state_name(state: &ServerState) -> &'static str {
     }
 }
 
-/// One table row: name, state, tool count and start time; failures add the reason
-/// and the captured stderr tail.
+/// 一行表格：名字、状态、工具数、启动时间；失败时再补原因和录到的 stderr 尾巴。
 fn mcp_status_line(status: &McpServerStatus) -> String {
     let mut line = format!(
         "{}  {}  tools={}  started_at={}",
@@ -617,6 +651,10 @@ fn mcp_status_line(status: &McpServerStatus) -> String {
     line
 }
 
+/// 把 server 状态转成 JSON；failed 时带上 reason 与 stderr_tail。
+///
+/// # Invariants
+/// 字段名就是 `drust mcp status --json` 的输出契约，不要随意改名。
 fn mcp_status_json(status: &McpServerStatus) -> serde_json::Value {
     let (state, reason, stderr_tail) = match &status.state {
         ServerState::Starting => ("starting", None, None),
@@ -637,6 +675,7 @@ fn mcp_status_json(status: &McpServerStatus) -> serde_json::Value {
     })
 }
 
+/// 把用量汇总按“总量 / 最近 14 天 / 按模型 / 按会话”四段打印成人类可读的表格。
 fn print_usage(summary: &UsageSummary) {
     let totals = &summary.totals;
     println!(
@@ -645,6 +684,7 @@ fn print_usage(summary: &UsageSummary) {
     );
     if !summary.by_day.is_empty() {
         println!();
+        // by_day 按日期升序存放，倒序后只取最近 14 天。
         for day in summary.by_day.iter().rev().take(14) {
             println!(
                 "{}  runs={:<3} input={:<8} output={:<7} cost=${:.4}",
@@ -666,6 +706,7 @@ fn print_usage(summary: &UsageSummary) {
     }
     if !summary.by_session.is_empty() {
         println!();
+        // 会话表只列前 10 个，避免输出过长。
         for session in summary.by_session.iter().take(10) {
             println!(
                 "{}  runs={:<3} tokens={}",
@@ -680,10 +721,12 @@ fn print_usage(summary: &UsageSummary) {
     }
 }
 
+/// 按输出模式打印 turn 结果，并把 turn 状态折算成进程退出码。
 fn report(config: &HeadlessConfig, outcome: &TurnOutcome) -> ExitCode {
     match config.mode {
         OutputMode::Text => {
             println!();
+            // 文本模式下 stdout 只留 assistant 文本，摘要一律走 stderr。
             eprintln!("{}", outcome.summary());
         }
         OutputMode::Json => {

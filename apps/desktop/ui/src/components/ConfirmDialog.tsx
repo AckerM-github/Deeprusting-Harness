@@ -1,15 +1,23 @@
+/** 通用确认弹窗（删除会话、切换工作区等破坏性操作前使用）。
+ * 约定：组件不执行操作，只把 onConfirm/onCancel 回抛；关闭时机也由父层决定，
+ * 因为旧逻辑是“先关弹窗再执行 action”。
+ */
 import { useEffect, useRef } from "react";
 
+/** 确认弹窗入参；文案全部由调用方提供，组件内不写死业务语句。 */
 export interface ConfirmDialogProps {
   open: boolean;
+  /** 标题；空值回退成“确认”。 */
   title: string;
+  /** 正文说明；允许为空。 */
   text: string;
+  /** 确认按钮文案；空值回退成“确定”。 */
   confirmLabel: string;
   onCancel(): void;
   onConfirm(): void;
 }
 
-/* 确认框：关闭时机交给父层（旧代码也是先关再执行 action）。 */
+/** 确认框。open 变化时同步原生 dialog 的 showModal/close。 */
 export function ConfirmDialog({ open, title, text, confirmLabel, onCancel, onConfirm }: ConfirmDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
 
@@ -17,6 +25,7 @@ export function ConfirmDialog({ open, title, text, confirmLabel, onCancel, onCon
     const dialog = dialogRef.current;
     if (!dialog) return;
     if (open) {
+      /* 与原生 dialog 幂等：已经是打开状态就不要再 showModal（重复调用会抛错）。 */
       if (!dialog.open) dialog.showModal();
     } else if (dialog.open) {
       dialog.close();

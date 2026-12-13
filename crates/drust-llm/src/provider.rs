@@ -4,18 +4,22 @@ use tokio::sync::mpsc;
 use crate::error::LlmError;
 use crate::types::{LlmEvent, ModelReply, ModelRequest};
 
-/// A streaming model provider.
+/// 流式模型 provider。
 ///
-/// Implementations send deltas through `tx` as they arrive and return the
-/// fully assembled reply at the end. Dropping the receiver is not an error on
-/// the caller side: the provider must detect the failed send, stop consuming
-/// the upstream response, and return [`LlmError::Cancelled`].
+/// 实现按到达顺序通过 `tx` 发送增量，最后返回组装完成的回复。接收端被 drop
+/// 对调用方不算错误：provider 必须检测到 send 失败，停止消费上游响应并返回
+/// [`LlmError::Cancelled`]。
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
-    /// Stable provider id used in logs and session events.
+    /// 稳定的 provider ID，用于日志与会话事件。
     fn name(&self) -> &str;
 
-    /// Stream one model call.
+    /// 流式执行一次模型调用。
+    ///
+    /// # Errors
+    ///
+    /// 传输、解码、协议或取消（[`LlmError::Cancelled`]）失败时返回错误；
+    /// 此时 [`ModelReply`] 不可用。
     async fn stream(
         &self,
         request: ModelRequest,

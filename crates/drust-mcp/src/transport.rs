@@ -1,8 +1,9 @@
-//! Transports that carry JSON-RPC messages to an MCP server.
+//! 把 JSON-RPC 消息送进 MCP server 的传输层。
 //!
-//! The only transport shipped today is stdio: the server is a child process
-//! that reads one JSON object per line on stdin and writes one per line on
-//! stdout.
+//! 目前只有 stdio 一种实现：server 是子进程，stdin 读一行一个 JSON 对象，stdout 写
+//! 一行一个 JSON 对象。本模块负责分帧、id 匹配与超时，不解析 MCP 语义；stderr
+//! 由后台任务抽取最近的字节供失败报告使用。关键不变量：同一传输层的往返被
+//! `Session` 的异步锁串行化，因此请求 id 与响应顺序一一对应。
 
 use std::collections::VecDeque;
 use std::process::Stdio;
@@ -19,20 +20,20 @@ use tokio::time::timeout;
 use crate::error::McpError;
 use crate::McpServerConfig;
 
-/// Default time to wait for a server response.
+/// 等待 server 响应的默认时长。
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How many bytes of each server's stderr are kept for failure reports.
+/// 为失败报告保留的每个 server stderr 字节数上限。
 pub(crate) const STDERR_TAIL_LIMIT: usize = 8 * 1024;
 
-/// A ring buffer that keeps the most recent stderr bytes of one child process.
+/// 环形缓冲，保存一个子进程最近的 stderr 字节。
 #[derive(Debug, Default)]
 pub(crate) struct StderrTail {
     bytes: VecDeque<u8>,
 }
 
 impl StderrTail {
-    /// Append `chunk`, dropping the oldest bytes beyond [`STDERR_TAIL_LIMIT`].
+    /// 追加 `chunk`，超出 [`STDERR_TAIL_LIMIT`] 的旧字节被丢弃。
     pub(crate) fn push(&mut self, chunk: &[u8]) {
         if chunk.len() >= STDERR_TAIL_LIMIT {
             self.bytes.clear();
@@ -47,7 +48,7 @@ impl StderrTail {
         self.bytes.extend(chunk.iter().copied());
     }
 
-    /// Decode the buffered bytes lossily as UTF-8.
+    /// 把缓冲字节按 UTF-8 有损解码成字符串。
     pub(crate) fn text(&self) -> String {
         let (front, back) = self.bytes.as_slices();
         let mut bytes = Vec::with_capacity(self.bytes.len());
@@ -57,26 +58,34 @@ impl StderrTail {
     }
 }
 
-/// A bidirectional channel that can carry JSON-RPC traffic to one server.
+/// 能把 JSON-RPC 流量送进单个 server 的双向通道。
 #[async_trait]
 pub trait McpTransport: Send + Sync {
-    /// Send one complete JSON-RPC request and return the response whose id
-    /// matches the request id. Notifications read along the way are dropped.
+    /// 发送一个完整 JSON-RPC 请求，返回 id 与之匹配的响应；途中读到的
+    /// 通知与其他 id 的消息一律丢弃。
+    ///
+    /// # Errors
+    ///
+    /// 传输关闭返回 [`McpError::Closed`]，超时返回 [`McpError::Timeout`]，
+    /// 不是合法 JSON 的行返回 [`McpError::Json`]。
     async fn roundtrip(&self, request: Value) -> Result<Value, McpError>;
 
-    /// Send one JSON-RPC notification, which expects no response.
+    /// 发送一个不期待响应的 JSON-RPC 通知。
+    ///
+    /// # Errors
+    ///
+    /// 写入失败返回 [`McpError::Closed`]，超时返回 [`McpError::Timeout`]。
     async fn send(&self, notification: Value) -> Result<(), McpError>;
 
-    /// The most recent stderr output captured from the server process.
+    /// 从 server 进程捕获的最近 stderr 输出。
     ///
-    /// Transports that do not capture stderr, such as in-memory test
-    /// transports, return an empty string.
+    /// 不捕获 stderr 的实现（例如内存版测试传输层）返回空串。
     fn stderr_tail(&self) -> String {
         String::new()
     }
 }
 
-/// The stdio transport: a child process spoken to through pipes.
+/// stdio 传输层：通过管道与一个子进程对话。
 pub struct StdioTransport {
     session: Mutex<Session>,
     stderr: Arc<StdMutex<StderrTail>>,
@@ -84,19 +93,23 @@ pub struct StdioTransport {
     child: Child,
 }
 
-/// The pipes of a running server process, serialized as one unit.
+/// 运行中 server 进程的管道；作为一个整体被串行化使用。
 struct Session {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
 }
 
 impl StdioTransport {
-    /// Launch `config.command` and open a transport to it.
+    /// 启动 `config.command` 并建立到它的传输层。
     ///
-    /// The child's stderr is piped and drained by a background task into a
-    /// bounded [`StderrTail`] ring buffer, and the child is killed when the
-    /// transport is dropped. Must be called from within a Tokio runtime, so the
-    /// stderr drain task has somewhere to run.
+    /// 子进程的 stderr 被接管，由后台任务排进有界的 [`StderrTail`] 环形缓冲；
+    /// 传输层 drop 时子进程会被杀掉。必须在 Tokio 运行时内调用，
+    /// 否则 stderr 抽取任务无处运行。
+    ///
+    /// # Errors
+    ///
+    /// 进程无法启动返回 [`McpError::Spawn`]；进程没有 stdin/stdout 管道返回
+    /// [`McpError::Protocol`]。
     pub fn spawn(config: &McpServerConfig) -> Result<Self, McpError> {
         let mut command = Command::new(&config.command);
         command
@@ -147,7 +160,7 @@ impl StdioTransport {
         })
     }
 
-    /// Override how long one roundtrip may take.
+    /// 覆盖单次往返允许的时长。
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -190,7 +203,7 @@ impl McpTransport for StdioTransport {
     }
 }
 
-/// Write one message as a single line.
+/// 把一条消息写成单独一行（JSON + 换行）并 flush。
 async fn write_line(session: &mut Session, message: &Value) -> Result<(), McpError> {
     let mut line = serde_json::to_string(message)?;
     line.push('\n');
@@ -202,16 +215,16 @@ async fn write_line(session: &mut Session, message: &Value) -> Result<(), McpErr
     session.stdin.flush().await.map_err(|_| McpError::Closed)
 }
 
-/// Write one request and read until its response arrives.
+/// 写一个请求，并一直读到它的响应到达。
 async fn exchange(session: &mut Session, request: &Value, id: u64) -> Result<Value, McpError> {
     write_line(session, request).await?;
     read_response_for(&mut session.stdout, id).await
 }
 
-/// Read lines until the response with `id` shows up.
+/// 持续读行，直到出现 `id` 对应的响应。
 ///
-/// Notifications and responses for other ids are skipped. A closed stream is
-/// [`McpError::Closed`] and a line that is not JSON is [`McpError::Json`].
+/// 通知与其他 id 的响应会被跳过。流关闭返回 [`McpError::Closed`]，
+/// 不是 JSON 的行返回 [`McpError::Json`]。
 pub(crate) async fn read_response_for<R>(reader: &mut R, id: u64) -> Result<Value, McpError>
 where
     R: AsyncBufRead + Unpin,

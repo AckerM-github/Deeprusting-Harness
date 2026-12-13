@@ -1,36 +1,34 @@
-//! Reference model prices and cost estimation.
+//! 参考模型价目表与成本估算。
 //!
-//! [`Price`] is a price per million tokens, [`PriceTable`] maps model ids to
-//! prices, and [`builtin`] returns a small reference table. The builtin values
-//! are USD per million tokens and are only a starting point: callers can
-//! override them (for example from CLI configuration) by building their own
-//! table with [`PriceTable::insert`].
+//! [`Price`] 表示每百万 token 的价格，[`PriceTable`] 把 model id 映射到价格，
+//! [`builtin`] 返回一张小的参考表。内置数值是公开 API 的近似美元价（每百万
+//! token），只是起点：知道更准价格的调用方（例如从 CLI 配置读取）应自建表，
+//! 用 [`PriceTable::insert`] 覆盖。
 
 use serde::{Deserialize, Serialize};
 
-/// Price of one million input tokens and one million output tokens, in USD.
+/// 每百万输入 token 与每百万输出 token 的价格，单位美元。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Price {
-    /// USD per one million input (prompt) tokens.
+    /// 每百万输入（prompt）token 的美元价。
     pub input_per_million: f64,
-    /// USD per one million output (completion) tokens.
+    /// 每百万输出（completion）token 的美元价。
     pub output_per_million: f64,
 }
 
 impl Price {
-    /// Cost of a call with the given token counts, in USD.
+    /// 按给定 token 数计算一次调用的成本，单位美元。
     pub fn cost(&self, input_tokens: u64, output_tokens: u64) -> f64 {
         input_tokens as f64 / 1e6 * self.input_per_million
             + output_tokens as f64 / 1e6 * self.output_per_million
     }
 }
 
-/// A model id to [`Price`] mapping with an optional catch-all fallback.
+/// model id → [`Price`] 的映射，可带一个兜底价格。
 ///
-/// Lookup is exact first (case-insensitive), then by longest matching prefix,
-/// so a versioned id such as `deepseek-chat-2026` resolves to the
-/// `deepseek-chat` entry. When nothing matches, the fallback price (if any) is
-/// used; otherwise the model is unpriced.
+/// 查找顺序：先做大小写不敏感的精确匹配，再取最长命中的前缀，因此版本化的 id
+/// （如 `deepseek-chat-2026`）会落到 `deepseek-chat` 条目。都不命中时用兜底价；
+/// 没有兜底价则该模型视为未定价。
 #[derive(Debug, Clone, Default)]
 pub struct PriceTable {
     entries: Vec<(String, Price)>,
@@ -38,15 +36,14 @@ pub struct PriceTable {
 }
 
 impl PriceTable {
-    /// Build an empty table with no fallback.
+    /// 建一张空表，不带兜底价。
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Add or replace the price for `model`.
+    /// 为 `model` 添加或替换价格。
     ///
-    /// Model ids are compared case-insensitively, so every spelling of the
-    /// same model id refers to the same entry.
+    /// model id 按大小写不敏感比较，同一 id 的不同写法指向同一条目。
     pub fn insert(&mut self, model: impl Into<String>, price: Price) {
         let model = model.into();
         if let Some(existing) = self
@@ -60,17 +57,16 @@ impl PriceTable {
         }
     }
 
-    /// Set the price used when no model matches, and return the table.
+    /// 设置“无模型命中时”使用的兜底价，并返回该表（便于链式构造）。
     pub fn with_fallback(mut self, price: Price) -> Self {
         self.fallback = Some(price);
         self
     }
 
-    /// Look up the price for `model`.
+    /// 查询 `model` 的价格。
     ///
-    /// Tries an exact case-insensitive match, then the longest entry that is a
-    /// case-insensitive prefix of `model`, then the fallback. Returns `None`
-    /// when the model is unknown and no fallback is configured.
+    /// 依次尝试大小写不敏感的精确匹配、`model` 的最长大小写不敏感前缀条目、兜底价；
+    /// 模型未知且未配置兜底价时返回 `None`。
     pub fn lookup(&self, model: &str) -> Option<Price> {
         if let Some((_, price)) = self
             .entries
@@ -89,22 +85,20 @@ impl PriceTable {
             .or(self.fallback)
     }
 
-    /// Cost of a call in USD, or `None` when `model` is unpriced.
+    /// 计算一次调用的美元成本；`model` 未定价时返回 `None`。
     ///
-    /// A priced call whose token counts are both zero costs exactly `0.0`;
-    /// `None` means the price itself is unknown.
+    /// 已定价但输入/输出 token 都为 0 的调用成本恰好是 `0.0`；`None` 表示价格本身
+    /// 未知，而不是免费。
     pub fn cost(&self, model: &str, input_tokens: u64, output_tokens: u64) -> Option<f64> {
         self.lookup(model)
             .map(|price| price.cost(input_tokens, output_tokens))
     }
 }
 
-/// A small reference price table, in USD per million tokens.
+/// 一张小的参考价目表，单位：美元 / 百万 token。
 ///
-/// The values are approximate list prices for public APIs and are meant to be
-/// overridable: callers that know better prices should build their own table
-/// instead of relying on these. Input/output prices correspond to prompt and
-/// completion tokens respectively.
+/// 数值是公开 API 的近似标价，设计上允许被覆盖：知道更准价格的调用方应自建表，
+/// 而不是依赖这些默认值。输入/输出价分别对应 prompt 与 completion token。
 pub fn builtin() -> PriceTable {
     let mut table = PriceTable::new();
     table.insert(
@@ -140,6 +134,7 @@ pub fn builtin() -> PriceTable {
 
 #[cfg(test)]
 mod tests {
+    //! 价目表成本计算、查找优先级与 JSON 往返的测试。
     use super::*;
 
     fn price(input_per_million: f64, output_per_million: f64) -> Price {
@@ -156,6 +151,7 @@ mod tests {
         );
     }
 
+    // ---- 成本换算 ----
     #[test]
     fn cost_converts_tokens_to_dollars() {
         let price = price(0.27, 1.10);
@@ -165,6 +161,7 @@ mod tests {
         assert_close(price.cost(0, 0), 0.0);
     }
 
+    // ---- 查找优先级：精确 > 最长前缀 > 兜底 ----
     #[test]
     fn lookup_prefers_exact_match_case_insensitively() {
         let mut table = PriceTable::new();
@@ -202,7 +199,7 @@ mod tests {
                 .expect("fallback prices the model"),
             2.0,
         );
-        // A fallback must not shadow an exact or prefix match.
+        // 兜底价不得遮蔽精确匹配或前缀匹配。
         assert_eq!(table.lookup("deepseek-chat-2026"), Some(price(0.27, 1.10)));
     }
 
@@ -218,6 +215,7 @@ mod tests {
         assert_eq!(table.lookup("unknown-model"), None);
     }
 
+    // ---- 写入去重与 JSON 往返 ----
     #[test]
     fn insert_replaces_case_insensitive_duplicate() {
         let mut table = PriceTable::new();

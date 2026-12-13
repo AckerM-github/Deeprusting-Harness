@@ -1,13 +1,20 @@
+/** 空会话的首屏：品牌区 + 四个示例 prompt 卡片。
+ * 纯展示组件，不读 store；点击卡片只是把预置 prompt 交给 App 填进输入区（不自动发送）。
+ */
 export interface HeroProps {
+  /** 选中某张卡片时回调，参数为完整 prompt 文本。 */
   onPick(prompt: string): void;
 }
 
+/** 示例卡片的数据形状。 */
 interface HeroCard {
+  /** 卡片左上角的分类短标签。 */
   kicker: string;
+  /** 填进输入区的示例 prompt。 */
   prompt: string;
 }
 
-/* prompts are copied verbatim from the legacy index.html */
+/* 以下 prompt 逐字抄自旧版 index.html，改文案时两边保持一致（旧页面仍可能被打开）。 */
 const CARDS: HeroCard[] = [
   {
     kicker: "仓库速读",
@@ -27,6 +34,7 @@ const CARDS: HeroCard[] = [
   },
 ];
 
+/** 首屏组件；卡片列表由模块级常量驱动。 */
 export function Hero({ onPick }: HeroProps) {
   return (
     <div className="hero" id="hero">

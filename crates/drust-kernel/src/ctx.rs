@@ -1,19 +1,10 @@
-//! The context a plugin sees.
+//! 插件看到的上下文：类型化服务表 + 清理作用域。
 //!
-//! Service lookup is typed: `ctx.get::<dyn ToolRegistry>()` style use is meant
-//! to go through `Arc<T>` services, so a plugin can never pull a service it did
-//! not declare interest in by string.
-//!
-//! A second, string-keyed table carries arbitrary JSON values. It exists so
-//! third-party plugins can share `serde_json::Value` services without
-//! exporting a Rust type through a shared crate; see [`Ctx::provide_raw`] and
-//! [`Ctx::get_raw`].
-//!
-//! Every context also owns a [`Scope`]. Cleanup callbacks registered through
-//! [`Ctx::effect`] run in reverse registration order when the scope is
-//! disposed, which is what makes plugin unmount and hot reload possible: a
-//! plugin registers an undo action for everything it adds, and the kernel runs
-//! those undos when it is torn down.
+//! 服务按 `TypeId` 存放在类型表里，插件只能取到自己显式请求的类型；另一张按
+//! 字符串索引的裸 JSON 表（[`Ctx::provide_raw`]）让第三方插件共享
+//! `serde_json::Value` 而无需导出 Rust 类型。每个上下文还持有一个 [`Scope`]：
+//! [`Ctx::effect`] 注册的清理回调在作用域释放时按注册逆序各执行一次，这是
+//! 插件卸载与热重载的基础。本文件不做依赖排序与配置校验。
 
 use std::any::{type_name, Any, TypeId};
 use std::collections::HashMap;
@@ -27,15 +18,15 @@ use crate::error::{KernelError, Result};
 
 type Service = Arc<dyn Any + Send + Sync>;
 
-/// One cleanup callback registered on a [`Scope`].
+/// 注册在 [`Scope`] 上的一个清理回调。
 type Effect = Box<dyn FnOnce() + Send + 'static>;
 
-/// Shared service table behind every context handle.
+/// 所有上下文句柄共享的服务表。
 ///
-/// Two tables share one lifetime: typed services keyed by [`TypeId`]
-/// (written by [`Ctx::provide`]) and named raw JSON values keyed by string
-/// (written by [`Ctx::provide_raw`]). The namespaces are separate, so a raw
-/// name can never shadow a typed service and both kinds coexist.
+/// 同一生命周期里有两张表：按 [`TypeId`] 索引的类型化服务（由
+/// [`Ctx::provide`] 写入）和按字符串索引的裸 JSON 值（由
+/// [`Ctx::provide_raw`] 写入）。两个命名空间彼此隔离，裸名字不可能遮蔽类型化
+/// 服务，两类服务可以共存。
 #[derive(Default)]
 pub struct Services {
     map: RwLock<HashMap<TypeId, Service>>,
@@ -43,54 +34,52 @@ pub struct Services {
 }
 
 impl Services {
-    /// Create an empty table.
+    /// 创建空表。
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Store a service, replacing any previous value of the same type.
+    /// 存入一个服务，替换同类型的旧值。
     pub fn provide<T: Send + Sync + 'static>(&self, value: T) {
         self.map.write().insert(TypeId::of::<T>(), Arc::new(value));
     }
 
-    /// Store an already shared service.
+    /// 存入一个已共享的服务。
     pub fn provide_arc<T: Send + Sync + 'static>(&self, value: Arc<T>) {
         self.map.write().insert(TypeId::of::<T>(), value);
     }
 
-    /// Fetch a service by type.
+    /// 按类型取服务。
     pub fn get<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         let stored = self.map.read().get(&TypeId::of::<T>())?.clone();
         stored.downcast::<T>().ok()
     }
 
-    /// Store a named raw value.
+    /// 存入一个具名裸值。
     ///
-    /// A later call with the same name replaces the previous value (the last
-    /// writer wins). The table is untyped, so the kernel cannot check that two
-    /// plugins agree on the shape behind a name.
+    /// 同名后写覆盖先写（last writer wins）。这张表没有类型，内核无法检查
+    /// 两个插件对同名值的结构理解是否一致。
     pub fn provide_raw(&self, name: &str, value: Value) {
         self.raw.write().insert(name.to_string(), value);
     }
 
-    /// Fetch a named raw value, or `None`.
+    /// 取一个具名裸值，没有则返回 `None`。
     pub fn get_raw(&self, name: &str) -> Option<Value> {
         self.raw.read().get(name).cloned()
     }
 
-    /// Names of the raw services currently registered, sorted.
+    /// 当前已注册的裸服务名，按字典序排序。
     pub fn raw_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.raw.read().keys().cloned().collect();
         names.sort();
         names
     }
 
-    /// Remove every registered service.
+    /// 移除全部已注册服务。
     ///
-    /// Disposing a kernel calls this after the plugin cleanups have run, which
-    /// is how a service provided with [`Ctx::provide`] is revoked. Values are
-    /// moved out of the lock before they are dropped so a service destructor
-    /// can never deadlock against this table.
+    /// 内核 dispose 时会在插件清理回调之后调用它，从而撤销 [`Ctx::provide`]
+    /// 提供的服务。值先被移出锁再析构，这样服务的析构函数不会和这张表互相
+    /// 死锁。
     pub fn clear(&self) {
         let typed = std::mem::take(&mut *self.map.write());
         let raw = std::mem::take(&mut *self.raw.write());
@@ -129,12 +118,11 @@ impl Drop for ScopeState {
     }
 }
 
-/// A collection of cleanup callbacks that run in reverse registration order.
+/// 一组按注册逆序执行的清理回调。
 ///
-/// A scope is cheap to clone and every clone shares the same callbacks and the
-/// same disposed flag, so [`Scope::dispose`] on any clone runs the callbacks
-/// exactly once. The callbacks also run when the last clone is dropped, so a
-/// scope behaves as a mount guard even when disposal is forgotten.
+/// 作用域克隆开销很小，所有克隆共享同一组回调与同一个 disposed 标志，因此在
+/// 任意克隆上调用 [`Scope::dispose`] 都只会执行一次回调。最后一个克隆被丢弃
+/// 时回调也会执行，所以即使忘了显式 dispose，作用域也能当挂载守卫用。
 #[derive(Clone)]
 pub struct Scope {
     state: Arc<ScopeState>,
@@ -147,27 +135,25 @@ impl Default for Scope {
 }
 
 impl Scope {
-    /// Create an empty, undisposed scope.
+    /// 创建一个空的、未释放的作用域。
     pub fn new() -> Self {
         Self {
             state: Arc::new(ScopeState::new()),
         }
     }
 
-    /// Register a cleanup callback.
+    /// 注册一个清理回调。
     ///
-    /// Callbacks run in reverse registration order: the one registered last
-    /// runs first. Registering on an already disposed scope runs the callback
-    /// immediately, so a late registration is never leaked.
+    /// 回调按注册逆序执行：最后注册的最先运行。往已释放的作用域上注册会立即
+    /// 执行该回调，因此迟到的注册不会被泄漏。
     pub fn effect(&self, cleanup: impl FnOnce() + Send + 'static) {
         if self.state.disposed.load(Ordering::SeqCst) {
             cleanup();
             return;
         }
         let mut effects = self.state.effects.lock();
-        // Disposal swaps the flag before it takes the lock, so re-checking
-        // while holding the lock orders a concurrent registration after the
-        // cleanups instead of losing it.
+        // dispose 先换标志再拿锁；这里持锁复查，使并发注册要么排在清理之后
+        // 立即执行，要么被正常收进列表，绝不会丢失。
         if self.state.disposed.load(Ordering::SeqCst) {
             drop(effects);
             cleanup();
@@ -176,32 +162,31 @@ impl Scope {
         effects.push(Box::new(cleanup));
     }
 
-    /// Number of callbacks still waiting to run.
+    /// 仍在等待执行的回调数量。
     pub fn len(&self) -> usize {
         self.state.effects.lock().len()
     }
 
-    /// Whether no callback is waiting to run.
+    /// 是否没有待执行的回调。
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Whether the callbacks already ran (or started running).
+    /// 回调是否已经（或正在）执行过。
     pub fn is_disposed(&self) -> bool {
         self.state.disposed.load(Ordering::SeqCst)
     }
 
-    /// Run every registered callback in reverse registration order.
+    /// 按注册逆序执行全部已注册回调。
     ///
-    /// Idempotent: later calls, and the last [`Drop`], do nothing. The
-    /// callbacks of a shared scope run exactly once, no matter which clone
-    /// disposes it first.
+    /// 幂等：后续调用与最后的 [`Drop`] 都不再做任何事。共享作用域的回调只会
+    /// 执行一次，与哪个克隆先释放无关。
     pub fn dispose(self) {
         self.state.run();
     }
 }
 
-/// A handle a plugin uses to register its contributions.
+/// 插件用来登记自己贡献的句柄。
 #[derive(Clone)]
 pub struct Ctx {
     services: Arc<Services>,
@@ -210,7 +195,7 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    /// Build a handle for one plugin, owning a fresh cleanup scope.
+    /// 为一个插件创建句柄，并持有独立的清理作用域。
     pub fn new(services: Arc<Services>, plugin_id: &'static str) -> Self {
         Self {
             services,
@@ -219,7 +204,7 @@ impl Ctx {
         }
     }
 
-    /// Build a handle that registers its cleanups on an existing scope.
+    /// 创建一个把清理回调登记到既有作用域上的句柄。
     pub(crate) fn with_scope(
         services: Arc<Services>,
         plugin_id: &'static str,
@@ -232,67 +217,64 @@ impl Ctx {
         }
     }
 
-    /// Id of the plugin holding this handle.
+    /// 持有该句柄的插件 id。
     pub fn plugin_id(&self) -> &'static str {
         self.plugin_id
     }
 
-    /// Register a cleanup callback for everything this plugin added.
+    /// 为这个插件添加的所有东西登记清理回调。
     ///
-    /// The kernel runs the callbacks in reverse registration order when it is
-    /// disposed, so a plugin can undo its contributions on unmount or hot
-    /// reload. Registering after disposal runs the callback immediately.
+    /// 内核 dispose 时按注册逆序执行这些回调，插件因此能在卸载或热重载时撤销
+    /// 自己的贡献。释放之后注册会立即执行回调。
     pub fn effect(&self, cleanup: impl FnOnce() + Send + 'static) {
         self.scope.effect(cleanup);
     }
 
-    /// The cleanup scope shared by this handle and the kernel that built it.
+    /// 本句柄与构建它的内核共享的清理作用域。
     pub fn scope(&self) -> &Scope {
         &self.scope
     }
 
-    /// Register a service other plugins can request.
+    /// 注册一个其他插件可以请求的服务。
     pub fn provide<T: Send + Sync + 'static>(&self, value: T) {
         self.services.provide(value);
     }
 
-    /// Register a service that callers share.
+    /// 注册一个供调用方共享的服务。
     pub fn provide_arc<T: Send + Sync + 'static>(&self, value: Arc<T>) {
         self.services.provide_arc(value);
     }
 
-    /// Look up a service, or `None`.
+    /// 按类型取服务，没有则返回 `None`。
     pub fn get<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.services.get::<T>()
     }
 
-    /// Look up a service a plugin cannot work without.
+    /// 取一个插件不可或缺的服务。
     pub fn require<T: Send + Sync + 'static>(&self) -> Result<Arc<T>> {
         self.get::<T>().ok_or(KernelError::MissingService {
             service: type_name::<T>(),
         })
     }
 
-    /// Whether a service is registered.
+    /// 某个服务是否已注册。
     pub fn has<T: Send + Sync + 'static>(&self) -> bool {
         self.services.get::<T>().is_some()
     }
 
-    /// Register a named raw service.
+    /// 注册一个具名裸服务。
     ///
-    /// Raw services let plugins share arbitrary JSON values under a string key
-    /// without exporting a Rust type. They live in a separate table from the
-    /// typed services written by [`Ctx::provide`], so the two never collide.
+    /// 裸服务让插件用字符串 key 共享任意 JSON 值，不必导出 Rust 类型。它和
+    /// [`Ctx::provide`] 写入的类型化服务分属两张表，永远不会冲突。
     pub fn provide_raw(&self, name: &str, value: Value) {
         self.services.provide_raw(name, value);
     }
 
-    /// Fetch a named raw service, or `None`.
+    /// 取一个具名裸服务，没有则返回 `None`。
     ///
-    /// The value is cloned out of the table so a caller cannot mutate the
-    /// shared entry in place; re-provide it through [`Ctx::provide_raw`] to
-    /// publish a new value. Raw values are expected to be small configuration
-    /// or state snapshots, which is why cloning is acceptable.
+    /// 返回值是从表里克隆出来的，调用方无法就地修改共享条目；要发布新值必须
+    /// 重新调用 [`Ctx::provide_raw`]。裸值预期是小型配置或状态快照，所以克隆
+    /// 可以接受。
     pub fn get_raw(&self, name: &str) -> Option<Value> {
         self.services.get_raw(name)
     }

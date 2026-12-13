@@ -1,4 +1,8 @@
-//! The event envelope: seq, ts, correlation ids, and the typed payload.
+//! 事件信封：seq、ts、关联 ID 与带类型的载荷。
+//!
+//! 信封负责三件与载荷无关的事：给事件定位（seq 从 1 连续递增）、给事件定时
+//! （ts 为非负且不倒退的 UTC 毫秒）、并强制每种事件必须/禁止携带哪些关联 ID。
+//! 空白关联 ID 不会出现在线上，读取时按 `None` 处理。
 
 use serde::{Deserialize, Serialize};
 
@@ -7,25 +11,25 @@ use drust_core::{RunId, StepId, TraceId, TurnId};
 use crate::error::{Result, SessionError};
 use crate::event::{Correlation, EventKind};
 
-/// Correlation ids carried by an event. Absent ids are omitted from the wire.
+/// 事件携带的关联 ID；不存在的 ID 不会出现在线上。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventIds {
-    /// Run this event belongs to.
+    /// 该事件所属的 run。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<RunId>,
-    /// Turn this event belongs to.
+    /// 该事件所属的 turn。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<TurnId>,
-    /// Step this event belongs to.
+    /// 该事件所属的 step。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_id: Option<StepId>,
-    /// Trace this event belongs to.
+    /// 该事件所属的 trace。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace_id: Option<TraceId>,
 }
 
 impl EventIds {
-    /// Ids for a run-scoped event.
+    /// run 级事件使用的 ID 集合。
     pub fn run(run: RunId, trace: TraceId) -> Self {
         Self {
             run_id: Some(run),
@@ -34,7 +38,7 @@ impl EventIds {
         }
     }
 
-    /// Ids for a turn-scoped event.
+    /// turn 级事件使用的 ID 集合。
     pub fn turn(run: RunId, turn: TurnId, trace: TraceId) -> Self {
         Self {
             run_id: Some(run),
@@ -44,7 +48,7 @@ impl EventIds {
         }
     }
 
-    /// Ids for a step-scoped event.
+    /// step 级事件使用的 ID 集合。
     pub fn step(run: RunId, turn: TurnId, step: StepId, trace: TraceId) -> Self {
         Self {
             run_id: Some(run),
@@ -54,7 +58,11 @@ impl EventIds {
         }
     }
 
-    /// Check the id sets against the event's correlation group.
+    /// 按事件所属的关联组检查 ID 集合。
+    ///
+    /// # Errors
+    ///
+    /// 缺少该组必需的 ID，或携带了该组禁止的 ID 时返回一条静态原因字符串。
     pub fn check(&self, correlation: Correlation) -> std::result::Result<(), &'static str> {
         match correlation {
             Correlation::Free => Ok(()),
@@ -93,28 +101,32 @@ impl EventIds {
     }
 }
 
-/// One line of a session log (after the header).
+/// 会话日志的一行（header 之后）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
-    /// 1-based, contiguous.
+    /// 1-based，连续递增，不允许空洞。
     pub seq: u64,
-    /// UTC epoch milliseconds, non-decreasing within a session.
+    /// UTC epoch 毫秒；同一会话内不倒退。
     pub ts: i64,
-    /// Correlation ids.
+    /// 关联 ID。
     #[serde(flatten)]
     pub ids: EventIds,
-    /// The payload; contributes `type` and `data` to the same object.
+    /// 载荷；向同一个 JSON 对象贡献 `type` 与 `data` 两个字段。
     #[serde(flatten)]
     pub kind: EventKind,
 }
 
 impl Event {
-    /// Build an event around a payload.
+    /// 围绕给定载荷构造事件。
     pub fn new(seq: u64, ts: i64, ids: EventIds, kind: EventKind) -> Self {
         Self { seq, ts, ids, kind }
     }
 
-    /// Validate the envelope invariants.
+    /// 校验信封不变量。
+    ///
+    /// # Errors
+    ///
+    /// seq 为 0、ts 为负，或关联 ID 与事件类型不匹配时返回 [SessionError::Event]。
     pub fn validate(&self) -> Result<()> {
         let fail = |reason: String| SessionError::Event {
             seq: self.seq,
@@ -132,7 +144,7 @@ impl Event {
         Ok(())
     }
 
-    /// The event type name.
+    /// 事件类型名。
     pub fn name(&self) -> &'static str {
         self.kind.name()
     }
@@ -147,6 +159,7 @@ mod tests {
         EventIds::step(RunId::new(), TurnId::new(), StepId::new(), TraceId::new())
     }
 
+    // 信封与载荷拍平进同一个 JSON 对象：type 与 data 和 seq 同级。
     #[test]
     fn event_flattens_type_and_data_into_the_envelope() {
         let event = Event::new(
@@ -164,12 +177,14 @@ mod tests {
         assert_eq!(back, event);
     }
 
+    // 缺少必需关联 ID 的事件不允许写入。
     #[test]
     fn missing_correlation_ids_are_rejected() {
         let event = Event::new(1, 1, EventIds::default(), EventKind::StepStarted(Empty {}));
         assert!(event.validate().is_err());
     }
 
+    // run 级事件带上 step_id 会破坏按 step 分组的语义，必须拒绝。
     #[test]
     fn run_events_must_not_carry_step_ids() {
         let ids = EventIds {
@@ -188,6 +203,7 @@ mod tests {
         assert!(event.validate().is_err());
     }
 
+    // seq 从 1 开始，0 保留为“无事件”。
     #[test]
     fn seq_zero_is_rejected() {
         let event = Event::new(0, 1, ids(), EventKind::StepStarted(Empty {}));

@@ -1,10 +1,11 @@
-//! A thin, git-backed view of what a turn changed in the working tree.
+//! 以 git 为依据、观察一个 turn 在工作树里改了什么 的轻量视图。
 //!
-//! The tracker shells out to `git` (never to a git library): `status
-//! --porcelain=v2 -z` gives the paths and their status, `diff --numstat -z HEAD`
-//! gives the line counts. Both are cheap enough to run around every turn, and a
-//! missing `git`, a non-repository root, or a command that takes longer than the
-//! timeout all degrade to `None` instead of failing the turn.
+//! tracker 直接调用外部 `git`（不依赖任何 git 库）：`status --porcelain=v2 -z`
+//! 给出路径与状态，`diff --numstat -z HEAD` 给出增删行数。两条命令都足够便宜，
+//! 可以每轮前后各跑一次。
+//!
+//! 关键不变量：找不到 `git`、根目录不是仓库、或命令超过超时，一律降级为
+//! `None`，绝不让工作区观测失败拖垮 turn；本 crate 只读不写工作树。
 
 mod tracker;
 

@@ -1,3 +1,8 @@
+//! WorkspaceTracker 的集成测试：在真实的临时 git 仓库上验证状态分类与行数统计。
+//!
+//! 不测解析层的边角输入（那由 porcelain/numstat 的真实 git 输出覆盖），也不
+//! 测超时路径——超时依赖机器负载，放在这里会变成不稳定测试。
+
 use std::path::Path;
 use std::process::Command;
 
@@ -37,6 +42,7 @@ fn a_clean_repository_has_an_empty_snapshot() {
     assert!(snapshot.is_empty());
 }
 
+// 修改已有文件：状态为 Modified，增删行数来自 numstat。
 #[test]
 fn a_modified_file_carries_line_counts() {
     let dir = repo();
@@ -52,6 +58,7 @@ fn a_modified_file_carries_line_counts() {
     assert_eq!(changed[0].deletions, 0);
 }
 
+// 新增/未跟踪与重命名要能区分：未跟踪走 status 的 `? `，重命名走 `2` 条目。
 #[test]
 fn new_deleted_and_renamed_paths_are_classified() {
     let dir = repo();
@@ -75,6 +82,7 @@ fn new_deleted_and_renamed_paths_are_classified() {
     );
 }
 
+// 删除已跟踪文件：状态为 Deleted，并出现在 changed_since 结果中。
 #[test]
 fn a_deleted_file_is_classified() {
     let dir = repo();
@@ -88,6 +96,7 @@ fn a_deleted_file_is_classified() {
     assert_eq!(changed[0].status, ChangeStatus::Deleted);
 }
 
+// 非 git 目录降级为 None（调用方据此跳过 workspace 事件）。
 #[test]
 fn a_directory_outside_git_is_skipped() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -95,6 +104,7 @@ fn a_directory_outside_git_is_skipped() {
     assert!(tracker.snapshot().is_none());
 }
 
+// 根目录不存在同样降级为 None，而不是报错或 panic。
 #[test]
 fn a_missing_root_is_skipped() {
     let dir = tempfile::tempdir().expect("tempdir");

@@ -1,4 +1,7 @@
-//! A stateful MCP client: handshake, tool discovery and tool calls.
+//! 单个 MCP server 的有状态客户端：握手、列工具、调工具。
+//!
+//! 只负责 JSON-RPC 请求的语义与 id 分配，不做进程管理（那是 transport 与 host
+//! 的职责）；请求 id 从 1 起单调递增，同一时刻只允许一个往返，由传输层串行化。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -9,11 +12,10 @@ use crate::error::McpError;
 use crate::protocol::{self, CallToolResult, McpTool};
 use crate::transport::McpTransport;
 
-/// One conversation with a single MCP server.
+/// 与单个 MCP server 的一次对话。
 ///
-/// Clones are cheap: hosts share one client through an `Arc`. Requests are
-/// numbered from one and must be answered in order, which the transport
-/// enforces by serializing roundtrips.
+/// 克隆代价很低（host 通过 `Arc` 共享同一个客户端）。请求 id 从 1 开始编号，
+/// 传输层把往返串行化，保证响应按序对上。
 pub struct McpClient {
     server: String,
     transport: Arc<dyn McpTransport>,
@@ -21,10 +23,16 @@ pub struct McpClient {
 }
 
 impl McpClient {
-    /// Handshake with a freshly connected server and return a client for it.
+    /// 与刚连上的 server 握手，成功后返回可用的客户端。
     ///
-    /// Sends `initialize` and, once that succeeds, the
-    /// `notifications/initialized` notification the protocol requires.
+    /// 先发 `initialize`，成功后再补发协议要求的 `notifications/initialized`
+    /// 通知。
+    ///
+    /// # Errors
+    ///
+    /// 传输层失败返回 [`McpError::Closed`] / [`McpError::Timeout`]，读到非法
+    /// JSON 行返回 [`McpError::Json`]；补发 initialized 通知失败同样报错。
+    /// 本方法只要求握手请求有应答，不检查应答里的 error 成员。
     pub async fn start(
         server: String,
         transport: Arc<dyn McpTransport>,
@@ -50,18 +58,28 @@ impl McpClient {
         Ok(client)
     }
 
-    /// Name of the server this client talks to.
+    /// 该客户端对话的 server 名。
     pub fn server(&self) -> &str {
         &self.server
     }
 
-    /// Ask the server which tools it offers.
+    /// 询问 server 提供哪些工具。
+    ///
+    /// # Errors
+    ///
+    /// 语义同 [`McpClient::start`]：传输、超时、RPC 错误或 `tools/list` 响应
+    /// 缺少 `tools` 数组时返回对应 [`McpError`]。
     pub async fn list_tools(&self) -> Result<Vec<McpTool>, McpError> {
         let response = self.request("tools/list", json!({})).await?;
         protocol::parse_tools(&response)
     }
 
-    /// Call one of the server's tools with `arguments`.
+    /// 用 `arguments` 调用该 server 的一个工具。
+    ///
+    /// # Errors
+    ///
+    /// 语义同 [`McpClient::start`]；工具自身的失败不会变成 `Err`，
+    /// 而是出现在 [`CallToolResult::is_error`] 里。
     pub async fn call_tool(
         &self,
         name: &str,
@@ -72,7 +90,7 @@ impl McpClient {
         protocol::parse_call_tool_result(&response)
     }
 
-    /// Allocate the next request id and complete one roundtrip.
+    /// 分配下一个请求 id 并完成一次完整往返。
     async fn request(&self, method: &str, params: Value) -> Result<Value, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.transport

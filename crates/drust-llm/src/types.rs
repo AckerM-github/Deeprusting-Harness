@@ -1,98 +1,102 @@
-//! Values that cross the model boundary.
+//! 跨越模型边界的值。
+//!
+//! 这些类型只描述“一次模型调用”的输入、输出与流式增量，不涉及 HTTP、重试或
+//! 供应商编码；会话侧的 `FinishReason` 与 `Message` 在这里被复用，保证边界
+//! 两侧看到的是同一套语义。
 
 use serde::{Deserialize, Serialize};
 
 use drust_core::Message;
 use drust_session::FinishReason;
 
-/// Token usage reported by a provider for one call.
+/// provider 为一次调用上报的 token 用量。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
-    /// Prompt tokens billed for this call.
+    /// 本次调用计费的输入 token 数。
     pub input_tokens: u64,
-    /// Completion tokens billed for this call.
+    /// 本次调用计费的输出 token 数。
     pub output_tokens: u64,
 }
 
-/// A tool the model may call, in provider-neutral form.
+/// 模型可调用的工具，采用与 provider 无关的形式。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolSpec {
-    /// Tool name as registered in the harness.
+    /// 工具在 harness 中注册的名字。
     pub name: String,
-    /// Human-readable description shown to the model.
+    /// 展示给模型的人类可读描述。
     pub description: String,
-    /// JSON Schema describing the arguments.
+    /// 描述参数结构的 JSON Schema。
     pub parameters: serde_json::Value,
 }
 
-/// One model call: the whole conversation context plus sampling options.
+/// 一次模型调用：完整对话上下文加采样参数。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelRequest {
-    /// Model id to call.
+    /// 要调用的模型 ID。
     pub model: String,
-    /// Optional system prompt, prepended to `messages` on the wire.
+    /// 可选 system prompt，上线时拼接在 `messages` 之前。
     pub system: Option<String>,
-    /// Conversation so far.
+    /// 到目前为止的对话。
     pub messages: Vec<Message>,
-    /// Tools offered to the model.
+    /// 提供给模型的工具。
     pub tools: Vec<ToolSpec>,
-    /// Sampling temperature.
+    /// 采样温度。
     pub temperature: Option<f32>,
-    /// Completion token cap.
+    /// 输出 token 上限。
     pub max_tokens: Option<u32>,
 }
 
-/// A tool call requested by the model.
+/// 模型请求的一次工具调用。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCall {
-    /// Provider-assigned call id, echoed back with the tool result.
+    /// provider 分配的 call ID，随工具结果回传。
     pub id: String,
-    /// Tool name.
+    /// 工具名。
     pub name: String,
-    /// Raw JSON argument string, exactly as the model produced it.
+    /// 原始 JSON 参数字符串，保持模型产出时的原文。
     pub arguments: String,
 }
 
-/// The fully assembled result of one model call.
+/// 一次模型调用组装完成后的结果。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelReply {
-    /// Concatenated assistant text.
+    /// 拼接后的 assistant 文本。
     pub text: String,
-    /// Concatenated reasoning text, when the model exposes it.
+    /// 拼接后的推理文本（模型暴露时才有内容）。
     pub reasoning: String,
-    /// Tool calls the model requested, in provider order.
+    /// 模型请求的工具调用，按 provider 给出的顺序。
     pub tool_calls: Vec<ToolCall>,
-    /// Why generation stopped.
+    /// 生成停止的原因。
     pub finish_reason: FinishReason,
-    /// Token usage, when the provider reported it.
+    /// token 用量（provider 上报时才有）。
     pub usage: Option<Usage>,
 }
 
-/// One incremental update streamed while a model reply is assembled.
+/// 回复组装期间流式推送的一次增量更新。
 #[derive(Debug, Clone, PartialEq)]
 pub enum LlmEvent {
-    /// A fragment of assistant text.
+    /// assistant 文本的一个片段。
     TextDelta(String),
-    /// A fragment of reasoning text.
+    /// 推理文本的一个片段。
     ReasoningDelta(String),
-    /// A new tool call began at `index`.
+    /// 在 `index` 处开始了一次新的工具调用。
     ToolCallStarted {
-        /// Provider index of the call inside one assistant message.
+        /// 该调用在一条 assistant 消息内的 provider 索引。
         index: usize,
-        /// Call id (empty until the provider sends it).
+        /// call ID（provider 尚未发送时为空）。
         id: String,
-        /// Tool name (empty until the provider sends it).
+        /// 工具名（provider 尚未发送时为空）。
         name: String,
     },
-    /// A fragment of the JSON argument string for the call at `index`.
+    /// `index` 处调用的 JSON 参数字符串片段。
     ToolCallArgsDelta {
-        /// Provider index of the call inside one assistant message.
+        /// 该调用在一条 assistant 消息内的 provider 索引。
         index: usize,
-        /// Raw JSON fragment.
+        /// 原始 JSON 片段。
         delta: String,
     },
-    /// Token usage for the call.
+    /// 本次调用的 token 用量。
     Usage(Usage),
-    /// Generation ended with this reason.
+    /// 生成以该原因结束。
     Done(FinishReason),
 }

@@ -1,4 +1,4 @@
-//! End-to-end loop tests against a scripted provider, no network involved.
+//! 针对脚本化 provider 的端到端循环测试，全程不联网。
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -14,6 +14,7 @@ use drust_session::{
 };
 use drust_tools::{Registry, Tool, ToolContext, ToolError, ToolOutcome};
 
+/// 逐条吐出预设回复的 provider。
 struct Scripted {
     replies: Mutex<VecDeque<ModelReply>>,
 }
@@ -61,6 +62,7 @@ fn reply(text: &str, calls: Vec<ToolCall>, finish: FinishReason) -> ModelReply {
     }
 }
 
+/// 把 text 参数原样返回的工具。
 struct Echo;
 
 #[async_trait]
@@ -107,6 +109,7 @@ fn event_names(writer: &SessionWriter) -> Vec<String> {
         .collect()
 }
 
+/// 纯文本一轮：事件顺序固定，折叠后得到 user + assistant 两条消息且无 issue。
 #[tokio::test]
 async fn plain_turn_records_the_expected_sequence() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -150,6 +153,7 @@ async fn plain_turn_records_the_expected_sequence() {
     assert!(view.issues.is_empty());
 }
 
+/// 带工具的一轮：tool.call/tool.result 往返落日志，折叠出 user/assistant/tool/assistant。
 #[tokio::test]
 async fn tool_turn_round_trips_through_the_log() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -193,7 +197,7 @@ async fn tool_turn_round_trips_through_the_log() {
         drust_core::MessageSource::Tool { .. }
     ));
 
-    // Every recorded tool call id is a valid local id, not the provider's.
+    // 记录的每个 call id 都是合法本地 id，而不是 provider 给的那个。
     let assistant_call = view.messages[1]
         .tool_calls()
         .next()
@@ -202,6 +206,7 @@ async fn tool_turn_round_trips_through_the_log() {
     CallId::parse(assistant_call.0).expect("call id round-trips");
 }
 
+/// 步数预算耗尽时 run 判失败（MaxSteps），日志折叠无 issue 且 last_seq 对齐。
 #[tokio::test]
 async fn step_budget_stops_the_run_without_losing_the_log() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -247,6 +252,7 @@ async fn step_budget_stops_the_run_without_losing_the_log() {
     assert_eq!(view.last_seq, loaded.events.len() as u64);
 }
 
+/// 空白 prompt 在任何事件落盘之前就被拒绝。
 #[tokio::test]
 async fn empty_prompt_is_rejected_before_anything_is_written() {
     let dir = tempfile::tempdir().expect("tempdir");

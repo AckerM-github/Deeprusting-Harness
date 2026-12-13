@@ -1,4 +1,7 @@
-//! Subagent delegation tests against a scripted provider, no network involved.
+//! 子代理委派的集成测试，全部针对脚本化 provider，不联网。
+//!
+//! 重点验证子会话与父会话日志的隔离、`parent_id`/`origin`/`delegation_depth`
+//! 的正确写入，以及 `subagent` 工具的参数校验与 task.state 效果。
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -17,7 +20,7 @@ use drust_session::{
 use drust_team::{run_all, ParentInfo, SubagentHost, SubagentSpec, TeamError};
 use drust_tools::{Registry, ToolContext, ToolError};
 
-/// A provider that hands out pre-written replies in order.
+/// 按顺序发放预写回复的 provider。
 struct Scripted {
     replies: Mutex<VecDeque<ModelReply>>,
 }
@@ -98,7 +101,7 @@ fn spec(prompt: &str) -> SubagentSpec {
     }
 }
 
-/// Every session log in the directory, lock and temp files excluded.
+/// 目录下所有会话日志文件，排除锁文件与临时文件，并按路径排序。
 fn session_files(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .expect("read sessions dir")
@@ -140,6 +143,7 @@ fn assistant_texts(dir: &Path, id: &SessionId) -> Vec<String> {
         .collect()
 }
 
+/// 子会话日志带正确的 parent_id、origin 与深度。
 #[tokio::test]
 async fn child_session_is_recorded_with_parent_link() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -170,6 +174,7 @@ async fn child_session_is_recorded_with_parent_link() {
     );
 }
 
+/// 子代理运行期间父会话日志一行都不多。
 #[tokio::test]
 async fn parent_log_is_not_written_by_a_subagent() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -187,6 +192,7 @@ async fn parent_log_is_not_written_by_a_subagent() {
     assert_eq!(before, 1, "only the header should be on disk");
 }
 
+/// subagent 工具把子代理文本作为成功结果返回。
 #[tokio::test]
 async fn subagent_tool_returns_child_text_as_a_successful_outcome() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -222,6 +228,7 @@ async fn subagent_tool_returns_child_text_as_a_successful_outcome() {
     assert_eq!(outcome.content, "tool text");
 }
 
+/// subagent 工具发出可被 runner 消费的终态 task.state 效果。
 #[tokio::test]
 async fn subagent_tool_emits_a_terminal_task_state_effect() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -244,7 +251,7 @@ async fn subagent_tool_emits_a_terminal_task_state_effect() {
 
     let effect = &outcome.effects[0];
     assert_eq!(effect.kind, "task.state");
-    // The effect names the child session the host actually created.
+    // 效果里的 task_id 必须是 host 实际创建的子会话。
     let parent_log = session_file(dir.path(), &parent.session_id);
     let child_files: Vec<PathBuf> = session_files(dir.path())
         .into_iter()
@@ -263,7 +270,7 @@ async fn subagent_tool_emits_a_terminal_task_state_effect() {
     assert_eq!(effect.data["title"], json!("explore the repo"));
     assert_eq!(effect.data["detail"], json!("effect text"));
 
-    // The data is exactly a task.state payload, so the runner records it as one.
+    // 载荷必须能原样反序列化成 task.state 的数据结构，runner 才会把它落成事件。
     let payload: TaskStateData =
         serde_json::from_value(effect.data.clone()).expect("task.state payload");
     assert_eq!(payload.task_id, child_id.as_str());
@@ -271,6 +278,7 @@ async fn subagent_tool_emits_a_terminal_task_state_effect() {
     assert_eq!(payload.assignee, None);
 }
 
+/// 超过深度上限不建会话，且不消耗 provider 的回复。
 #[tokio::test]
 async fn exceeding_max_depth_creates_no_session() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -297,12 +305,13 @@ async fn exceeding_max_depth_creates_no_session() {
     assert!(matches!(err, TeamError::DepthExceeded { max: 1 }));
     assert_eq!(session_files(dir.path()).len(), before);
 
-    // The rejected call consumed nothing: the same host still has its reply.
+    // 被拒的调用没有消耗任何资源：同一个 host 仍留着那条回复。
     let outcome = host.run(&parent, spec("shallow")).await.expect("run");
     assert_eq!(outcome.text, "only reply");
     assert_eq!(outcome.status, RunStatus::Completed);
 }
 
+/// run_all 让两个 spec 各用独立会话，日志互不串。
 #[tokio::test]
 async fn run_all_completes_two_specs_with_independent_sessions() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -347,6 +356,7 @@ async fn run_all_completes_two_specs_with_independent_sessions() {
     assert_eq!(prompts, vec!["first".to_string(), "second".to_string()]);
 }
 
+/// 缺少、空白或非字符串 prompt 都按参数错误拒绝，且不建子会话。
 #[tokio::test]
 async fn subagent_tool_rejects_missing_or_blank_prompt() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -380,6 +390,7 @@ async fn subagent_tool_rejects_missing_or_blank_prompt() {
     );
 }
 
+/// 子代理无文本时用占位文本作为工具结果。
 #[tokio::test]
 async fn subagent_tool_uses_a_placeholder_when_the_child_says_nothing() {
     let dir = tempfile::tempdir().expect("tempdir");

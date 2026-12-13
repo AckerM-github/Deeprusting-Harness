@@ -1,4 +1,9 @@
-//! The host that owns everything subagents share.
+//! 子代理共享依赖的宿主：provider、模型、工具集、日志目录与沙箱/审批策略。
+//!
+//! host 负责建子会话、驱动子 run 的轮次，并把子代理的终态汇总成
+//! [`SubagentOutcome`]；它不写父会话日志（父日志只由上层工具产生效果后落盘），
+//! 也不决定子代理何时启动（那是工具或 [`crate::TeamRuntime`] 的事）。
+//! 关键不变量：深度超限或父 turn 已取消时，连会话文件都不会创建。
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,33 +20,29 @@ use tokio::sync::mpsc;
 
 use crate::{ParentInfo, Result, SubagentOutcome, SubagentSpec, SubagentTool, TeamError};
 
-/// Builds the hook sink for one child session.
+/// 为单个子会话构造 hooks 接收端的工厂。
 ///
-/// A telemetry sink is bound to a single session (it carries the session id and
-/// per-run state), so children cannot share one instance. A host given this
-/// factory asks it for fresh hooks every time it starts a child loop, passing
-/// the child's own session id.
+/// telemetry 接收端绑定到唯一会话（它带 session id 与每次 run 的状态），
+/// 所以子会话之间不能复用同一个实例；host 每启动一个子循环就拿子会话自己的
+/// session id 向该工厂要一份新 hooks。
 pub type HooksFactory = Arc<dyn Fn(&SessionId) -> Arc<dyn RunHooks> + Send + Sync>;
 
-/// Preset id recorded on every subagent session.
+/// 每个子代理会话都会记录的预设 id。
 const SUBAGENT_PRESET: &str = "standard";
 
-/// Maximum delegation depth used when the caller does not override it.
+/// 调用方不覆盖时使用的最大委派深度。
 const DEFAULT_MAX_DEPTH: u32 = 2;
 
-/// How long a child that was handed an inbox keeps waiting for a follow-up
-/// message after a completed turn.
+/// 带 inbox 的子代理在完成一轮后，继续等待后续消息的宽限时长（毫秒级）。
 ///
-/// The grace period is short on purpose: a child that nobody talks to must
-/// still reach its terminal state promptly, while a caller that sends a
-/// message right after spawning still lands in the child's next turn.
+/// 故意取得很短：没人说话的子代理必须及时进入终态，而刚 spawn 完就
+/// 发消息的调用方仍能落进子代理的下一轮。
 const FOLLOW_UP_GRACE: Duration = Duration::from_millis(50);
 
-/// Everything children share: a provider, a default model, a tool set, and the
-/// directory their session logs are created in.
+/// 子代理共享的一切：provider、默认模型、工具集，以及会话日志所在目录。
 ///
-/// A host is cheap to wrap in an `Arc` and is meant to be shared by every
-/// delegation from the same process.
+/// host 适合包在 `Arc` 里由同进程的所有委派共享；它本身不可变（构造后
+/// 不再修改配置），可变状态只存在于各子会话自己的日志与运行时注册表里。
 pub struct SubagentHost {
     provider: Arc<dyn LlmProvider>,
     model: String,
@@ -55,8 +56,7 @@ pub struct SubagentHost {
 }
 
 impl SubagentHost {
-    /// Build a host around a provider, a default model, a tool set, and the
-    /// sessions directory child logs are written to.
+    /// 用 provider、默认模型、工具集和子会话日志目录构造 host。
     pub fn new(
         provider: Arc<dyn LlmProvider>,
         model: impl Into<String>,
@@ -76,67 +76,75 @@ impl SubagentHost {
         }
     }
 
-    /// Set the deepest delegation depth allowed; defaults to 2.
+    /// 设置允许的最大委派深度，默认 2。
     pub fn with_max_depth(mut self, max_depth: u32) -> Self {
         self.max_depth = max_depth;
         self
     }
 
-    /// Observe every child run through the caller's hook sink.
+    /// 用调用方的 hooks 接收端观察每个子 run。
     pub fn with_hooks(mut self, hooks: Arc<dyn RunHooks>) -> Self {
         self.hooks = Some(hooks);
         self
     }
 
-    /// Observe every child run through hooks built for that child's session.
+    /// 用按子会话构造的 hooks 观察每个子 run。
     ///
-    /// Unlike [`SubagentHost::with_hooks`], which shares one sink across all
-    /// children, the factory is invoked once per child loop with the child's
-    /// session id. When both are set the factory wins, so a per-session sink is
-    /// never silently bypassed.
+    /// [`SubagentHost::with_hooks`] 让所有子代理共用一个接收端；工厂则按子会话
+    /// 调一次并传入子会话 id。两者都设置时工厂优先，避免按会话的接收端被静默绕过。
     pub fn with_hooks_factory(mut self, factory: HooksFactory) -> Self {
         self.hooks_factory = Some(factory);
         self
     }
 
-    /// Run every child under the same OS sandbox as its parent.
+    /// 让每个子代理跑在与其父会话相同的 OS 沙箱里。
     ///
-    /// Without this a child would be unconfined even when the parent was
-    /// started with a restrictive sandbox mode.
+    /// 不设置的话，即使父会话以受限沙箱模式启动，子代理也不受约束。
     pub fn with_sandbox(mut self, sandbox: Arc<dyn Sandbox>) -> Self {
         self.sandbox = Some(sandbox);
         self
     }
 
-    /// Give every child the same approval policy as its parent.
+    /// 让每个子代理使用与父会话相同的审批策略。
     pub fn with_approval(mut self, policy: ApprovalPolicy) -> Self {
         self.approval = Some(policy);
         self
     }
 
-    /// The `subagent` tool for a host's own model, spawning children under
-    /// `parent`.
+    /// 构造 `subagent` 工具：用 host 自己的模型，在 `parent` 下 spawn 子代理。
     pub fn tool(self: &Arc<Self>, parent: ParentInfo) -> Arc<dyn Tool> {
         Arc::new(SubagentTool::new(Arc::clone(self), parent))
     }
 
-    /// The `team` tool: fan several children out in one call.
+    /// 构造 `team` 工具：一次调用扇出多个子代理。
     pub fn team_tool(self: &Arc<Self>, parent: ParentInfo) -> Arc<dyn Tool> {
         Arc::new(crate::TeamTool::new(Arc::clone(self), parent))
     }
 
-    /// Spawn one subagent, run it to completion, and return what it produced.
+    /// spawn 一个子代理并跑到结束，返回它的产出。
     ///
-    /// The child gets a brand-new session file; the parent's log is never
-    /// touched. When `spec.model` is `None` the host's model is used.
+    /// 子代理会得到全新的会话文件，父会话日志不会被写入。`spec.model` 为
+    /// `None` 时使用 host 的模型。
+    ///
+    /// # Errors
+    ///
+    /// 深度超限返回 [`TeamError::DepthExceeded`]；父 turn 已取消返回
+    /// [`TeamError::Cancelled`]；会话目录或子会话日志失败返回
+    /// [`TeamError::Io`] / [`TeamError::Session`]；子 run 失败返回
+    /// [`TeamError::Agent`]。
     pub async fn run(&self, parent: &ParentInfo, spec: SubagentSpec) -> Result<SubagentOutcome> {
         self.spawn(parent, spec).await.1
     }
 
-    /// Like [`SubagentHost::run`], but stop the child once `cancel` flips.
+    /// 同 [`SubagentHost::run`]，但 `cancel` 置位后停止子代理。
     ///
-    /// The parent turn's cancel flag is polled every 100 ms; the child gets
-    /// its own cancel handle, so it stops the same way a user stop does.
+    /// 父 turn 的取消旗标每 100ms 轮询一次；子代理拿到自己的取消句柄，
+    /// 因此停下来的方式与用户主动停止一致。
+    ///
+    /// # Errors
+    ///
+    /// 与 [`SubagentHost::run`] 相同；取消发生在第一轮之前时返回
+    /// [`TeamError::Cancelled`]。
     pub async fn run_cancellable(
         &self,
         parent: &ParentInfo,
@@ -146,11 +154,10 @@ impl SubagentHost {
         self.spawn_inner(parent, spec, cancel).await.1
     }
 
-    /// Refuse a child before it touches the filesystem when the delegation
-    /// tree is already at its configured maximum depth.
+    /// 委派树已达最大深度时，在碰文件系统之前就拒绝。
     ///
-    /// The asynchronous runtime calls this before allocating a session id, so
-    /// a refused spawn cannot leave an empty log or a registry row behind.
+    /// 异步运行时会先分配 session id 之前调用它，因此被拒绝的 spawn 不会留下
+    /// 空日志或注册表行。
     pub(crate) fn ensure_depth(&self, parent: &ParentInfo) -> Result<()> {
         if parent.depth >= self.max_depth {
             return Err(TeamError::DepthExceeded {
@@ -160,7 +167,7 @@ impl SubagentHost {
         Ok(())
     }
 
-    /// Like [`SubagentHost::spawn`], but stop the child once `cancel` flips.
+    /// 同 [`SubagentHost::spawn`]，但 `cancel` 置位后停止子代理。
     pub(crate) async fn spawn_cancellable(
         &self,
         parent: &ParentInfo,
@@ -170,10 +177,10 @@ impl SubagentHost {
         self.spawn_inner(parent, spec, cancel).await
     }
 
-    /// Spawn a child and report its session id alongside the result.
+    /// spawn 一个子代理，并把子会话 id 与结果一起返回。
     ///
-    /// The id is `Some` once the child log exists, so a tool failure message
-    /// can point at the log even when the run itself failed.
+    /// 子会话日志一建立 id 就是 `Some`，这样即便 run 本身失败，工具的失败
+    /// 信息也能指向对应日志。
     pub(crate) async fn spawn(
         &self,
         parent: &ParentInfo,
@@ -182,12 +189,11 @@ impl SubagentHost {
         self.spawn_inner(parent, spec, None).await
     }
 
-    /// Launch a child the caller already named and registered.
+    /// 启动一个调用方已经命名并登记过的子代理。
     ///
-    /// The asynchronous runtime owns the session id, the cancel flag, and the
-    /// message inbox, so it can list and address the child before this future
-    /// even starts. The log is created here; a flag that flipped before the
-    /// first turn refuses the launch with [`TeamError::Cancelled`].
+    /// session id、取消旗标与消息 inbox 由异步运行时持有，所以在这个 future
+    /// 开始之前运行时就能 list 到、寻址该子代理。日志在这里创建；若首个 turn
+    /// 之前旗标已经置位，启动直接以 [`TeamError::Cancelled`] 拒绝。
     pub(crate) async fn spawn_interactive(
         &self,
         session_id: SessionId,
@@ -206,19 +212,18 @@ impl SubagentHost {
             .await
     }
 
-    /// The shared body of `run` and `spawn`, with an optional cancel flag.
+    /// `run` 与 `spawn` 的共同实现，取消旗标可选。
     async fn spawn_inner(
         &self,
         parent: &ParentInfo,
         spec: SubagentSpec,
         cancel: Option<Arc<AtomicBool>>,
     ) -> (Option<SessionId>, Result<SubagentOutcome>) {
-        // Refuse before touching the filesystem: exceeding the depth limit
-        // must not leave a session behind.
+        // 先于文件系统拒绝：超过深度上限不允许留下任何会话。
         if let Err(err) = self.ensure_depth(parent) {
             return (None, Err(err));
         }
-        // A cancelled parent must not create a child session either.
+        // 已取消的父会话同样不允许创建子会话。
         if let Some(flag) = &cancel {
             if flag.load(Ordering::SeqCst) {
                 return (None, Err(TeamError::Cancelled));
@@ -239,12 +244,12 @@ impl SubagentHost {
         }
     }
 
-    /// Make sure the shared sessions directory exists.
+    /// 确保共享的会话目录存在。
     fn prepare_sessions_dir(&self) -> Result<()> {
         std::fs::create_dir_all(&self.sessions_dir).map_err(TeamError::Io)
     }
 
-    /// Create the child session log for a session id the caller picked.
+    /// 为调用方选定的 session id 创建子会话日志。
     fn open_session(&self, session_id: SessionId, parent: &ParentInfo) -> Result<SessionWriter> {
         let header = SessionHeader::child(
             session_id.clone(),
@@ -266,12 +271,10 @@ impl SubagentHost {
         Ok(writer)
     }
 
-    /// Hooks for one child session: the host's own sinks plus an optional extra.
+    /// 一个子会话的 hooks：host 自己的接收端，外加可选的额外接收端。
     ///
-    /// A factory builds one sink per child session; the shared sink is the
-    /// fallback only, and the factory takes precedence when both are set. An
-    /// extra sink (a progress channel, for instance) is fanned out next to
-    /// whatever the host already observes, never in place of it.
+    /// 工厂给每个子会话建一个接收端；共享接收端只是兜底，两者都设时工厂优先。
+    /// 额外的接收端（比如进度通道）与 host 已有的观测并排扇出，绝不替换它。
     fn compose_hooks(
         &self,
         session_id: &SessionId,
@@ -290,12 +293,11 @@ impl SubagentHost {
         }
     }
 
-    /// Drive one child session through its turns.
+    /// 驱动一个子会话跑完它的各轮。
     ///
-    /// A child with an inbox keeps running while messages arrive; each message
-    /// becomes a new user turn in the same log. A child without one stops
-    /// after the first turn, which is exactly the blocking behaviour the
-    /// `subagent` and `team` tools rely on.
+    /// 带 inbox 的子会话在有消息时继续运行，每条消息成为同一日志里的新用户
+    /// turn；没有 inbox 的子会话跑完第一轮就停，这正是 `subagent` 与 `team`
+    /// 工具依赖的阻塞式行为。
     async fn run_turns(
         &self,
         mut writer: SessionWriter,
@@ -334,7 +336,7 @@ impl SubagentHost {
         let mut output_tokens = 0u64;
         let mut last: Option<RunResult> = None;
         loop {
-            // Never start another turn for a child that was already stopped.
+            // 已被停止的子代理绝不再开新一轮。
             if let Some(flag) = &cancel {
                 if flag.load(Ordering::SeqCst) {
                     break;
@@ -362,11 +364,11 @@ impl SubagentHost {
         }
 
         let Some(last) = last else {
-            // Cancelled before the first turn started: no run happened at all.
+            // 第一轮开始前就被取消：实际上没有发生过任何 run。
             return Err(TeamError::Cancelled);
         };
-        // A completed last turn still reads as cancelled when the caller
-        // stopped the child while it was waiting for the next message.
+        // 调用方在子代理等待下一条消息时停止它，最后一轮虽然 completed，
+        // 整体仍应读作 cancelled。
         let stopped = cancel
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::SeqCst));
@@ -387,10 +389,10 @@ impl SubagentHost {
         })
     }
 
-    /// Run one turn of `agent`, stopping it once the parent turn is cancelled.
+    /// 跑 `agent` 的一轮，父 turn 取消时把它停掉。
     ///
-    /// The child gets its own cancel handle, so it stops the same way a user
-    /// stop does; the caller's flag is polled every 100 ms.
+    /// 子代理用自己的取消句柄，停止方式与用户主动停止一致；调用方的旗标
+    /// 每 100ms 轮询一次。
     async fn run_child_turn(
         agent: &AgentLoop,
         writer: &mut SessionWriter,
@@ -415,8 +417,7 @@ impl SubagentHost {
         }
     }
 
-    /// Wait briefly for a follow-up message, returning `None` when none
-    /// arrives or the child is asked to stop.
+    /// 短暂等待后续消息；等不到或子代理被要求停止时返回 `None`。
     async fn next_message(
         receiver: &mut mpsc::Receiver<String>,
         cancel: Option<&Arc<AtomicBool>>,
@@ -441,11 +442,10 @@ impl SubagentHost {
     }
 }
 
-/// Fans one run's hook callbacks out to several sinks.
+/// 把一次 run 的 hooks 回调扇出到多个接收端。
 ///
-/// Progress must not replace the telemetry a child already has, and this crate
-/// cannot reuse the headless fanout without depending on it, so this is the
-/// crate-internal equivalent.
+/// 进度不能替代子代理已有的 telemetry；而本 crate 不想为了复用 headless 的
+/// 同类实现而新增依赖，所以这里保留一份 crate 内部等价物。
 struct HookFanout {
     sinks: Vec<Arc<dyn RunHooks>>,
 }

@@ -1,11 +1,9 @@
-//! Idempotency keys, and what a resume does with the calls a checkpoint holds.
+//! 幂等键，以及 resume 如何处理 checkpoint 里记着的调用。
 //!
-//! A crash can leave a tool call in three shapes. Its result landed and the
-//! checkpoint says so: resume must not run it again. Its result landed but the
-//! checkpoint still says running: resume must still not run it again, because
-//! the log is the record of what happened. Nothing landed: resume must finish
-//! it, and it must do so under the same key the checkpoint carried so a host
-//! can deduplicate the side effect.
+//! 崩溃可能让一次工具调用停在三种形态。结果已落地且 checkpoint 也这么写：
+//! resume 绝不能再跑它一次。结果已落地但 checkpoint 仍说 running：同样不能重跑，
+//! 因为日志才是「发生过什么」的记录。什么都没落地：resume 必须补完它，而且必须
+//! 沿用 checkpoint 携带的同一个键，让宿主能对副作用去重。
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,6 +25,7 @@ use drust_tools::{Registry, Tool, ToolContext, ToolError, ToolOutcome};
 const TS: i64 = 1_700_000_000_000;
 const ARGUMENTS: &str = "{\"n\":1}";
 
+/// 逐条吐出预设回复的 provider。
 struct Scripted {
     replies: Mutex<VecDeque<ModelReply>>,
 }
@@ -74,7 +73,7 @@ fn reply(text: &str, calls: Vec<ToolCall>, finish: FinishReason) -> ModelReply {
     }
 }
 
-/// Counts how often it ran, so a resumed turn can prove it did not re-run.
+/// 统计运行次数，好让恢复后的回合证明自己没有重跑。
 struct Counter {
     calls: AtomicUsize,
     guarded: bool,
@@ -159,7 +158,7 @@ fn zero_budgets() -> Budgets {
     }
 }
 
-/// The record for the single call, as the newest checkpoint states it.
+/// 取唯一那次调用在最新 checkpoint 里的记录。
 fn last_record(writer: &SessionWriter) -> ToolCallRecord {
     let dir = writer.path().parent().expect("session dir").to_path_buf();
     let loaded = read_session(&dir, writer.session_id().clone()).expect("read session");
@@ -174,14 +173,12 @@ fn last_record(writer: &SessionWriter) -> ToolCallRecord {
         .expect("a checkpoint records the call")
 }
 
-/// Write the prefix of a run that died while one tool call was in flight.
+/// 写一段「工具调用在途时进程死掉」的 run 前缀。
 ///
-/// `state` is what the last checkpoint says about the call; `with_result`
-/// decides whether the log already holds its `tool.result`. The pair models the
-/// two crash windows: the result landed but the checkpoint lagged behind, or
-/// nothing landed at all. `key` is what the checkpoint records: the caller
-/// decides whether to use the canonical key or a checkpoint written before keys
-/// existed.
+/// `state` 是最后一条 checkpoint 对这次调用的说法；`with_result` 决定日志里是否
+/// 已有一条 `tool.result`。两者的组合对应两种崩溃窗口：结果已落地但 checkpoint
+/// 落后，或者什么都没落地。`key` 是 checkpoint 记录的键：调用方决定用规范键，
+/// 还是模拟一个在键出现之前写下的 checkpoint。
 fn write_crashed_tool_step_with_key(
     writer: &mut SessionWriter,
     call_id: &CallId,
@@ -305,7 +302,7 @@ fn write_crashed_tool_step_with_key(
     }
 }
 
-/// Write the crash prefix with the canonical key, and return that key.
+/// 用规范键写出崩溃前缀，并返回该键。
 fn write_crashed_tool_step(
     writer: &mut SessionWriter,
     call_id: &CallId,
@@ -317,6 +314,7 @@ fn write_crashed_tool_step(
     key
 }
 
+/// 键稳定、带 idem: 前缀、64 位小写 hex，且会话/call/参数字节差异都会改变键。
 #[test]
 fn the_key_is_stable_and_separates_its_inputs() {
     let key = idempotency_key("ses_1", "call_1", ARGUMENTS);
@@ -331,15 +329,16 @@ fn the_key_is_stable_and_separates_its_inputs() {
         "the digest must be lowercase hex: {digest}"
     );
 
-    // One byte of argument difference is a different call.
+    // 参数差一个字节就是另一次调用。
     assert_ne!(key, idempotency_key("ses_1", "call_1", "{\"n\":2}"));
-    // Arguments are hashed verbatim, not re-serialised.
+    // 参数按原样参与哈希，不被重新序列化。
     assert_ne!(key, idempotency_key("ses_1", "call_1", "{ \"n\":1}"));
-    // Neither session nor call id may be swapped without changing the key.
+    // 换掉会话或 call id 中任何一个，键都必须改变。
     assert_ne!(key, idempotency_key("ses_2", "call_1", ARGUMENTS));
     assert_ne!(key, idempotency_key("ses_1", "call_2", ARGUMENTS));
 }
 
+/// 每次 checkpoint 记录的调用都带公式算出的键，同一调用从 pending 到 completed 键不变。
 #[tokio::test]
 async fn every_checkpointed_call_carries_the_key_the_formula_gives() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -404,6 +403,7 @@ async fn every_checkpointed_call_carries_the_key_the_formula_gives() {
     );
 }
 
+/// 结果已落地的调用不重跑，checkpoint 与日志已有结果对账为 completed。
 #[tokio::test]
 async fn resume_does_not_replay_a_call_whose_result_already_landed() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -456,6 +456,7 @@ async fn resume_does_not_replay_a_call_whose_result_already_landed() {
     assert_eq!(record.idempotency_key.as_deref(), Some(expected.as_str()));
 }
 
+/// 没落地结果的开放调用重跑恰好一次，沿用崩溃时留在 checkpoint 的键。
 #[tokio::test]
 async fn resume_reruns_a_call_that_never_recorded_a_result_under_the_same_key() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -503,6 +504,7 @@ async fn resume_reruns_a_call_that_never_recorded_a_result_under_the_same_key() 
     );
 }
 
+/// 日志从未批准过的调用不会被 resume 绕过审批，保持未应答。
 #[tokio::test]
 async fn resume_does_not_bypass_an_approval_the_log_never_granted() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -537,6 +539,7 @@ async fn resume_does_not_bypass_an_approval_the_log_never_granted() {
     );
 }
 
+/// 旧 checkpoint 没有键时，resume 补上这次调用本应拥有的键。
 #[tokio::test]
 async fn resume_stamps_a_key_on_a_checkpoint_written_before_keys_existed() {
     let dir = tempfile::tempdir().expect("tempdir");

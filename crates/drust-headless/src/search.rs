@@ -1,11 +1,11 @@
-//! Session search: ASCII case-insensitive substring matching over what a
-//! human actually sees.
+//! 会话搜索：在“人真正看得到的内容”上做 ASCII 大小写不敏感的子串匹配。
 //!
-//! The log is the only fact, so search replays it like every other projection:
-//! read the events, fold them into messages, and scan only message text
-//! (`Part::Text` and `Part::Reasoning`). Tool-call arguments and the session
-//! header are deliberately out of scope, so a hit always points at something
-//! in the transcript rather than at an implementation detail.
+//! 日志是唯一事实，所以搜索和别的投影一样回放日志：读事件、折叠成消息，只扫消息
+//! 文本（`Part::Text` 与 `Part::Reasoning`）。工具调用参数与会话 header 刻意不在
+//! 范围内，因此命中一定指向 transcript 里的内容，而不是实现细节。
+//!
+//! 关键不变量：单个坏日志只会被跳过，不能让整次搜索失败；缺失的 sessions 目录是
+//! 空结果而不是错误；查询前后的空白会被去掉，全空白查询按 BadUsage 处理。
 
 use std::path::Path;
 
@@ -18,60 +18,57 @@ use drust_runtime::drust_session::{fold, read_session, Event, EventKind};
 
 use crate::error::{HeadlessError, Result};
 
-/// Hits returned when the caller does not pass a limit.
+/// 调用方没给 limit 时返回的命中数。
 const DEFAULT_LIMIT: usize = 20;
 
-/// Most hits any caller can ever receive.
+/// 任何调用方能拿到的命中数硬上限，防止一个 UI 请求拖垮内存。
 const MAX_LIMIT: usize = 200;
 
-/// Characters of context kept on each side of a match in a snippet.
+/// 片段里命中处两侧各保留的字符数；按字符而不是字节计算，避免切坏多字节字符。
 const SNIPPET_CONTEXT_CHARS: usize = 40;
 
-/// One message whose text matched the query.
+/// 一条文本命中查询的消息。
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchHit {
-    /// Id of the session the message belongs to.
+    /// 消息所属会话的 id。
     pub session_id: String,
-    /// Session title: recorded, or derived from the first user line.
+    /// 会话标题：已记录的，或从首条用户消息推导的。
     pub title: Option<String>,
-    /// Sequence of the event that recorded the message, or `0` when the
-    /// message was synthesised by the fold (for example a repaired tool
-    /// result, which never appears in the log).
+    /// 记录该消息的事件的 seq；`0` 表示这条消息是折叠时合成的（例如被修复的
+    /// tool result，日志里根本没有它），此时 UI 无法跳到具体行。
     pub seq: u64,
-    /// Role of the matching message, lowercase (for example `user`).
+    /// 命中消息的角色，小写（例如 `user`）。
     pub role: String,
-    /// Readable excerpt around the first match, with `…` on a cut side.
+    /// 第一处命中附近的可读片段，被截断的一侧带 `…`。
     pub snippet: String,
-    /// Number of occurrences inside the message's text parts.
+    /// 该消息所有文本部分里出现的次数。
     pub matches: usize,
 }
 
-/// Every hit for one query, plus the counters a UI needs to page results.
+/// 一次查询的全部命中，外加 UI 分页要用的计数。
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchResults {
-    /// The effective query: the input with surrounding whitespace removed.
+    /// 实际生效的查询：去掉首尾空白后的输入。
     pub query: String,
-    /// Sessions with at least one hit, including sessions past the limit.
+    /// 至少有一条命中的会话数；受 limit 截断后仍按全量统计。
     pub sessions_matched: usize,
-    /// Hits in display order: sessions newest first, messages in log order.
+    /// 按展示顺序排好的命中：会话从新到旧，消息保持日志顺序。
     pub hits: Vec<SearchHit>,
-    /// True when the limit dropped at least one hit.
+    /// 有命中被 limit 丢掉时为 true。
     pub truncated: bool,
 }
 
-/// Search every readable session under the data directory.
+/// 搜索数据目录下所有可读会话。
 ///
-/// A query is an ASCII case-insensitive substring. Sessions are ordered by
-/// `created_at`, newest first; messages keep their transcript order. `limit`
-/// defaults to 20 and is capped at 200, and `truncated` reports whether hits
-/// were dropped. An unreadable session file is skipped so one bad log cannot
-/// break the whole search; a missing `sessions` directory is an empty result,
-/// not an error.
+/// 查询是 ASCII 大小写不敏感的子串；会话按 `created_at` 从新到旧排，消息保持
+/// transcript 顺序。`limit` 默认 20、上限 200，`truncated` 报告是否有命中被丢。
+/// 读不出的会话文件会被跳过，坏日志不会拖垮整次搜索；`sessions` 目录不存在按
+/// 空结果处理。
 ///
 /// # Errors
 ///
-/// Returns [`HeadlessError::BadUsage`] when the trimmed query is empty, and
-/// [`HeadlessError::Io`] when the sessions directory cannot be listed.
+/// 去空白后查询为空返回 [`HeadlessError::BadUsage`]；列目录失败返回
+/// [`HeadlessError::Io`]。
 pub fn search_sessions(
     data_dir: &Path,
     query: &str,
@@ -101,8 +98,7 @@ pub fn search_sessions(
         let Ok(id) = SessionId::parse(stem) else {
             continue;
         };
-        // A log this build cannot read is skipped; one bad file must not hide
-        // every other session.
+        // 这个版本读不懂的日志跳过即可：一个坏文件不该把其它会话全部藏起来。
         let Ok(loaded) = read_session(&dir, id) else {
             continue;
         };
@@ -131,18 +127,17 @@ pub fn search_sessions(
     Ok(assemble(effective, matched, limit))
 }
 
-/// Search one named session under the data directory.
+/// 只搜索指定的一个会话。
 ///
-/// Same matching and snippet rules as [`search_sessions`], but only the
-/// requested session is read. `sessions_matched` is 1 when the session has a
-/// hit and 0 otherwise.
+/// 匹配与片段规则同 [`search_sessions`]，但只读这一个会话；`sessions_matched`
+/// 等价于 0/1。
 ///
 /// # Errors
 ///
-/// Returns [`HeadlessError::BadUsage`] when the trimmed query is empty,
-/// [`HeadlessError::InvalidSessionId`] when the id does not parse,
-/// [`HeadlessError::UnknownSession`] when no log exists for it, and
-/// [`HeadlessError::Session`] when the log exists but cannot be read.
+/// 查询为空返回 [`HeadlessError::BadUsage`]，id 不合法返回
+/// [`HeadlessError::InvalidSessionId`]，没有日志返回
+/// [`HeadlessError::UnknownSession`]，日志存在但读不了返回
+/// [`HeadlessError::Session`]。
 pub fn search_session(
     data_dir: &Path,
     session_id: &str,
@@ -179,15 +174,15 @@ pub fn search_session(
     })
 }
 
-/// Sessions that matched, before the limit is applied.
+/// 截断前的一个命中会话。
 struct SessionHits {
-    /// Creation time, used for the newest-first ordering.
+    /// 创建时间，用于从新到旧排序。
     created_at: i64,
-    /// Hits in transcript order.
+    /// 按 transcript 顺序排列的命中。
     hits: Vec<SearchHit>,
 }
 
-/// Validate the query and return the display form plus the folded needle.
+/// 校验查询，返回展示用原文与折叠后用于匹配的 needle。
 fn prepare_query(query: &str) -> Result<(String, String)> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -195,12 +190,12 @@ fn prepare_query(query: &str) -> Result<(String, String)> {
             "search needs a non-empty query".to_string(),
         ));
     }
-    // ASCII folding preserves byte lengths, so match offsets stay valid
-    // indices in the original text.
+    // ASCII 折叠不改变字节长度，所以在折叠副本里找到的偏移可以原样当作原文的
+    // 下标使用。
     Ok((trimmed.to_string(), trimmed.to_ascii_lowercase()))
 }
 
-/// Apply the default and cap, then cut the hit list.
+/// 应用默认值与上限，再截断命中列表。
 fn assemble(
     effective: String,
     mut sessions: Vec<SessionHits>,
@@ -223,17 +218,15 @@ fn assemble(
     }
 }
 
-/// Resolve the caller's limit against the default and the hard cap.
+/// 把调用方的 limit 收敛到默认值与硬上限之间。
 fn effective_limit(limit: Option<usize>) -> usize {
     limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT)
 }
 
-/// Map a message id to the sequence of the event that first recorded it.
+/// 建立“消息 id → 首次记录它的事件的 seq”映射。
 ///
-/// The fold hands back messages without their sequence, and a UI wants to jump
-/// to the line that produced a hit, so this replays the log once more to
-/// recover the anchor. Messages the fold synthesised have no event and simply
-/// miss from the map.
+/// 折叠结果不带 seq，而 UI 需要跳到产生命中的那一行，所以这里再回放一遍日志取回
+/// 锚点。折叠时合成的消息没有对应事件，自然不在映射里（命中时 seq 记 0）。
 fn message_seqs(events: &[Event]) -> HashMap<String, u64> {
     let mut seqs = HashMap::new();
     for event in events {
@@ -254,7 +247,7 @@ fn message_seqs(events: &[Event]) -> HashMap<String, u64> {
     seqs
 }
 
-/// Collect one hit per message whose text parts contain the needle.
+/// 每条文本里含 needle 的消息产出一条命中。
 fn match_messages(
     session_id: &str,
     title: Option<&str>,
@@ -279,8 +272,7 @@ fn match_messages(
     hits
 }
 
-/// Match one message, returning a snippet around the first hit and the total
-/// occurrence count across its text and reasoning parts.
+/// 匹配单条消息：返回第一处命中附近的片段，以及它所有文本/推理部分里的总命中次数。
 fn match_message(message: &Message, needle: &str) -> Option<(String, usize)> {
     let mut total = 0usize;
     let mut snippet: Option<String> = None;
@@ -288,8 +280,7 @@ fn match_message(message: &Message, needle: &str) -> Option<(String, usize)> {
         let Some(text) = part.text_value() else {
             continue;
         };
-        // ASCII folding preserves byte lengths, so indices found in the
-        // folded copy are char boundaries in the original text.
+        // ASCII 折叠不改变字节长度，折叠副本里的下标在原文字符边界上天然合法。
         let folded = text.to_ascii_lowercase();
         let mut occurrences = folded.match_indices(needle).map(|(offset, _)| offset);
         let Some(first) = occurrences.next() else {
@@ -303,7 +294,7 @@ fn match_message(message: &Message, needle: &str) -> Option<(String, usize)> {
     snippet.map(|snippet| (snippet, total))
 }
 
-/// Build an excerpt around the match, adding `…` on a truncated side.
+/// 构造命中附近的摘录，被截断的一侧加 `…`。
 fn make_snippet(text: &str, match_start: usize, match_len: usize) -> String {
     let match_end = match_start + match_len;
     let (start, cut_before) = context_start(text, match_start);
@@ -319,10 +310,9 @@ fn make_snippet(text: &str, match_start: usize, match_len: usize) -> String {
     snippet
 }
 
-/// Byte offset of the context start before a match, plus whether text was cut.
+/// 命中前上下文起点的字节偏移，以及是否发生了截断。
 ///
-/// Walks backwards by characters, never bytes, so a multi-byte character is
-/// never split.
+/// 按字符而不是按字节往回走，保证不会把多字节字符切一半。
 fn context_start(text: &str, match_start: usize) -> (usize, bool) {
     let before = &text[..match_start];
     let mut indices = before.char_indices().rev();
@@ -336,7 +326,7 @@ fn context_start(text: &str, match_start: usize) -> (usize, bool) {
     (start, indices.next().is_some())
 }
 
-/// Byte offset of the context end after a match, plus whether text was cut.
+/// 命中后上下文终点的字节偏移，以及是否发生了截断；同样按字符前进。
 fn context_end(text: &str, match_end: usize) -> (usize, bool) {
     let after = &text[match_end..];
     match after.char_indices().nth(SNIPPET_CONTEXT_CHARS) {
@@ -347,9 +337,11 @@ fn context_end(text: &str, match_end: usize) -> (usize, bool) {
 
 #[cfg(test)]
 mod tests {
+    // 片段截取的纯函数测试：上下文宽度、省略号、多字节字符边界。
     use super::{context_end, context_start, make_snippet};
 
     #[test]
+    /// 命中的两侧都有足够上下文时，片段保留全文且不加省略号。
     fn snippets_keep_context_on_both_sides() {
         let text = "abcdefghij";
         assert_eq!(make_snippet(text, 3, 2), "abcdefghij");
@@ -358,6 +350,7 @@ mod tests {
     }
 
     #[test]
+    /// 一侧被截断时补 `…`，且总长度恰好是 40+命中长度+40 再加两个省略号。
     fn truncated_sides_get_an_ellipsis() {
         let text = "a".repeat(100);
         let snippet = make_snippet(&text, 50, 2);
@@ -367,12 +360,12 @@ mod tests {
     }
 
     #[test]
+    /// 上下文按字符推进；中文文本里切出来必须是合法字符边界。
     fn context_walks_characters_not_bytes() {
         let text = "日志内容".repeat(20);
         let (start, cut) = context_start(&text, text.len());
         assert!(cut);
-        // A byte slice here would not be a char boundary; the char walk keeps
-        // it one.
+        // 这里用字节切片会切穿字符；按字符推进才能落在合法边界上。
         assert!(text.is_char_boundary(start));
         assert_eq!(text[start..].chars().count(), 40);
         let (end, cut) = context_end(&text, 0);

@@ -1,3 +1,9 @@
+/** 桌面端根组件：唯一同时持有 bridge、全局状态与各面板开关的地方。
+ * 职责：启动时读设置/会话并订阅 IPC 事件，把 turn 事件交给 store reducer，
+ * 再按状态组合 Sidebar / transcript / Inspector / 各种弹窗。
+ * 关键约束：业务规则都在 Rust 与投影里，这里只做装配；会话打开统一走 openSession，
+ * 子组件需要跨面板动作时通过 DOM CustomEvent（dr:open-session / dr:toast）回传，不层层传参。
+ */
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { createBridge } from "./bridge";
 import { estimateTokens, initialState, reduce } from "./store";
@@ -34,6 +40,7 @@ const THEME_KEY = "dr.theme";
 const COLLAPSE_KEY = "dr.collapsed";
 const INSPECTOR_KEY = "dr.inspector";
 
+/** 读 localStorage 中的界面偏好；存储被禁用（file://）时回退到默认值。 */
 function readFlag(key: string, fallback: string): string {
   try {
     const value = localStorage.getItem(key);
@@ -43,14 +50,16 @@ function readFlag(key: string, fallback: string): string {
   }
 }
 
+/** 写界面偏好；写入失败静默忽略，不影响交互。 */
 function writeFlag(key: string, value: string): void {
   try {
     localStorage.setItem(key, value);
   } catch {
-    /* file:// may refuse storage; the UI still works without persistence */
+    /* file:// 下可能拒绝存储；持久化失败不影响界面继续工作。 */
   }
 }
 
+/** 把任意抛出物收敛成可展示的一句话，避免把 [object Object] 显示给用户。 */
 function messageOf(err: unknown): string {
   if (!err) return "未知错误";
   if (typeof err === "string") return err;
@@ -62,17 +71,20 @@ function messageOf(err: unknown): string {
   }
 }
 
+/** token 数的紧凑展示：1000 以上折算成 k，保留一位小数。 */
 function formatTokens(count: number): string {
   const n = Number(count) || 0;
   if (n < 1000) return String(n);
   return (n / 1000).toFixed(1).replace(/\.0$/, "") + "k";
 }
 
+/** 右下角临时提示。 */
 interface ToastState {
   message: string;
   tone: "info" | "warn" | "error";
 }
 
+/** 删除等破坏性操作前的确认弹窗状态；onConfirm 为 null 表示没有待执行动作。 */
 interface ConfirmState {
   open: boolean;
   title: string;
@@ -81,9 +93,15 @@ interface ConfirmState {
   onConfirm: (() => void) | null;
 }
 
+/**
+ * 应用根组件。
+ * 副作用：启动桥接与 IPC 订阅、写 localStorage 界面偏好、注册键盘快捷键。
+ */
 export default function App() {
+  /* bridge 只建一次：mock/tauri 的选择在启动时定死，避免重渲染时切换实现。 */
   const bridge = useMemo(() => createBridge(), []);
   const [state, dispatch] = useReducer(reduce, undefined, initialState);
+  /* 异步回调里需要读最新状态，但 useCallback 捕获的闭包会过期，所以留一份 ref。 */
   const stateRef = useRef(state);
   stateRef.current = state;
 
@@ -105,6 +123,7 @@ export default function App() {
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  /* stickRef：用户是否贴在底部。为真时新内容到达才自动滚到底。 */
   const stickRef = useRef(true);
   const toastTimerRef = useRef<number>(0);
   const searchTimerRef = useRef<number>(0);
@@ -115,12 +134,14 @@ export default function App() {
 
   const showToast = useCallback((message: string, tone: "info" | "warn" | "error" = "info") => {
     setToast({ message, tone });
+    /* 重新计时：连续提示时后一条应覆盖前一条的剩余时间。 */
     window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2200);
   }, []);
 
-  /* ------------------------------------------------------------ theme -- */
+  /* ------------------------------------------------------------ 主题 -- */
 
+  /** 浅色主题通过移除 body 上的 data-ds-dark-theme 生效，同时持久化选择。 */
   const applyTheme = useCallback((nextDark: boolean) => {
     if (nextDark) document.body.setAttribute("data-ds-dark-theme", "");
     else document.body.removeAttribute("data-ds-dark-theme");
@@ -128,8 +149,9 @@ export default function App() {
     writeFlag(THEME_KEY, nextDark ? "dark" : "light");
   }, []);
 
-  /* ------------------------------------------------------ window chrome -- */
+  /* ------------------------------------------------------ 窗口装饰 -- */
 
+  /** 同步最大化状态；只用于自绘按钮的图标与 CSS 变量。 */
   const syncMaximized = useCallback(() => {
     bridge
       .windowIsMaximized()
@@ -142,17 +164,23 @@ export default function App() {
 
   const toggleMaximize = useCallback(() => {
     bridge.windowControl("toggle-maximize").catch(() => {});
+    /* 窗口动画结束后再查状态，否则读到的还是旧值。 */
     window.setTimeout(syncMaximized, 60);
   }, [bridge, syncMaximized]);
 
-  /* ------------------------------------------------------------- scroll -- */
+  /* ------------------------------------------------------------- 滚动 -- */
 
+  /** 强制回到底部，并重新进入“跟随”模式。 */
   const scrollToBottom = useCallback(() => {
     stickRef.current = true;
     const box = scrollRef.current;
     if (box) box.scrollTop = box.scrollHeight;
   }, []);
 
+  /**
+   * 自动滚动：只有用户本来贴在底部（<120px）时才跟随，否则保留阅读位置。
+   * force 用于打开会话/发送消息这类明确希望回到底部的场景。
+   */
   const scrollIfStuck = useCallback((force: boolean) => {
     const box = scrollRef.current;
     if (!box) return;
@@ -163,10 +191,12 @@ export default function App() {
     }
   }, []);
 
+  /* 内容增长时尝试跟随；依赖 blocks/run 的引用变化。 */
   useEffect(() => {
     scrollIfStuck(false);
   }, [state.blocks, state.run, scrollIfStuck]);
 
+  /* 滚动监听只更新 stick 标记，不直接滚动，避免和内容变化互相触发。 */
   useEffect(() => {
     const box = scrollRef.current;
     if (!box) return;
@@ -178,8 +208,12 @@ export default function App() {
     return () => box.removeEventListener("scroll", onScroll);
   }, []);
 
-  /* --------------------------------------------------------------- data -- */
+  /* --------------------------------------------------------------- 数据 -- */
 
+  /**
+   * 载入并打开一个会话；silent 用于启动流程，不弹“会话不存在”的提示。
+   * @returns 载入结果，失败为 null
+   */
   const openSession = useCallback(
     (sessionId: string | null, opts?: { silent?: boolean }) => {
       if (!sessionId) return Promise.resolve<SessionLoad | null>(null);
@@ -202,6 +236,7 @@ export default function App() {
     [bridge, scrollToBottom, showToast],
   );
 
+  /** 新建草稿会话；本轮运行中不允许新建，避免 turn 归属错乱。 */
   const newSession = useCallback(() => {
     if (stateRef.current.run) {
       showToast("本轮还在运行，先停止再新建会话", "warn");
@@ -221,6 +256,10 @@ export default function App() {
       });
   }, [bridge, scrollToBottom, showToast]);
 
+  /**
+   * 刷新会话列表；adoptId 或当前会话仍在时，用列表里的标题/目录补齐本地引用。
+   * 失败只忽略：刷新失败绝不能打断正在进行的对话。
+   */
   const refreshSessions = useCallback((adoptId?: string) => {
     return bridge
       .sessionList()
@@ -232,11 +271,11 @@ export default function App() {
         if (match) dispatch({ type: "session/adopt", sessionId: match.id, title: match.title, cwd: match.cwd });
       })
       .catch(() => {
-        /* a refresh failure must never break the conversation */
+        /* 刷新失败绝不能打断正在进行的对话。 */
       });
   }, [bridge]);
 
-  /* ------------------------------------------------------------- search -- */
+  /* ------------------------------------------------------------- 搜索 -- */
 
   const clearSearch = useCallback(() => {
     window.clearTimeout(searchTimerRef.current);
@@ -261,6 +300,7 @@ export default function App() {
     (raw: string) => {
       const text = raw.trim();
       dispatch({ type: "search/query", query: raw });
+      /* 输入即搜会打满 IPC，250ms 防抖；空串立刻清结果。 */
       window.clearTimeout(searchTimerRef.current);
       if (!text) {
         dispatch({ type: "search/query", query: "" });
@@ -285,8 +325,7 @@ export default function App() {
     return () => window.removeEventListener("dr:open-session", onOpenSession);
   }, [clearSearch, openSession]);
 
-  /* Copy-to-clipboard feedback arrives as a DOM CustomEvent so transcript
-   * components do not need a toast prop threaded through every block. */
+  /* 复制成功的提示走 DOM CustomEvent，transcript 组件因此不必层层透传 toast 回调。 */
   useEffect(() => {
     const onToast = (event: Event) => {
       const detail = (event as CustomEvent<{ message?: string; tone?: string }>).detail;
@@ -298,14 +337,16 @@ export default function App() {
     return () => window.removeEventListener("dr:toast", onToast);
   }, [showToast]);
 
-  /* ----------------------------------------------------------- approval -- */
+  /* ----------------------------------------------------------- 审批 -- */
 
+  /** 从队列取下一个审批请求显示；队列为空则收起弹窗。 */
   const showNextApproval = useCallback(() => {
     const next = approvalQueueRef.current.length ? approvalQueueRef.current.shift()! : null;
     approvalRef.current = next;
     setApproval(next);
   }, []);
 
+  /** Rust 可能连续广播多个审批；当前弹窗未决时先排队，保证一次只显示一个。 */
   const handleApprovalRequest = useCallback(
     (payload: ApprovalRequestPayload) => {
       if (!payload || !payload.approvalId) return;
@@ -315,6 +356,7 @@ export default function App() {
     [showNextApproval],
   );
 
+  /** 回传审批决定；found=false 表示该请求已超时，按拒绝处理并提示。 */
   const resolveApproval = useCallback(
     (allowed: boolean) => {
       const request = approvalRef.current;
@@ -333,7 +375,7 @@ export default function App() {
     [bridge, showNextApproval, showToast],
   );
 
-  /* ----------------------------------------------------------- question -- */
+  /* ----------------------------------------------------------- 提问 -- */
 
   const handleQuestionAsked = useCallback((payload: QuestionAsked) => {
     if (!payload || !payload.questionId) return;
@@ -362,8 +404,9 @@ export default function App() {
     [bridge, showToast],
   );
 
-  /* ------------------------------------------------------------ actions -- */
+  /* ------------------------------------------------------------ 动作 -- */
 
+  /** 删除会话前先弹确认；删的是当前会话时新建一个草稿会话再刷新列表。 */
   const confirmDelete = useCallback((sessionId: string, title: string | null) => {
     setConfirm({
       open: true,
@@ -384,6 +427,7 @@ export default function App() {
     });
   }, [bridge, newSession, refreshSessions, showToast]);
 
+  /** 提交重命名；成功后同步本地标题与列表。 */
   const commitRename = useCallback(
     (sessionId: string, title: string) => {
       const clean = String(title || "").trim();
@@ -405,6 +449,7 @@ export default function App() {
     [bridge, refreshSessions, showToast],
   );
 
+  /* 草稿会话在首轮提交后由 Rust 返回真实 id；这里把本地引用改成真实会话。 */
   const adoptRunResult = useCallback((result: { sessionId?: string } | null) => {
     if (!result || !result.sessionId) return;
     const current = stateRef.current.session;
@@ -414,6 +459,7 @@ export default function App() {
     }
   }, []);
 
+  /** 首轮结束后投影（待办/任务）才落盘，稍等再拉一次 sessionLoad 只更新 projections。 */
   const refreshProjections = useCallback((sessionId: string) => {
     const id = sessionId;
     window.setTimeout(() => {
@@ -431,6 +477,7 @@ export default function App() {
     }, 200);
   }, [bridge]);
 
+  /** 流式事件入口：先交给 reducer，再做会话列表刷新、自动滚动等界面副作用。 */
   const handleTurnEvent = useCallback(
     (event: TurnEvent) => {
       if (!event || typeof event.type !== "string") return;
@@ -441,6 +488,10 @@ export default function App() {
     [refreshSessions, scrollToBottom],
   );
 
+  /**
+   * 发送当前输入。
+   * 无会话时先建草稿再递归调用一次；草稿 id 不传给 Rust（sessionId=null），由 Rust 创建日志。
+   */
   const send = useCallback(() => {
     const current = stateRef.current;
     if (current.run) return;
@@ -460,13 +511,13 @@ export default function App() {
       return;
     }
 
-    /* A draft (or no session at all) is not a real session id: let Rust create
-     * the log and adopt the id it returns. */
+    /* 草稿 id 不是真实会话 id：传 null 让 Rust 创建日志，再用返回值 adopt 真实 id。 */
     const sessionId = current.session && !current.session.draft ? current.session.id : null;
     setInput("");
     dispatch({ type: "run/start", prompt });
     scrollToBottom();
 
+    /* settled 防止“命令失败但流式事件已经收尾”时再写一次 run/fail。 */
     let settled = false;
     bridge
       .turnSubmit({ sessionId, prompt, onEvent: handleTurnEvent })
@@ -483,12 +534,14 @@ export default function App() {
       });
   }, [adoptRunResult, bridge, handleTurnEvent, input, newSession, refreshProjections, refreshSessions, scrollToBottom, showToast]);
 
+  /** 请求中止当前轮；run/finished 事件仍会正常收尾。 */
   const abortTurn = useCallback(() => {
     if (!stateRef.current.run) return;
     dispatch({ type: "run/aborting" });
     bridge.turnAbort().catch((err: unknown) => showToast("停止失败：" + messageOf(err), "error"));
   }, [bridge, showToast]);
 
+  /* 检查和侧栏开关写 localStorage，窄屏下由 CSS 决定不显示。 */
   const toggleInspector = useCallback((force?: boolean) => {
     setInspectorOpen((current) => {
       const next = typeof force === "boolean" ? force : !current;
@@ -584,8 +637,9 @@ export default function App() {
     [bridge, refreshSessions, showToast],
   );
 
-  /* ----------------------------------------------------------- shortcuts -- */
+  /* ----------------------------------------------------------- 快捷键 -- */
 
+  /* 全局键盘：Ctrl/Cmd+K 新会话、+B 侧栏、+J 检查器；Esc 按优先级逐层关闭/中止。 */
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const mod = event.metaKey || event.ctrlKey;
@@ -608,6 +662,7 @@ export default function App() {
         }
       }
       if (event.key !== "Escape") return;
+      /* 有弹窗时 Esc 交给弹窗自己处理，不在这里中止 turn。 */
       if (settingsOpen || confirm.open || approval || question) return;
       if (stateRef.current.renaming) {
         event.preventDefault();
@@ -630,8 +685,9 @@ export default function App() {
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [abortTurn, approval, clearSearch, confirm.open, newSession, question, settingsOpen, toggleInspector, toggleSidebar]);
 
-  /* --------------------------------------------------------------- boot -- */
+  /* --------------------------------------------------------------- 启动 -- */
 
+  /* 启动只跑一次：订阅审批/提问、读设置与会话列表、打开最近会话（没有则开草稿）。 */
   useEffect(() => {
     if (bootedRef.current) return;
     bootedRef.current = true;
@@ -641,6 +697,7 @@ export default function App() {
     if (readFlag(COLLAPSE_KEY, "0") === "1") dispatch({ type: "ui/collapsed", collapsed: true });
     setInspectorOpen(readFlag(INSPECTOR_KEY, "1") !== "0");
 
+    /* 最大化状态随窗口尺寸变化，用防抖避免拖动时频繁 IPC。 */
     let resizeTimer = 0;
     const onResize = () => {
       window.clearTimeout(resizeTimer);
@@ -691,6 +748,7 @@ export default function App() {
     };
     void boot();
 
+    /* 卸载时取消事件订阅与 resize 监听，防止 StrictMode 双挂载后重复弹审批。 */
     return () => {
       disposed = true;
       window.clearTimeout(resizeTimer);
@@ -701,8 +759,9 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  /* --------------------------------------------------------------- view -- */
+  /* --------------------------------------------------------------- 视图派生 -- */
 
+  /* 状态栏/检查器用的汇总值都由 blocks 现算，不额外存一份统计状态。 */
   const running = !!state.run;
   const blocks = state.blocks;
   const idle = !running && blocks.length === 0;
@@ -729,6 +788,7 @@ export default function App() {
   const runningTools: ToolState[] = state.run
     ? state.run.toolOrder.map((id) => state.run!.tools[id]).filter((tool): tool is ToolState => !!tool && tool.status === "running")
     : [];
+  /* 最近若干次工具调用：从尾部倒查，给检查器做活动列表。 */
   const recentTools: ToolState[] = [];
   for (let index = blocks.length - 1; index >= 0 && recentTools.length < 4; index -= 1) {
     const block = blocks[index]!;
@@ -738,10 +798,12 @@ export default function App() {
       if (tool.status !== "running") recentTools.push(tool);
     }
   }
+  /* 待办投影只读；缺失或类型不对时按 0 处理。 */
   const todosProjection = state.projections.todos as { total?: number; completed?: number } | undefined;
   const todosTotal = typeof todosProjection?.total === "number" ? todosProjection.total : 0;
   const todosDone = typeof todosProjection?.completed === "number" ? todosProjection.completed : 0;
 
+  /* 输入框下方提示：运行中显示本轮已流出的近似 token，空闲时显示输入估算或上轮用量。 */
   const tokenParts: string[] = [];
   if (running && state.run) {
     let streamed = 0;

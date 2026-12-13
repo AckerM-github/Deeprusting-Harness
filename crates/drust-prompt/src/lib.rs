@@ -1,13 +1,9 @@
-//! 可装配的系统提示：把「系统提示」从单个字符串拆成按序拼接的段落。
+//! 可装配的系统提示：把「系统提示」拆成按 `priority` 升序拼接的段落。
 //!
-//! 调用方用 [`PromptBuilder`] 逐段登记内容，[`PromptBuilder::render`] 按
-//! `priority` 升序把它们拼成 Markdown。项目指令由
-//! [`PromptBuilder::instruction_file`] / [`PromptBuilder::discover_instructions`]
-//! 从 `AGENTS.md` 读取。系统提示必须逐字节稳定才能命中 provider 的前缀缓存，
-//! 因此工作目录、本地时间这类易变内容不再进入系统提示：它们由
-//! [`render_runtime_context`] 单独渲染，[`time_context`] 仅为兼容既有调用方
-//! 保留。本 crate 不做 provider、工具或会话相关的决策，只负责「把提示装配成
-//! 文本」。
+//! 项目指令由 [`PromptBuilder::instruction_file`] / [`PromptBuilder::discover_instructions`]
+//! 从 `AGENTS.md` 读取。系统提示必须逐字节稳定才能命中 provider 的前缀缓存，所以
+//! 工作目录、本地时间等易变内容改由 [`render_runtime_context`] 单独渲染（[`time_context`]
+//! 仅为兼容保留）。本 crate 不做 provider/工具/会话决策，只负责把提示装配成文本。
 
 mod chrono_free;
 #[cfg(test)]
@@ -258,17 +254,12 @@ pub fn time_context(now_ms: i64, tz_offset_minutes: i32) -> String {
     format!("现在是 {now}")
 }
 
-/// 渲染「易变运行时上下文」，固定格式（英文标签，值原样）：
+/// 渲染「易变运行时上下文」，固定为三行起步的纯文本格式（英文标签，值原样）：
+/// 第一行 `Current working directory: <cwd>`，第二行
+/// `Local time: <年-月-日 时:分> (<中文星期>)`，之后每条额外说明占一行、以 `- ` 开头。
 ///
-/// ```text
-/// Current working directory: D:\Code\deeprusting
-/// Local time: 2026-12-13 16:25 (周六)
-/// - 额外说明一
-/// - 额外说明二
-/// ```
-///
-/// `extra` 中每条非空说明占一行，空白条目跳过；没有额外说明时不输出 `-` 行。
-/// 本函数不读取任何全局状态，相同输入产生逐字节相同的结果。
+/// `extra` 中空白条目跳过；没有额外说明时不输出 `-` 行。本函数不读取任何全局
+/// 状态，相同输入产生逐字节相同的结果。
 #[must_use]
 pub fn render_runtime_context(ctx: &RuntimeContext<'_>) -> String {
     let mut lines: Vec<String> = Vec::with_capacity(2 + ctx.extra.len());

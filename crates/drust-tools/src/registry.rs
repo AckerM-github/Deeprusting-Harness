@@ -1,4 +1,7 @@
-//! The set of tools one session can call.
+//! 一个会话可调用的工具集合。
+//!
+//! 用 `BTreeMap` 按名字索引：遍历顺序与注册顺序无关，保证工具清单、并发批次顺序确定。
+//! 这里只管注册、查找与分发；审批、veto、日志仍由 turn 循环决定。
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -8,7 +11,7 @@ use serde_json::Value;
 use crate::error::{Result, ToolError};
 use crate::tool::{valid_tool_name, Tool, ToolContext, ToolOutcome, ToolSpecView};
 
-/// A name-to-tool table with no ordering surprises.
+/// 名字到工具的映射表，遍历顺序按名字排序、可复现。
 #[derive(Default, Clone)]
 pub struct Registry {
     tools: BTreeMap<String, Arc<dyn Tool>>,
@@ -23,12 +26,16 @@ impl std::fmt::Debug for Registry {
 }
 
 impl Registry {
-    /// An empty registry.
+    /// 新建空表。
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Add a tool. Duplicate names are a programming error.
+    /// 注册一个工具。
+    ///
+    /// # Errors
+    ///
+    /// 名字不满足 `valid_tool_name` 返回 `InvalidArgs`；重名返回 `Duplicate`。
     pub fn register(&mut self, tool: Arc<dyn Tool>) -> Result<()> {
         let name = tool.name().to_string();
         if !valid_tool_name(&name) {
@@ -41,7 +48,7 @@ impl Registry {
         Ok(())
     }
 
-    /// Add several tools.
+    /// 批量注册；任一失败即整体返回错误（此前已注册的项不会回滚）。
     pub fn register_all(&mut self, tools: impl IntoIterator<Item = Arc<dyn Tool>>) -> Result<()> {
         for tool in tools {
             self.register(tool)?;
@@ -49,27 +56,27 @@ impl Registry {
         Ok(())
     }
 
-    /// Look one up.
+    /// 按名字取工具；共享 `Arc`，调用方无需持有所有权。
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
         self.tools.get(name).cloned()
     }
 
-    /// Registered names, sorted.
+    /// 已注册的名字，按字典序排列。
     pub fn names(&self) -> Vec<&str> {
         self.tools.keys().map(String::as_str).collect()
     }
 
-    /// Whether anything is registered.
+    /// 表是否为空。
     pub fn is_empty(&self) -> bool {
         self.tools.is_empty()
     }
 
-    /// Number of tools.
+    /// 工具数量。
     pub fn len(&self) -> usize {
         self.tools.len()
     }
 
-    /// Specs for every tool, sorted by name.
+    /// 所有工具的规格，按名字排序；用于拼系统提示与 provider 请求。
     pub fn specs(&self) -> Vec<ToolSpecView> {
         self.tools
             .values()
@@ -81,7 +88,7 @@ impl Registry {
             .collect()
     }
 
-    /// Whether a call may overlap other calls.
+    /// 名为 `name` 的调用能否与其他调用重叠；未注册的工具视为不安全（返回 false）。
     pub fn parallel_safe(&self, name: &str) -> bool {
         self.tools
             .get(name)
@@ -89,7 +96,7 @@ impl Registry {
             .unwrap_or(false)
     }
 
-    /// Whether a human must approve this specific call.
+    /// 本次带 `args` 的调用是否必须人工审批；未注册的工具返回 false（稍后会在 call 时报 Unknown）。
     pub fn requires_approval(&self, name: &str, args: &Value) -> bool {
         self.tools
             .get(name)
@@ -97,7 +104,7 @@ impl Registry {
             .unwrap_or(false)
     }
 
-    /// Whether this tool only asks the user a question.
+    /// 该工具是否只是向用户提问（由 loop 代为处理，不真正执行）。
     pub fn asks_user(&self, name: &str) -> bool {
         self.tools
             .get(name)
@@ -105,7 +112,11 @@ impl Registry {
             .unwrap_or(false)
     }
 
-    /// Run one call.
+    /// 分发一次调用。
+    ///
+    /// # Errors
+    ///
+    /// 工具未注册时返回 `ToolError::Unknown`；其余错误由工具自身返回。
     pub async fn call(&self, name: &str, args: Value, ctx: &ToolContext) -> Result<ToolOutcome> {
         let tool = self
             .get(name)
@@ -119,6 +130,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    // 测试替身：回显 text 参数，并发安全性可配置。
     struct Echo {
         name: &'static str,
         parallel: bool,
@@ -147,6 +159,7 @@ mod tests {
         }
     }
 
+    // 注册、调用、规格导出与并发安全标记应保持一致。
     #[tokio::test]
     async fn registers_and_calls() {
         let mut registry = Registry::new();
@@ -167,6 +180,7 @@ mod tests {
         assert_eq!(registry.specs()[0].name, "echo");
     }
 
+    // 重名与非法名字必须在注册阶段被拒，而不是拖到调用时。
     #[test]
     fn duplicates_and_bad_names_are_rejected() {
         let mut registry = Registry::new();
@@ -188,6 +202,7 @@ mod tests {
         assert!(matches!(bad, Err(ToolError::InvalidArgs(_))));
     }
 
+    // 未注册的名字调用返回 Unknown，而不是 panic 或静默成功。
     #[tokio::test]
     async fn unknown_tool_is_an_error() {
         let registry = Registry::new();

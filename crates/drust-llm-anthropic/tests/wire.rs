@@ -1,4 +1,6 @@
-//! End-to-end wire tests for the Anthropic adapter against a local fake server.
+//! Anthropic 适配层的端到端线上测试：对本地假服务器发起真实 HTTP 请求。
+//!
+//! 覆盖两件事：非 2xx 转成带状态码的错误，以及流式回复被装配并映射回原生类型。
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -11,13 +13,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Mutex};
 
-/// A one-shot HTTP server that answers a single request with a canned body.
+/// 一次性 HTTP 服务器：对单个请求返回固定响应体。
 struct FakeServer {
     address: SocketAddr,
     requests: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeServer {
+    /// 绑定随机端口并开始监听；只接受并回答一个请求。
     async fn start(status_line: &'static str, content_type: &'static str, body: String) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
@@ -39,16 +42,18 @@ impl FakeServer {
         Self { address, requests }
     }
 
+    /// 本地假服务器的 base URL。
     fn base_url(&self) -> String {
         format!("http://{}", self.address)
     }
 
+    /// 已收到请求的原始文本（测试断言路径与请求头）。
     async fn requests(&self) -> Vec<String> {
         self.requests.lock().await.clone()
     }
 }
 
-/// Read one complete HTTP request (headers plus the declared body).
+/// 读完一个完整 HTTP 请求（请求头加上声明的请求体）。
 async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -113,6 +118,7 @@ async fn collect(mut rx: mpsc::Receiver<LlmEvent>) -> Vec<LlmEvent> {
     events
 }
 
+// 400 响应转成带状态码与响应体的 LlmError::Status，请求仍按 Anthropic 协议发出。
 #[tokio::test]
 async fn a_400_response_becomes_a_status_error() {
     let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"bad"}}"#;
@@ -143,6 +149,7 @@ async fn a_400_response_becomes_a_status_error() {
     assert!(request.contains("\"model\":\"claude-test\""));
 }
 
+// 流式回复被装配成 ModelReply：文本、tool_use、usage、stop_reason 都对。
 #[tokio::test]
 async fn a_streaming_reply_is_assembled_and_mapped() {
     let body = concat!(

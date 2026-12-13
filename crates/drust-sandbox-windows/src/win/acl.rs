@@ -1,4 +1,6 @@
-//! DACL editing that keeps the existing access control entries intact.
+//! DACL 编辑：在不破坏既有 ACE 的前提下增删条目。
+//!
+//! 所有由 `LocalAlloc` 出来的内存都显式 `LocalFree`，不能交给 Rust 的 Drop。
 
 use std::path::Path;
 
@@ -16,7 +18,7 @@ use crate::win::util::wide_path;
 
 use drust_sandbox::SandboxError;
 
-/// Build one explicit ACE for `sid`.
+/// 为 `sid` 构造一条显式 ACE。
 pub(crate) fn explicit_access(
     sid: &Sid,
     mode: ACCESS_MODE,
@@ -37,10 +39,14 @@ pub(crate) fn explicit_access(
     }
 }
 
-/// Add (or, with `REVOKE_ACCESS`, remove) one ACE for `sid` on `path`.
+/// 在 `path` 上为 `sid` 添加（或按 `REVOKE_ACCESS` 移除）一条 ACE。
 ///
-/// The existing DACL is passed back into `SetEntriesInAclW`, so unrelated
-/// entries are preserved; the new ACE inherits to child containers and objects.
+/// 旧 DACL 会回传给 `SetEntriesInAclW`，因此无关条目被保留；新增的 ACE 继承到
+/// 子容器与子对象。
+///
+/// # Errors
+///
+/// 读取或设置安全信息失败时返回 [`SandboxError::Io`]。
 pub(crate) fn set_dir_ace(
     path: &Path,
     sid: &Sid,
@@ -70,6 +76,7 @@ pub(crate) fn set_dir_ace(
         )));
     }
 
+    // 只有授予才需要继承位；撤销单条 ACE 时不应改变继承设置。
     let inheritance = if mode == GRANT_ACCESS {
         SUB_CONTAINERS_AND_OBJECTS_INHERIT
     } else {
@@ -101,6 +108,8 @@ pub(crate) fn set_dir_ace(
         )
     };
 
+    // SetEntriesInAclW 分配的新 DACL 与安全描述符都由我们负责释放；
+    // SetNamedSecurityInfoW 只复制内容，不接管内存。
     unsafe {
         LocalFree(new_dacl as HLOCAL);
         LocalFree(descriptor as HLOCAL);

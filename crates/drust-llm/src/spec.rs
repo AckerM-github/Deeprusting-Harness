@@ -1,10 +1,9 @@
-//! Provider selection: a declarative spec and a kind-to-factory registry.
+//! provider 选择：声明式 spec 与 kind→factory 注册表。
 //!
-//! The spec is the configuration boundary: it says which provider to talk to
-//! and carries the credentials, but nothing in it knows how any vendor's wire
-//! format looks. A [ProviderFactory] registered under a kind turns the spec
-//! into a concrete [crate::LlmProvider], and a [ProviderRegistry] maps kinds to
-//! factories so callers can switch provider with configuration only.
+//! spec 是配置边界：它说明要找哪个 provider 并携带凭据，但不了解任何厂商的
+//! 线上格式。注册在某个 kind 下的 [ProviderFactory] 把 spec 变成具体的
+//! [crate::LlmProvider]，[ProviderRegistry] 把 kind 映射到 factory，调用方因此
+//! 只靠配置就能切换 provider。
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -15,32 +14,30 @@ use serde::{Deserialize, Serialize};
 use crate::error::LlmError;
 use crate::provider::LlmProvider;
 
-/// Which provider to build and how to reach it.
+/// 要构建哪个 provider、如何连到它。
 ///
-/// Construct one with [ProviderSpec::new] and the with_* helpers; it is also
-/// the serialised form used by configuration files. The api key is
-/// deliberately hidden from [fmt::Debug] so a spec can be logged.
+/// 用 [ProviderSpec::new] 与各 `with_*` 辅助方法构造；它同时是配置文件里的
+/// 序列化形式。api key 刻意从 [fmt::Debug] 中隐藏，使 spec 可以安全地打日志。
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderSpec {
-    /// Registry kind, e.g. deepseek, anthropic, or openai.
+    /// 注册表 kind，例如 deepseek、anthropic 或 openai。
     pub kind: String,
-    /// Model id sent to the provider.
+    /// 发给 provider 的模型 ID。
     pub model: String,
-    /// Endpoint override; each kind has its own default.
+    /// 端点覆盖值；每种 kind 都有自己的默认端点。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
-    /// Credential; each factory falls back to its own environment variable.
+    /// 凭据；各 factory 会回退到自己的环境变量。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
-    /// Vendor-specific extras the factory may read; unknown keys are ignored
-    /// by factories that do not use them.
+    /// 厂商私有扩展项，由 factory 自行读取；不使用它们的 factory 会忽略未知键。
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub options: serde_json::Map<String, serde_json::Value>,
 }
 
 impl ProviderSpec {
-    /// A spec for kind and model with no endpoint or credential yet.
+    /// 构造只含 kind 与 model、尚无端点与凭据的 spec。
     pub fn new(kind: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
             kind: kind.into(),
@@ -51,25 +48,25 @@ impl ProviderSpec {
         }
     }
 
-    /// Override the endpoint.
+    /// 覆盖端点。
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = Some(base_url.into());
         self
     }
 
-    /// Set the credential.
+    /// 设置凭据。
     pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
         self.api_key = Some(api_key.into());
         self
     }
 
-    /// Add a vendor-specific option.
+    /// 添加一个厂商私有选项。
     pub fn with_option(mut self, name: impl Into<String>, value: serde_json::Value) -> Self {
         self.options.insert(name.into(), value);
         self
     }
 
-    /// Whether the spec names kind (trimmed comparison).
+    /// spec 的 kind 是否等于给定值（比较前 trim）。
     pub fn is_kind(&self, kind: &str) -> bool {
         self.kind.trim() == kind
     }
@@ -77,6 +74,8 @@ impl ProviderSpec {
 
 impl fmt::Debug for ProviderSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // 手动实现 Debug 的唯一目的：api_key 只打印 `<hidden>`，其余字段
+        // 保持可诊断；options 只打印键名，避免把厂商私有数据写进日志。
         f.debug_struct("ProviderSpec")
             .field("kind", &self.kind)
             .field("model", &self.model)
@@ -87,75 +86,88 @@ impl fmt::Debug for ProviderSpec {
     }
 }
 
-/// Builds one kind of provider from a [ProviderSpec].
+/// 从 [ProviderSpec] 构建某一种 provider。
 pub trait ProviderFactory: Send + Sync {
-    /// Registry key and the provider name used in logs.
+    /// 注册表键，同时也是日志里的 provider 名。
     fn kind(&self) -> &'static str;
 
-    /// Endpoint used when the spec does not override it.
+    /// spec 未覆盖端点时使用的默认端点。
     fn default_base_url(&self) -> Option<&'static str> {
         None
     }
 
-    /// Build the provider.
+    /// 构建 provider。
+    ///
+    /// # Errors
+    ///
+    /// 凭据缺失、端点非法或厂商配置不完整时返回 [LlmError]。
     fn build(&self, spec: &ProviderSpec) -> Result<Arc<dyn LlmProvider>, LlmError>;
 }
 
-/// Kind-to-factory table.
+/// kind→factory 映射表。
 ///
-/// Registration order does not matter: [Self::kinds] is sorted, which also
-/// makes the known-kinds list in [LlmError::UnknownProvider] stable.
+/// 注册顺序无关紧要：[Self::kinds] 返回排序后的结果，[LlmError::UnknownProvider]
+/// 里的已知 kind 列表因此也是稳定的。
 #[derive(Default)]
 pub struct ProviderRegistry {
     factories: BTreeMap<&'static str, Arc<dyn ProviderFactory>>,
 }
 
 impl ProviderRegistry {
-    /// An empty registry.
+    /// 空的注册表。
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Register a factory, replacing an existing one with the same kind.
+    /// 注册 factory；同 kind 的旧 factory 会被替换。
     pub fn register(&mut self, factory: Arc<dyn ProviderFactory>) -> &mut Self {
         self.factories.insert(factory.kind(), factory);
         self
     }
 
-    /// Builder form of [Self::register].
+    /// [Self::register] 的构建器写法。
     pub fn with(mut self, factory: Arc<dyn ProviderFactory>) -> Self {
         self.register(factory);
         self
     }
 
-    /// The factory registered for kind, if any.
+    /// 返回为 kind 注册的 factory（若有）。
     pub fn get(&self, kind: &str) -> Option<Arc<dyn ProviderFactory>> {
         self.factories.get(kind.trim()).cloned()
     }
 
-    /// Whether kind is registered.
+    /// kind 是否已注册。
     pub fn contains(&self, kind: &str) -> bool {
         self.factories.contains_key(kind.trim())
     }
 
-    /// Every registered kind, sorted.
+    /// 所有已注册的 kind，已排序。
     pub fn kinds(&self) -> Vec<&'static str> {
         self.factories.keys().copied().collect()
     }
 
-    /// Build the provider named by spec, or fail with
-    /// [LlmError::UnknownProvider] listing the known kinds.
+    /// 构建 spec 指定的 provider。
+    ///
+    /// # Errors
+    ///
+    /// spec.kind 未注册时返回 [LlmError::UnknownProvider]（附带已知 kind 列表）；
+    /// 否则透传 factory 的构建错误。
     pub fn build(&self, spec: &ProviderSpec) -> Result<Arc<dyn LlmProvider>, LlmError> {
         let factory = self.factory(spec)?;
         factory.build(spec)
     }
 
-    /// Check that spec.kind is known without building anything.
+    /// 只检查 spec.kind 是否已知，不构建任何东西。
+    ///
+    /// # Errors
+    ///
+    /// kind 未注册时返回 [LlmError::UnknownProvider]。
     pub fn validate(&self, spec: &ProviderSpec) -> Result<(), LlmError> {
         self.factory(spec).map(|_| ())
     }
 
     fn factory(&self, spec: &ProviderSpec) -> Result<Arc<dyn ProviderFactory>, LlmError> {
+        // kind 比较前统一 trim：配置文件里常见的尾随空白不该被当成另一个 provider。
         let kind = spec.kind.trim();
         self.factories
             .get(kind)
@@ -169,6 +181,7 @@ impl ProviderRegistry {
 
 impl fmt::Debug for ProviderRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // 只打印 kind 列表：factory 内部可能持有凭据或 HTTP 客户端，不便展开。
         f.debug_struct("ProviderRegistry")
             .field("kinds", &self.kinds())
             .finish()
@@ -220,6 +233,7 @@ mod tests {
         ProviderSpec::new(kind, "test-model")
     }
 
+    // 注册过的 kind 必须能构建出 provider，且 get/contains/default_base_url 一致。
     #[test]
     fn a_registered_kind_is_built_into_its_provider() {
         let registry = ProviderRegistry::new().with(Arc::new(FakeFactory("fake")));
@@ -234,6 +248,7 @@ mod tests {
         );
     }
 
+    // kinds 与 Debug 输出都按排序后的顺序呈现，保证日志可复现。
     #[test]
     fn kinds_are_sorted_and_stable() {
         let registry = ProviderRegistry::new()
@@ -245,6 +260,7 @@ mod tests {
         assert!(debug.contains("alpha"));
     }
 
+    // 未知 kind：错误里必须列出全部已知 kind，且 validate 与 build 的行为一致。
     #[test]
     fn an_unknown_kind_lists_every_known_kind() {
         let registry = ProviderRegistry::new()
@@ -274,6 +290,7 @@ mod tests {
         assert!(registry.validate(&spec("deepseek")).is_ok());
     }
 
+    // spec 可 JSON 往返，但 Debug/日志里不能泄露 api key。
     #[test]
     fn a_spec_round_trips_and_hides_its_key() {
         let spec = ProviderSpec::new("deepseek", "deepseek-chat")
@@ -292,6 +309,7 @@ mod tests {
         assert!(debug.contains("reasoning"));
     }
 
+    // 省略的字段按默认值处理，未知字段则被 deny_unknown_fields 拒绝。
     #[test]
     fn omitted_spec_fields_fall_back_to_defaults() {
         let decoded: ProviderSpec =

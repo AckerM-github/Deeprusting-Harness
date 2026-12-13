@@ -1,23 +1,30 @@
+//! 唯一的路径策略实现：[`check_path`]。
+//!
+//! 先 canonicalise 再判断：无法 canonicalise 的路径对所有访问一律拒绝，这正是
+//! “写一个不存在的路径”fail-closed 的来源。两个沙箱实现都委托到这里，不要复制这份
+//! 规则——第二份副本就是第二个出错的地方。
+
 use std::path::Path;
 
 use std::result::Result;
 
 use crate::{PathAccess, SandboxError, SandboxMode};
 
-/// Decide whether `path` may be accessed with `access` under `mode`.
+/// 判断在 `mode` 下 `path` 是否可用 `access` 访问。
 ///
-/// Policy:
+/// 策略：
 ///
-/// * the path is canonicalised first; a path that cannot be canonicalised is
-///   denied for every access (this is what makes a write to a non-existent path
-///   fail closed), and
-/// * [`SandboxMode::ReadOnly`] allows `Read` and `Execute` only,
-///   [`SandboxMode::WorkspaceWrite`] additionally allows `Write` below the
-///   canonical workspace root, and [`SandboxMode::DangerFullAccess`] allows
-///   everything.
+/// * 先规范化路径；无法规范化的路径对所有访问都拒绝（这使“写一个不存在的路径”
+///   fail-closed）；
+/// * [`SandboxMode::ReadOnly`] 只允许 `Read` 与 `Execute`；
+///   [`SandboxMode::WorkspaceWrite`] 额外允许规范化工作区根之下的 `Write`；
+///   [`SandboxMode::DangerFullAccess`] 允许一切。
 ///
-/// Implementations should delegate here instead of duplicating the rules; a
-/// second copy of the policy is a second place to get it wrong.
+/// # Errors
+///
+/// 策略不允许访问时返回 [`SandboxError::Denied`]。
+///
+/// 实现都应当委托到这里，而不是复制规则；第二份策略就是第二个出错的地方。
 pub fn check_path(mode: &SandboxMode, path: &Path, access: PathAccess) -> Result<(), SandboxError> {
     let canonical = path.canonicalize().map_err(|error| {
         SandboxError::denied(
@@ -70,6 +77,7 @@ mod tests {
         }
     }
 
+    // ReadOnly 只放行读与执行，写被拒。
     #[test]
     fn read_only_allows_read_and_execute_but_not_write() {
         let dir = TestDir::new("ro");
@@ -87,6 +95,7 @@ mod tests {
         );
     }
 
+    // 不存在的路径无法 canonicalise，三种访问都拒绝。
     #[test]
     fn read_only_denies_missing_paths() {
         let dir = TestDir::new("ro-missing");
@@ -96,6 +105,7 @@ mod tests {
         }
     }
 
+    // 写被限制在根内；读与执行不查根，因此根外也放行。
     #[test]
     fn workspace_write_allows_writes_below_root_only() {
         let root = TestDir::new("ww-root");
@@ -110,13 +120,14 @@ mod tests {
         assert!(check_path(&mode, &inside, PathAccess::Write).is_ok());
         assert!(check_path(&mode, &inside, PathAccess::Read).is_ok());
         assert!(check_path(&mode, &outside_file, PathAccess::Write).is_err());
-        // Reads and executes are not confined by the workspace root.
+        // 读与执行不受工作区根限制。
         assert!(check_path(&mode, &outside_file, PathAccess::Read).is_ok());
         assert!(check_path(&mode, &outside_file, PathAccess::Execute).is_ok());
-        // The root itself is writable.
+        // 根目录本身可写。
         assert!(check_path(&mode, root.path(), PathAccess::Write).is_ok());
     }
 
+    // 根内不存在的目标同样拒绝——路径必须先存在才能 canonicalise。
     #[test]
     fn workspace_write_denies_missing_destination() {
         let root = TestDir::new("ww-missing");
@@ -124,6 +135,7 @@ mod tests {
         assert!(check_path(&workspace_mode(root.path()), &missing, PathAccess::Write).is_err());
     }
 
+    // 前缀相同的兄弟目录不算根内（按路径分量比较）。
     #[test]
     fn workspace_write_does_not_treat_sibling_prefix_as_inside() {
         let root = TestDir::new("prefix-root");
@@ -133,6 +145,7 @@ mod tests {
         assert!(check_path(&workspace_mode(root.path()), &file, PathAccess::Write).is_err());
     }
 
+    // 根不存在时写 fail-closed；读不查根，仍然放行。
     #[test]
     fn workspace_write_with_missing_root_denies_writes() {
         let root = TestDir::new("ww-missing-root");
@@ -140,10 +153,11 @@ mod tests {
         let root_path = root.path().join("does-not-exist");
         let file = other.file("file.txt", "x");
         assert!(check_path(&workspace_mode(&root_path), &file, PathAccess::Write).is_err());
-        // ...while reads stay unconfined, because they never consult the root.
+        // ……而读不查根，所以仍然放行。
         assert!(check_path(&workspace_mode(&root_path), &file, PathAccess::Read).is_ok());
     }
 
+    // danger 模式对三种访问都放行。
     #[test]
     fn danger_full_access_allows_everything() {
         let dir = TestDir::new("danger");

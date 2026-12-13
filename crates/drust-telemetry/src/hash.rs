@@ -1,13 +1,11 @@
-//! Hashing helper that lets telemetry refer to content without storing it.
+//! 哈希工具：让遥测能引用内容而不落内容本身。
 
 use sha2::{Digest, Sha256};
 
-/// Return the lowercase hex SHA-256 digest of `text`.
+/// 返回 `text` 的小写十六进制 SHA-256 摘要。
 ///
-/// The input is hashed exactly as given: no trimming, normalization, or
-/// re-encoding happens first. This is the only way telemetry refers to a
-/// prompt, a completion, or tool arguments, so the digest must be stable
-/// across runs for the same bytes.
+/// 输入按原样哈希：不做 trim、不做 Unicode 规范化、不重新编码。这是遥测引用
+/// prompt、补全或工具参数的唯一方式，所以同一段字节在不同运行中必须得到相同摘要。
 pub fn hash_text(text: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
     hex::encode(digest)
@@ -15,8 +13,10 @@ pub fn hash_text(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    //! SHA-256 摘要的单元测试：稳定性、64 位小写十六进制格式与输入保真。
     use super::*;
 
+    // 摘要必须对同一段字节稳定，且不对输入做任何预处理。
     #[test]
     fn same_input_hashes_the_same() {
         let text = "hello, telemetry";
@@ -44,7 +44,7 @@ mod tests {
 
     #[test]
     fn known_sha256_vector() {
-        // SHA-256 of the empty string is a well-known constant.
+        // 空字符串的 SHA-256 是众所周知的固定值。
         assert_eq!(
             hash_text(""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"

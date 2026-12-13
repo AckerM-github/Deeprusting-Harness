@@ -1,50 +1,75 @@
-/* Wire types and view-state types shared by the bridge, the store and the
- * components. Everything the Rust side sends is camelCase; the telemetry and
- * search commands still speak snake_case, so those carry their own types. */
+/** bridge / store / 组件共用的 wire 类型与视图类型。
+ * 除特别标注外，Rust 侧送来的结构都是 camelCase；telemetry 与搜索命令仍用 snake_case，
+ * 因此这些结构保留自己的字段名，不在前端做统一转换。
+ * 这里只有类型，没有运行时代码：改字段时必须同步 apps/desktop/src 的序列化结构。
+ */
 
+/** 一条消息的说话方；developer 用于运行时注入的开发者消息。 */
 export type Role = "user" | "assistant" | "tool" | "system" | "developer";
 
+/** 一次 LLM 调用的 token 用量；来自 provider 的 usage，缺失时整块为空。 */
 export interface WireUsage {
+  /** 输入（含缓存命中）token 数。 */
   inputTokens: number;
+  /** 输出 token 数。 */
   outputTokens: number;
 }
 
+/** LLM 请求的工具调用；arguments 是未解析的 JSON 字符串（原样展示与回放）。 */
 export interface WireToolCall {
   id: string;
   name: string;
+  /** JSON 文本，可能被截断或非法，展示前不假设可解析。 */
   arguments: string;
 }
 
+/** 日志里的一条消息（落盘事实的 wire 形态）；seq 是会话内递增序号，createdAt 由 toMillis 归一化。 */
 export interface WireMessage {
   role: Role;
   text: string;
+  /** 思维链文本；只有部分 provider 会给出。 */
   reasoning?: string;
   toolCalls?: WireToolCall[];
+  /** 工具消息用来指回发起它的 assistant tool call。 */
   toolCallId?: string;
+  /** 工具名；主要给独立 tool 消息（找不到 owner 时）展示。 */
   name?: string;
   isError?: boolean;
+  /** 事件时间戳，秒或毫秒由 store.toMillis 归一。 */
   createdAt?: number;
+  /** 会话内消息序号，用于把压缩标记插到正确位置。 */
   seq?: number;
   usage?: WireUsage | null;
+  /** 该条消息耗时（毫秒）；assistant 消息上的汇总值。 */
   durationMs?: number | null;
 }
 
+/** 上下文压缩标记：覆盖了前 covered 条消息，摘要占 summaryTokens。 */
 export interface CompactionMarker {
   id: string;
+  /** 被压缩掉的消息条数。 */
   covered: number;
+  /** 摘要本身的 token 数。 */
   summaryTokens: number;
+  /** 压缩发生在该 seq 之后；缺省表示插在末尾。 */
   afterSeq?: number;
 }
 
+/** 会话列表项；createdAt 是 epoch 秒（Rust 侧按秒存储）。 */
 export interface SessionSummary {
   id: string;
+  /** 自动起标题生成前为 null。 */
   title: string | null;
+  /** 会话工作目录；列表接口可能不返回。 */
   cwd?: string;
   createdAt: number;
+  /** 消息条数（摘要口径，不是 token 数）。 */
   messageCount: number;
+  /** 最后一条事件的 seq，用于判断日志是否比视图新。 */
   lastSeq: number;
 }
 
+/** session_load 的完整载荷：渲染一个会话所需的一切都由它推导。 */
 export interface SessionLoad {
   id: string;
   title: string | null;
@@ -52,26 +77,34 @@ export interface SessionLoad {
   createdAt: number;
   lastSeq: number;
   messages: WireMessage[];
+  /** 压缩标记；旧日志可能没有。 */
   compactions?: CompactionMarker[];
+  /** 投影注册表输出，键是投影名（如 tasks）；UI 只读不改。 */
   projections?: Record<string, unknown>;
 }
 
-/* `projections.tasks`：agent team 的可见性数据。taskId 就是子会话 id；
- * handoffs[].from 是父会话，to 是实际执行这个子任务的子会话。 */
+/** 子任务状态；与 Rust 侧 team 状态机一一对应。 */
 export type SubagentTaskStatus = "running" | "completed" | "failed" | "cancelled" | "pending";
 
+/** 一次任务交接：父会话把子任务交给子会话执行，并可带上结果。 */
 export interface SubagentHandoff {
+  /** 发起交接的会话（通常是父会话）。 */
   from: string;
+  /** 实际执行子任务的子会话。 */
   to: string;
+  /** 交接说明，可为空。 */
   note: string | null;
+  /** 该交接是否已经产出结果；null 表示尚未结束。 */
   result: boolean | null;
   resultDetail: string | null;
 }
 
+/** `projections.tasks` 中的一项：agent team 的可见性数据，taskId 就是子会话 id。 */
 export interface SubagentTask {
   taskId: string;
   title: string;
   status: SubagentTaskStatus;
+  /** 负责的 agent 名；未分派时为 null。 */
   assignee: string | null;
   detail: string | null;
   handoffs: SubagentHandoff[];
@@ -81,19 +114,25 @@ export interface SubagentTask {
 export type SandboxLevel = "read-only" | "workspace-write" | "danger-full-access";
 
 export interface SettingsView {
+  /** 会话与配置的落盘目录（展示用，不由 UI 拼接）。 */
   dataDir: string;
   baseUrl: string;
   model: string;
+  /** 只回传是否已配置 key，绝不回传明文。 */
   apiKeySet: boolean;
   system: string;
+  /** shell 命令是否需要审批。 */
   askShell: boolean;
   sandbox: SandboxLevel;
+  /** 是否启用异步子代理。 */
   asyncAgents: boolean;
   planMode: boolean;
+  /** baseUrl 是否来自环境变量：来自环境时只能提示、不能直接用 UI 覆盖。 */
   baseUrlFromEnv: boolean;
   modelFromEnv: boolean;
 }
 
+/** settings_set 只提交发生变化的字段；缺省字段保持原值。 */
 export interface SettingsPatch {
   baseUrl?: string;
   model?: string;
@@ -105,34 +144,39 @@ export interface SettingsPatch {
   planMode?: boolean;
 }
 
-/** One scheduled prompt, as the desktop shell persists it. Times are epoch seconds. */
+/** 一条定时提示词，由桌面外壳持久化；所有时间都是 epoch 秒。 */
 export interface ScheduleEntry {
   id: string;
   prompt: string;
-  /** Repeat interval in seconds; null when this is a daily `at` schedule. */
+  /** 间隔秒数；按每日 at 触发时为 null。 */
   everySecs: number | null;
-  /** UTC `HH:MM` for a daily schedule; null for an interval. */
+  /** 每日触发的 UTC `HH:MM`；按间隔触发时为 null。 */
   at: string | null;
   paused: boolean;
+  /** 上次触发时间（epoch 秒）；从未触发为 null。 */
   lastFired: number | null;
+  /** 下次触发时间（epoch 秒）；暂停为 null。 */
   nextAt: number | null;
 }
 
+/** schedule_create 的输入；everySecs 与 at 二选一。 */
 export interface ScheduleInput {
   prompt: string;
   everySecs?: number | null;
   at?: string | null;
 }
 
+/** 用量汇总的总计；金额单位美元，未定价模型的成本按 0 计。 */
 export interface UsageTotals {
   runs: number;
   input_tokens: number;
   output_tokens: number;
   cost_usd: number;
-  /** Runs whose model was not in the price table; their cost is 0. */
+  /** 模型不在价目表里的运行次数；这些运行的成本按 0 计。 */
   unpriced_runs: number;
 }
 
+/** 按会话聚合的用量；first_ts/last_ts 是 epoch 秒。 */
 export interface UsageSession {
   session_id: string;
   runs: number;
@@ -143,6 +187,7 @@ export interface UsageSession {
   last_ts: number;
 }
 
+/** 按天聚合的用量；date 是 UTC 日期字符串。 */
 export interface UsageDay {
   date: string;
   runs: number;
@@ -151,6 +196,7 @@ export interface UsageDay {
   cost_usd: number;
 }
 
+/** 按 provider/model 聚合的用量。 */
 export interface UsageModel {
   provider: string;
   model: string;
@@ -160,6 +206,7 @@ export interface UsageModel {
   cost_usd: number;
 }
 
+/** usage_summary 的完整返回；skipped_lines 是解析失败被跳过的日志行数。 */
 export interface UsageSummary {
   totals: UsageTotals;
   by_session: UsageSession[];
@@ -168,26 +215,33 @@ export interface UsageSummary {
   skipped_lines: number;
 }
 
+/** 会话搜索的一条命中；snippet 是带上下文的片段，matches 是该会话命中次数。 */
 export interface SearchHit {
   session_id: string;
   title: string | null;
+  /** 命中的消息序号。 */
   seq: number;
   role: string;
   snippet: string;
   matches: number;
 }
 
+/** session_search 的返回；truncated 表示结果被条数上限截断。 */
 export interface SearchResults {
   query: string;
+  /** 命中的会话数（不是命中消息数）。 */
   sessions_matched: number;
   hits: SearchHit[];
   truncated: boolean;
 }
 
+/** 审批请求：来自 Rust 侧广播，UI 只负责展示并回传 allowed。 */
 export interface ApprovalRequestPayload {
   approvalId: string;
   toolName: string;
+  /** 工具参数的 JSON 文本，原样展示。 */
   arguments: string;
+  /** 为什么需要审批；可缺省。 */
   reason?: string | null;
 }
 
@@ -200,12 +254,14 @@ export interface QuestionAsked {
 }
 
 /** 窗口对问题的回答；dismissed 表示用户跳过。 */
+/** 窗口对本轮提问的回答；dismissed 表示用户跳过。 */
 export interface QuestionAnswerPayload {
   questionId: string;
   answer?: string;
   dismissed?: boolean;
 }
 
+/** 一轮结束的原因；UI 据此决定提示条与 status。 */
 export type TurnReason =
   | { kind: "completed" }
   | { kind: "aborted"; by?: string; message?: string }
@@ -214,14 +270,17 @@ export type TurnReason =
   | { kind: "max_tokens"; limit?: number }
   | { kind: "blocked"; message?: string };
 
+/** 当前一轮的运行状态；aborting 是已请求中止、等后端收尾。 */
 export type TurnStatus = "idle" | "running" | "aborting" | "done" | "error";
 
+/** 一轮开始；续跑时 runId 可能变化。 */
 export interface TurnStartedEvent {
   type: "turn_started";
   sessionId?: string;
   runId?: string;
 }
 
+/** 流式 turn 事件；这些只是传输，不是事实，落盘后的 session_load 才是。 */
 export type TurnEvent =
   | TurnStartedEvent
   | { type: "text_delta"; text: string }
@@ -234,6 +293,7 @@ export type TurnEvent =
   | { type: "turn_finished"; status: string; finalText?: string; reason?: TurnReason }
   | { type: "error"; message: string };
 
+/** turn_submit 的返回值；只作兜底，页面以流式事件为准。 */
 export interface TurnResult {
   sessionId?: string;
   runId?: string;
@@ -241,13 +301,14 @@ export interface TurnResult {
   finalText?: string;
 }
 
+/** 提交一轮的参数；onEvent 在同一轮内按到达顺序回调。 */
 export interface TurnSubmitOptions {
   sessionId: string | null;
   prompt: string;
   onEvent: (event: TurnEvent) => void;
 }
 
-/** One interface, two implementations (Tauri IPC / in-memory mock). */
+/** 桥接接口：一套接口两套实现（Tauri IPC / 内存 Mock），组件只依赖它。 */
 export interface Bridge {
   kind: "tauri" | "mock";
   label: string;
@@ -276,8 +337,9 @@ export interface Bridge {
   scheduleDelete(id: string): Promise<boolean>;
 }
 
-/* ---------------------------------------------------------- view state -- */
+/* ---------------------------------------------------------- 视图状态 -- */
 
+/** 当前打开的会话引用；draft=true 表示还没落盘的新会话。 */
 export interface SessionRef {
   id: string;
   title: string | null;
@@ -287,8 +349,9 @@ export interface SessionRef {
   draft: boolean;
 }
 
+/** 工具调用的视图状态；running 时 content 还是 null。 */
 export interface ToolState {
-  /** Stable id carried over from the log; absent on tools built from a live stream. */
+  /** 日志里带过来的稳定 id；由流式事件构造的工具没有这个字段。 */
   id?: string;
   callId: string;
   name: string;
@@ -299,6 +362,7 @@ export interface ToolState {
   status: "running" | "done" | "error";
 }
 
+/** 渲染好的 assistant 块：正文 + 思维链 + 工具列表 + 本轮汇总。 */
 export interface AssistantBlock {
   kind: "assistant";
   id: string;
@@ -311,6 +375,7 @@ export interface AssistantBlock {
   createdAt: number;
 }
 
+/** 渲染好的用户消息块。 */
 export interface UserBlock {
   kind: "user";
   id: string;
@@ -318,6 +383,7 @@ export interface UserBlock {
   createdAt: number;
 }
 
+/** 渲染好的系统/开发者消息块。 */
 export interface SystemBlock {
   kind: "system";
   id: string;
@@ -326,6 +392,7 @@ export interface SystemBlock {
   createdAt?: number;
 }
 
+/** 渲染好的压缩标记块。 */
 export interface CompactionBlock {
   kind: "compaction";
   id: string;
@@ -333,14 +400,18 @@ export interface CompactionBlock {
   summaryTokens: number;
 }
 
+/** 独立的工具块（找不到所属 assistant 时出现）。 */
 export interface ToolBlock extends ToolState {
   kind: "tool";
 }
 
+/** transcript 里所有块的可辨识联合。 */
 export type Block = AssistantBlock | UserBlock | SystemBlock | CompactionBlock | ToolBlock;
 
+/** 运行中的片段顺序表：文本段与工具段交替，决定流式渲染顺序。 */
 export type LiveSegment = { kind: "text"; text: string } | { kind: "tool"; callId: string };
 
+/** 当前一轮的流式缓冲；turn 结束后整块丢弃，正式内容进 blocks。 */
 export interface RunState {
   runId: string;
   startedAt: number;
@@ -355,17 +426,20 @@ export interface RunState {
   committed: boolean;
 }
 
+/** 顶部错误/警告条。 */
 export interface ErrorBar {
   tone: "error" | "warn";
   title: string;
   text: string;
 }
 
+/** 搜索面板状态。 */
 export interface SearchState {
   query: string;
   hits: SearchHit[];
 }
 
+/** 根状态：所有页面组件都从这里取数据。 */
 export interface AppState {
   ready: boolean;
   mode: "mock" | "tauri";

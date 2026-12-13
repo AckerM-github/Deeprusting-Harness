@@ -1,9 +1,8 @@
-//! The loop itself.
+//! 循环本体。
 //!
-//! One turn is: a user message, then steps until the model stops asking for
-//! tools. Each step is one model call and, if it asks for tools, one batch of
-//! tool calls. Every landed event is appended to the log before the next
-//! decision is made, so a crash always leaves a replayable prefix.
+//! 一个 turn 是：一条用户消息，然后不断走 step，直到模型不再要求工具。每个
+//! step 是一次模型调用；如果模型要工具，再加一批工具调用。每个落地事件都在
+//! 下一次决策前追加进日志，所以崩溃后留下的前缀总是可重放、可续跑的。
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -44,34 +43,34 @@ use crate::idempotency::idempotency_key;
 use crate::question::{QuestionAnswer, QuestionAsker, QuestionRequest};
 use crate::title::{normalize_title, TitlePolicy};
 
-/// What one run produced.
+/// 一次 run 的产物。
 #[derive(Debug, Clone)]
 pub struct RunResult {
-    /// Run id, also carried by every event of the run.
+    /// run id，这次 run 的每个事件也都带着它。
     pub run_id: RunId,
-    /// Terminal status.
+    /// 终态。
     pub status: RunStatus,
-    /// Why the turn stopped.
+    /// turn 为什么停下。
     pub reason: TurnReason,
-    /// Last assistant text of the turn.
+    /// 这个 turn 最后一段 assistant 文本。
     pub final_text: String,
-    /// Model calls made.
+    /// 发起的模型调用次数。
     pub steps: u32,
-    /// Tool calls executed.
+    /// 执行的工具调用数。
     pub tool_calls: u32,
-    /// Accounting.
+    /// 用量记账。
     pub usage: BudgetUsage,
-    /// Last durable message.
+    /// 最后一条已落盘的消息。
     pub last_message_id: Option<MessageId>,
 }
 
-/// How often a running provider stream re-checks the cancellation flag.
+/// 运行中的 provider 流多久重新检查一次取消标志。
 ///
-/// Streaming waits on the provider, so there is no event to react to when the
-/// model stalls; polling bounds how long an interrupted turn can keep talking.
+/// 流式等待的是 provider，模型卡住时没有事件可响应；靠轮询把「被打断的 turn
+/// 还能说多久」限制在一个确定的上限内。
 const CANCEL_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// Drives one session through one turn at a time.
+/// 驱动一个会话，一次跑一个 turn。
 pub struct AgentLoop {
     provider: Arc<dyn LlmProvider>,
     model: String,
@@ -79,30 +78,30 @@ pub struct AgentLoop {
     system: Option<String>,
     limits: BudgetLimits,
     hooks: Arc<dyn RunHooks>,
-    /// Policy hooks consulted after approval and before execution.
+    /// 审批之后、执行之前询问的策略钩子。
     event_bus: Arc<EventBus>,
     approval: ApprovalPolicy,
     temperature: Option<f32>,
     max_tokens_per_call: Option<u32>,
     compaction: CompactionPolicy,
-    /// How oversized tool results are shortened before a model call.
+    /// 模型调用前如何缩短过长的工具结果。
     prune: compact::PrunePolicy,
     auto_title: Option<TitlePolicy>,
     cancel: Arc<AtomicBool>,
-    /// How this loop runs tool calls; None means the built-in executor.
+    /// 这个循环如何执行工具调用；`None` 表示用内置执行器。
     executor: Option<Arc<dyn ToolExecutor>>,
-    /// OS-level confinement handed to every tool call.
+    /// 交给每次工具调用的 OS 级隔离。
     sandbox: Option<Arc<dyn drust_sandbox::Sandbox>>,
-    /// Volatile per-turn environment, sent with the newest user message only.
+    /// 易变的每 turn 环境，只随最新用户消息发送。
     turn_context: Option<String>,
-    /// Who can answer `ask_user_question`; None means nobody can.
+    /// 谁能回答 `ask_user_question`；`None` 表示没人能回答。
     question_asker: Option<Arc<dyn QuestionAsker>>,
-    /// Start each new turn in plan mode (read-only until `exit_plan_mode`).
+    /// 每个新 turn 是否从 plan 模式开始（只读，直到 `exit_plan_mode`）。
     plan_mode: bool,
 }
 
 impl AgentLoop {
-    /// Build a loop around a provider, a model id, and a tool registry.
+    /// 围绕 provider、模型 id 与工具注册表构建循环。
     pub fn new(provider: Arc<dyn LlmProvider>, model: impl Into<String>, tools: Registry) -> Self {
         Self {
             provider,
@@ -127,44 +126,43 @@ impl AgentLoop {
         }
     }
 
-    /// Set the system prompt sent with every request.
+    /// 设置随每次请求发送的系统提示。
     pub fn with_system(mut self, system: Option<String>) -> Self {
         self.system = system;
         self
     }
 
-    /// Set the budget caps.
+    /// 设置预算上限。
     pub fn with_limits(mut self, limits: BudgetLimits) -> Self {
         self.limits = limits;
         self
     }
 
-    /// Set the observer.
+    /// 设置观察者。
     pub fn with_hooks(mut self, hooks: Arc<dyn RunHooks>) -> Self {
         self.hooks = hooks;
         self
     }
 
-    /// Set the policy bus consulted for every tool call after approval and
-    /// before execution.
+    /// 设置每次工具调用在审批之后、执行之前询问的策略总线。
     ///
-    /// A handler may veto a call; a veto never executes the tool and is
-    /// recorded as a failed `tool.result` plus a `hook.denied` event.
+    /// handler 可以否决调用；否决绝不执行工具，并记为一条失败的 `tool.result`
+    /// 加一条 `hook.denied` 事件。
     pub fn with_event_bus(mut self, bus: Arc<EventBus>) -> Self {
         self.event_bus = bus;
         self
     }
 
-    /// Replace how this loop runs a step's tool calls.
+    /// 替换这个循环执行一个 step 工具调用的方式。
     pub fn with_executor(mut self, executor: Arc<dyn ToolExecutor>) -> Self {
         self.executor = Some(executor);
         self
     }
 
-    /// The executor for this loop: the injected one, or the native default.
+    /// 这个循环用的执行器：注入的那个，否则内置默认实现。
     ///
-    /// The default is built on demand so it observes the hooks the loop has by
-    /// the time it runs, whichever order the builders were called in.
+    /// 默认执行器按需构建，这样无论 builder 的调用顺序如何，它都能看到循环最终
+    /// 持有的 hooks。
     fn resolve_executor(&self) -> Arc<dyn ToolExecutor> {
         match &self.executor {
             Some(executor) => Arc::clone(executor),
@@ -174,13 +172,13 @@ impl AgentLoop {
         }
     }
 
-    /// Confine every tool call to an OS-level sandbox.
+    /// 把每次工具调用限制在 OS 级沙箱里。
     pub fn with_sandbox(mut self, sandbox: Arc<dyn drust_sandbox::Sandbox>) -> Self {
         self.sandbox = Some(sandbox);
         self
     }
 
-    /// The per-call context: working directory, cancel flag, and sandbox.
+    /// 每次调用的上下文：工作目录、取消标志与沙箱。
     fn tool_context(&self, cwd: &str) -> ToolContext {
         let ctx = ToolContext::with_cancel_flag(cwd, Arc::clone(&self.cancel));
         match &self.sandbox {
@@ -189,88 +187,92 @@ impl AgentLoop {
         }
     }
 
-    /// Set what happens when a tool asks for approval.
+    /// 设置工具请求审批时怎么做。
     pub fn with_approval(mut self, policy: ApprovalPolicy) -> Self {
         self.approval = policy;
         self
     }
 
-    /// Set sampling temperature.
+    /// 设置采样温度。
     pub fn with_temperature(mut self, temperature: Option<f32>) -> Self {
         self.temperature = temperature;
         self
     }
 
-    /// Cap completion tokens per model call.
+    /// 限制每次模型调用的 completion token 数。
     pub fn with_max_tokens_per_call(mut self, max_tokens: Option<u32>) -> Self {
         self.max_tokens_per_call = max_tokens;
         self
     }
 
-    /// Set when this loop compacts, and how much it keeps.
+    /// 设置这个循环何时压缩、保留多少。
     pub fn with_compaction(mut self, policy: CompactionPolicy) -> Self {
         self.compaction = policy;
         self
     }
 
-    /// Set how oversized tool results are shortened before a call.
+    /// 设置模型调用前如何缩短过长的工具结果。
     ///
-    /// Pruning is a request-only rewrite: the log keeps the full text, and the
-    /// model sees the head and tail of a result that no longer fits.
+    /// 裁剪只改请求：日志保留全文，模型看到的是一条已放不下的结果的头部与
+    /// 尾部。
     pub fn with_prune_policy(mut self, policy: compact::PrunePolicy) -> Self {
         self.prune = policy;
         self
     }
 
-    /// Name a new session automatically once its first run finishes.
+    /// 新会话的第一次 run 结束后自动命名。
     ///
-    /// The title costs one extra model call on that run and lands as a
-    /// `session.title` event after `run.finished`. It never changes the run's
-    /// result: a failed or unusable call is simply skipped.
+    /// 起标题会给那次 run 多花一次模型调用，并在 `run.finished` 之后落成一条
+    /// `session.title` 事件。它绝不改变 run 的结果：调用失败或不可用就跳过。
     pub fn with_auto_title(mut self, policy: TitlePolicy) -> Self {
         self.auto_title = Some(policy);
         self
     }
 
-    /// A handle another task can flip to stop the run.
+    /// 别的任务可以翻转它来停止这次 run 的句柄。
     pub fn cancel_handle(&self) -> Arc<AtomicBool> {
         self.cancel.clone()
     }
 
-    /// Attach volatile environment (cwd, local time) to the next run.
+    /// 把易变环境（cwd、本地时间）挂到下一次 run 上。
     ///
-    /// The text is sent with the newest user message of every step and is never
-    /// written to the log, so the system prompt stays cacheable.
+    /// 文本随每个 step 的最新用户消息发送、从不写进日志，所以 system prompt 可
+    /// 以保持可缓存。
     pub fn with_turn_context(mut self, context: impl Into<String>) -> Self {
         self.turn_context = Some(context.into());
         self
     }
 
-    /// Set who answers questions asked through `ask_user_question`.
+    /// 设置谁来回答经 `ask_user_question` 提出的问题。
     ///
-    /// Without an asker every question fails closed with `question_unavailable`.
+    /// 没有 asker 时每个问题都 fail-closed，错误码 `question_unavailable`。
     pub fn with_question_asker(mut self, asker: Arc<dyn QuestionAsker>) -> Self {
         self.question_asker = Some(asker);
         self
     }
 
-    /// Start each new turn in plan mode: reads are allowed, mutations are not.
+    /// 让每个新 turn 从 plan 模式开始：允许读，不允许改。
     ///
-    /// The switch is recorded as a `plan.mode` event before the first step, so a
-    /// crash or resume sees the same mode the model saw. The loop leaves plan
-    /// mode when a tool records `plan.mode = execute` (the `exit_plan_mode`
-    /// tool), and the next turn starts in plan mode again when this is set.
+    /// 这个开关在第一个 step 之前记为 `plan.mode` 事件，所以崩溃或续跑看到的是
+    /// 模型看到的同一个模式。当某个工具记录 `plan.mode = execute`（`exit_plan_mode`
+    /// 工具）时循环离开 plan 模式；这个开关打开时，下一个 turn 又会从 plan 模式
+    /// 开始。
     pub fn with_plan_mode(mut self, plan_mode: bool) -> Self {
         self.plan_mode = plan_mode;
         self
     }
 
-    /// Ask the run to stop at the next safe boundary.
+    /// 请求 run 在下一个安全边界停下。
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
     }
 
-    /// Run one turn against the session behind the writer.
+    /// 在 writer 背后的会话上跑一个 turn。
+    ///
+    /// # Errors
+    ///
+    /// prompt 只有空白时返回 [`AgentError::EmptyPrompt`]；日志读写或 provider
+    /// 失败按 [`AgentError`] 的对应变体返回。
     pub async fn run(&self, writer: &mut SessionWriter, prompt: &str) -> Result<RunResult> {
         if prompt.trim().is_empty() {
             return Err(AgentError::EmptyPrompt);
@@ -301,9 +303,9 @@ impl AgentLoop {
             }),
         )?);
 
-        // Plan mode is recorded before the first step so the model and a
-        // resumed run both see the same switch. A session already in plan mode
-        // is not switched again: the mode is state, not a per-turn counter.
+        // plan 模式在第一个 step 之前记录，好让模型与续跑的 run 看到同一个
+        // 开关。已在 plan 模式的会话不会重复切换：模式是状态，不是每 turn 的
+        // 计数器。
         if self.plan_mode {
             let previous = fold(&header, &state.events);
             if previous.state.plan_mode.as_deref() != Some("plan") {
@@ -319,14 +321,17 @@ impl AgentLoop {
         self.drive(writer, &header, state, started, true).await
     }
 
-    /// Continue the run the log says is still open, without a new prompt.
+    /// 续跑日志认为仍未结束的 run，不需要新的 prompt。
     ///
-    /// Nothing is rewritten: the new events simply continue the open run's
-    /// sequence. Calls the checkpoint still lists as in flight are finished
-    /// first — re-run under their recorded idempotency key when no result
-    /// landed, skipped when one did — so a resume never repeats a side effect
-    /// the log already records. Calls the checkpoint knows nothing about stay
-    /// unanswered; the fold turns them into repair messages the model can read.
+    /// 什么都不重写：新事件只是接着未完成 run 的序列往后写。checkpoint 仍列为
+    /// 在飞的调用会先被收尾——结果没落地的按记录里的幂等键重跑，已落地的跳过
+    /// ——所以续跑绝不会重复日志已记录的副作用。checkpoint 完全不知道的调用
+    /// 保持无回答，fold 会把它们变成模型可读的修复消息。
+    ///
+    /// # Errors
+    ///
+    /// 日志里没有未完成 run 时返回 [`AgentError::NothingToResume`]；其余错误
+    /// 同 [`AgentLoop::run`]。
     pub async fn resume(&self, writer: &mut SessionWriter) -> Result<RunResult> {
         let started = Instant::now();
         let (header, events) = self.load(writer)?;
@@ -338,7 +343,7 @@ impl AgentLoop {
         self.drive(writer, &header, state, started, false).await
     }
 
-    /// Read the header and every event already on disk.
+    /// 读取 header 与磁盘上已有的全部事件。
     fn load(&self, writer: &SessionWriter) -> Result<(SessionHeader, Vec<Event>)> {
         let header = writer.header().clone();
         let session_id = writer.session_id().clone();
@@ -351,30 +356,26 @@ impl AgentLoop {
         Ok((header, events))
     }
 
-    /// Finish the calls the last checkpoint listed as still in flight.
+    /// 收尾上次 checkpoint 里仍列为在飞的调用。
     ///
-    /// The checkpoint, not the raw `tool.call` stream, is the authority on what
-    /// was open: a `pending` or `running` record whose call has no
-    /// `tool.result` is a call whose side effect may or may not have landed.
-    /// It is re-run with the idempotency key the checkpoint carries, so a host
-    /// that honours the key executes it at most once across a crash. A call the
-    /// log already answered — or a record that finished before the crash — is
-    /// never touched again: the recorded result stands.
+    /// 判断「哪些调用还开着」的权威是 checkpoint，而不是原始的 `tool.call`
+    /// 流：一条 `pending` 或 `running` 记录如果找不到对应的 `tool.result`，它的
+    /// 副作用可能落地了也可能没有。重跑时使用 checkpoint 携带的幂等键，遵守
+    /// 该键的宿主在崩溃前后最多只执行它一次。日志已经回答过的调用——或崩溃前
+    /// 就已结束的记录——绝不再碰：记录下来的结果就是最终结果。
     ///
-    /// A call that still needs approval is re-run only when the policy allows
-    /// it or the log already recorded an `allowed` decision for it. Otherwise
-    /// it stays unanswered and the fold hands the model a repair message, which
-    /// is safer than silently bypassing the approval gate.
+    /// 仍需要审批的调用，只有策略允许、或日志已记录过 `allowed` 决定时才重跑；
+    /// 否则保持无回答，由 fold 交给模型一条修复消息——这比悄悄绕过审批门更
+    /// 安全。
     async fn recover_orphaned_calls(
         &self,
         writer: &mut SessionWriter,
         header: &SessionHeader,
         state: &mut TurnState,
     ) -> Result<()> {
-        // Every call the log already answered, and how it ended. A checkpoint
-        // can lag behind the log (the process died between the `tool.result`
-        // and the checkpoint that closes the call), so an answered record is
-        // reconciled here and never executed again.
+        // 日志已回答的每个调用及其结局。checkpoint 可能落后于日志（进程死在
+        // `tool.result` 与关闭该调用的 checkpoint 之间），所以这里把已回答的
+        // 记录校正过来，绝不再执行。
         let mut answered: HashMap<CallId, ToolCallStatus> = HashMap::new();
         for event in &state.events {
             if let EventKind::ToolResult(data) = &event.kind {
@@ -396,10 +397,9 @@ impl AgentLoop {
                 }
             }
         }
-        // A checkpoint written before keys existed carries records without
-        // one. Stamp the key each call would have had, so a retry — and every
-        // later resume — is deduplicable on the same terms as a fresh call and
-        // finished records keep the key too.
+        // 在幂等键出现之前写下的 checkpoint 里，记录可能没有键。补上该调用本应
+        // 有的键，让重试——以及之后每一次续跑——都能按与全新调用相同的条件去重，
+        // 已完成的记录也保留这个键。
         let session_id = writer.session_id().as_str().to_string();
         for record in &mut state.records {
             if record.idempotency_key.is_some() {
@@ -419,8 +419,8 @@ impl AgentLoop {
                 arguments,
             ));
         }
-        // Record index, the envelope the original `tool.call` used (so the
-        // result lands in the same step), and the call itself.
+        // 记录下标、原 `tool.call` 使用的事件信封（这样结果落在同一个 step），
+        // 以及调用本身。
         let mut recover: Vec<(usize, EventIds, CallId, ToolCall)> = Vec::new();
         for (index, record) in state.records.iter().enumerate() {
             if answered.contains_key(&record.call_id)
@@ -456,10 +456,9 @@ impl AgentLoop {
                 },
             ));
         }
-        // The bus vets recovered calls on the same terms as fresh ones. A
-        // denial that already landed has a result and is never collected
-        // here, so only a crash between the announcement and the denial
-        // reaches this check; the call is answered, not executed.
+        // 总线对恢复的调用与全新调用按同一条件审查。已经落地的否决有结果，不会
+        // 在这里被收集，只有「宣告之后、否决之前」崩溃才会走到这个检查；此时
+        // 调用被回答，而不是被执行。
         let mut runnable: Vec<(usize, EventIds, CallId, ToolCall)> = Vec::new();
         for entry in recover {
             let (index, ref ids, ref call_id, ref call) = entry;
@@ -518,7 +517,7 @@ impl AgentLoop {
         let executed = executor.execute(&calls, &ctx, &self.cancel).await;
         for ((index, ids, call_id, _call), run) in runnable.iter().zip(executed) {
             let Some(run) = run else {
-                // Cancelled before this one ran; it stays open for a later resume.
+                // 在它开跑前就被取消了；保持未完成，留给之后的续跑。
                 continue;
             };
             let ToolRun {
@@ -566,7 +565,7 @@ impl AgentLoop {
         Ok(())
     }
 
-    /// Whether a call that needs approval may run again while resuming.
+    /// 续跑时，一个仍需审批的调用能否再次执行。
     fn call_may_run_on_resume(&self, call_id: &CallId, state: &TurnState) -> bool {
         match &self.approval {
             ApprovalPolicy::Allow => true,
@@ -582,7 +581,7 @@ impl AgentLoop {
         }
     }
 
-    /// Drive steps until the turn stops, writing every event as it lands.
+    /// 驱动 step 直到 turn 停下，每个事件一落地就写进日志。
     async fn drive(
         &self,
         writer: &mut SessionWriter,
@@ -595,8 +594,8 @@ impl AgentLoop {
         let turn_ids = state.turn_ids();
         let session_id = writer.session_id().as_str().to_string();
         let mut step_id = StepId::new();
-        // One compaction attempt per run: a model that keeps returning nothing
-        // usable must not cost a summarisation call on every step.
+        // 每次 run 只尝试一次压缩：总是返回不可用文本的模型，不能让每个 step
+        // 都白花一次摘要调用。
         let mut compaction_suspended = false;
 
         let (status, reason) = loop {
@@ -617,16 +616,15 @@ impl AgentLoop {
                 );
             }
 
-            // One step: checkpoint, model call, assistant message, tools.
+            // 一个 step：checkpoint、模型调用、assistant 消息、工具。
             state
                 .events
                 .push(writer.append(state.step_ids(&step_id), EventKind::StepStarted(Empty {}))?);
             notify(|| self.hooks.step_started(state.steps));
             let mut view = fold(header, &state.events);
-            // Plan mode is read-only: the gate below refuses mutating calls
-            // until a tool records `plan.mode = execute`. Reading the folded
-            // state every step means an exit within this run takes effect on
-            // the very next step, not the next turn.
+            // plan 模式只读：在某个工具记录 `plan.mode = execute` 之前，下面的
+            // 门禁会拒绝改状态的调用。每个 step 都重读折叠状态，所以本次 run
+            // 内的退出在下一个 step 就生效，而不是等到下一个 turn。
             let plan_read_only = view.state.plan_mode.as_deref() == Some("plan");
             let last_seq = writer.last_seq();
             state.events.push(writer.append(
@@ -647,13 +645,10 @@ impl AgentLoop {
                 self.system.as_deref(),
                 self.turn_context.as_deref(),
             );
-            // Once the request would be too large, replace the oldest stretch of
-            // the transcript with a summary and rebuild the plan from the log.
+            // 请求一旦过大，就用摘要替换掉最旧的一截对话，并从日志重建计划。
             if !compaction_suspended && plan.estimated_tokens > self.compaction.threshold_tokens {
-                // Cheap first: shorten the tool results the model has already
-                // read past. The log keeps them whole, so nothing is lost and
-                // this costs no model call. Only if the request is still too
-                // large does a summarising compaction run.
+                // 先做便宜的：缩短模型已经读过的工具结果。日志保留全文，不丢信息
+                // 也不花模型调用；只有请求仍然过大时才跑摘要压缩。
                 let pruned = compact::prune_tool_results(&mut plan.messages, &self.prune);
                 if pruned > 0 {
                     plan.estimated_tokens = context::estimate_tokens(
@@ -776,7 +771,7 @@ impl AgentLoop {
                 break (RunStatus::Completed, TurnReason::Completed);
             }
 
-            // Announce every call before running any of them.
+            // 先宣告所有调用，再执行其中任何一个。
             for (call_id, call) in &calls {
                 state.events.push(writer.append(
                     state.step_ids(&step_id),
@@ -792,9 +787,8 @@ impl AgentLoop {
                     call_id: call_id.clone(),
                     name: call.name.clone(),
                     state: ToolCallStatus::Pending,
-                    // The key outlives the call: a resume that finds the result
-                    // already landed ignores it, and one that has to re-run the
-                    // call reuses it so a host can deduplicate the side effect.
+                    // 键的生命周期长于调用：续跑发现结果已落地就忽略它，需要重跑
+                    // 时则复用它，让宿主能对副作用去重。
                     idempotency_key: Some(idempotency_key(
                         &session_id,
                         call_id.as_str(),
@@ -816,15 +810,13 @@ impl AgentLoop {
             )?);
 
             let cwd = view.state.cwd.clone().unwrap_or_else(|| header.cwd.clone());
-            // Approval gate. A call that needs approval is asked about in call
-            // order, one at a time, and a call that is not allowed still gets a
-            // paired tool result so the fold sees no missing answer.
+            // 审批门禁。需要审批的调用按调用顺序逐个询问；不允许执行的调用也
+            // 会拿到配对的工具结果，让 fold 看不到缺失的回答。
             let mut outcomes: Vec<Option<ToolRun>> = vec![None; calls.len()];
             let mut runnable: Vec<usize> = Vec::new();
             for (index, (call_id, call)) in calls.iter().enumerate() {
-                // The goal tool carries no side effect of its own: the loop
-                // owns the goal state, so the call is answered here against
-                // the folded goal rather than executed by a tool.
+                // goal 工具自身没有副作用：goal 状态归循环所有，所以这里直接
+                // 对照折叠出的 goal 回答这次调用，而不是交给工具执行。
                 if call.name == "goal" {
                     let ids = state.step_ids(&step_id);
                     outcomes[index] = Some(resolve_goal(
@@ -837,9 +829,8 @@ impl AgentLoop {
                     )?);
                     continue;
                 }
-                // Questions are answered before the approval gate: asking a
-                // human is not a side effect. The wait happens here, while the
-                // call is still pending, so the log records both halves of it.
+                // 问题在审批门禁之前就被回答：向人提问不算副作用。等待就发生
+                // 在这里、调用仍处于 pending 时，这样日志两半都会记录。
                 if self.tools.asks_user(&call.name) {
                     let ids = state.step_ids(&step_id);
                     outcomes[index] = Some(
@@ -937,11 +928,9 @@ impl AgentLoop {
                     }
                 }
             }
-            // Policy veto: the bus sees each call that passed the approval
-            // gate and the plan-mode check, one last time before anything
-            // executes. A denial is final for this step: the call is never
-            // handed to the executor, and its result is paired below like any
-            // other failed call.
+            // 策略否决：每个通过审批门禁与 plan 模式检查的调用，在任何东西
+            // 执行之前最后过一遍总线。否决对本次 step 是终局：调用绝不交给
+            // 执行器，它的结果会在下面像其他失败调用一样配对。
             let mut denials: Vec<Option<Denial>> = vec![None; calls.len()];
             let mut allowed: Vec<usize> = Vec::with_capacity(runnable.len());
             for index in runnable {
@@ -986,8 +975,8 @@ impl AgentLoop {
                     duration_ms,
                 } = run;
                 any_failed |= outcome.is_error;
-                // The executor reports its own finishes; only calls it did not
-                // run (those the approval gate rejected) are reported here.
+                // 执行器自己会上报它跑完的调用；这里只补报它没执行的调用（审批
+                // 门禁拒掉的那些）。
                 if !executor_ran[index] {
                     notify(|| {
                         self.hooks.tool_call_finished(
@@ -1114,8 +1103,8 @@ impl AgentLoop {
         )?;
         notify(|| self.hooks.run_finished(status, &state.final_text));
 
-        // Naming is a separate, best-effort tail on a brand-new run: the turn
-        // has already landed, so a failure here must not touch its result.
+        // 命名是全新 run 之后独立、best-effort 的尾巴：turn 已经落盘，这里的
+        // 失败绝不能碰它的结果。
         if is_new_run {
             self.maybe_name_session(writer, header, &state, &step_id)
                 .await;
@@ -1133,7 +1122,7 @@ impl AgentLoop {
         })
     }
 
-    /// One provider call, forwarding deltas to the hooks as they arrive.
+    /// 一次 provider 调用，增量一到就转发给 hooks。
     async fn stream(&self, plan: &ContextPlan) -> Result<ModelReply> {
         if self.cancel.load(Ordering::SeqCst) {
             return Err(AgentError::Cancelled);
@@ -1149,16 +1138,15 @@ impl AgentLoop {
         let provider = self.provider.clone();
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let task = tokio::spawn(async move { provider.stream(request, tx).await });
-        // Deltas seen so far, kept so a cancel can still record what the model
-        // already said. The log stores one assistant message per step, not the
-        // token stream, so the partial text is only written when the run stops.
+        // 暂存已收到的增量，好让取消时仍能记录模型已经说过的话。日志每个 step
+        // 只存一条 assistant 消息而不是 token 流，所以部分文本只在 run 停下时
+        // 才写。
         let mut text = String::new();
         let mut reasoning = String::new();
         loop {
-            // A provider that has gone quiet produces no event to react to, so
-            // cancellation is polled while waiting rather than checked per
-            // event: an interrupted turn stops within one poll interval, not
-            // whenever the model happens to say something next.
+            // 沉寂的 provider 不会产生可响应的事件，所以取消是在等待时轮询、而
+            // 不是每个事件检查一次：被打断的 turn 在一个轮询间隔内就停，而不是
+            // 等模型下次恰好说话。
             let event = match tokio::time::timeout(CANCEL_POLL, rx.recv()).await {
                 Ok(event) => event,
                 Err(_poll) => {
@@ -1202,11 +1190,10 @@ impl AgentLoop {
         }
     }
 
-    /// Name the session once, after a new run already wrote its terminal events.
+    /// 新 run 已写完终态事件之后，给会话命名一次。
     ///
-    /// Every failure is swallowed: a title is a convenience, not part of a
-    /// turn's contract, so this never returns an error and never alters the
-    /// [`RunResult`] the run already produced.
+    /// 所有失败都被吞掉：标题只是便利功能，不属于 turn 的契约，所以这个函数
+    /// 从不返回错误，也绝不改动 run 已经产出的 [`RunResult`]。
     async fn maybe_name_session(
         &self,
         writer: &mut SessionWriter,
@@ -1250,8 +1237,7 @@ impl AgentLoop {
             temperature: Some(0.0),
             max_tokens: Some(policy.max_tokens),
         };
-        // Deliberately not `stream`: naming carries no hooks, no cancellation
-        // handling, and no accounting of its own.
+        // 故意不走 `stream`：起标题没有 hooks、不处理取消，也没有自己的记账。
         let provider = self.provider.clone();
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let task = tokio::spawn(async move { provider.stream(request, tx).await });
@@ -1280,11 +1266,10 @@ impl AgentLoop {
         }
     }
 
-    /// Replace the selected older block with one summary message.
+    /// 用一条摘要消息替换选中的旧块。
     ///
-    /// The summary call comes first; the `compaction.done` event lands only once
-    /// usable text is in hand, so a failed summarisation leaves no placeholder in
-    /// the log. A `None` result means the model returned nothing usable.
+    /// 先做摘要调用；只有拿到可用文本后才落 `compaction.done` 事件，所以失败的
+    /// 摘要不会在日志里留下占位。返回 `None` 表示模型没有给出可用文本。
     async fn compact(
         &self,
         writer: &mut SessionWriter,
@@ -1326,10 +1311,10 @@ impl AgentLoop {
     }
 }
 
-/// Turn a tool's requested effect into an event the loop may write.
+/// 把工具请求的副作用转成循环可以写入的事件。
 ///
-/// Only state events a tool could legitimately own are accepted here; anything
-/// else is dropped with a warning rather than trusted.
+/// 这里只接受工具可能合法拥有的状态事件；其他一切都只记一条 warning 后丢弃，
+/// 绝不轻信。
 fn effect_event(effect: &ToolEffect) -> Option<EventKind> {
     match effect.kind.as_str() {
         "todo.written" => serde_json::from_value::<TodoWrittenData>(effect.data.clone())
@@ -1361,8 +1346,8 @@ fn effect_event(effect: &ToolEffect) -> Option<EventKind> {
     }
 }
 
-/// Stable id for a goal: the same objective in the same session names the same
-/// goal, so a replay edits it instead of piling up duplicates.
+/// goal 的稳定 id：同一会话里同一个 objective 指向同一个 goal，重放时是编辑
+/// 它而不是堆出一堆重复项。
 fn goal_id_for(session_id: &str, objective: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(session_id.as_bytes());
@@ -1371,13 +1356,12 @@ fn goal_id_for(session_id: &str, objective: &str) -> String {
     format!("goal_{}", &hex::encode(hasher.finalize())[..16])
 }
 
-/// Tools that would change the workspace (or start a process) while the agent
-/// is supposed to be planning. Reads, todo updates and deliverables stay
-/// available: a plan is written, tracked and presented without touching files.
+/// agent 本应只在做计划、这些工具却会改工作区（或起进程）。读取、todo 更新与
+/// deliverable 保持可用：计划可以在不碰文件的前提下被写下、跟踪和呈现。
 fn blocked_in_plan_mode(name: &str, arguments: &Value) -> bool {
     match name {
         "write_file" | "edit_file" | "shell" | "shell_persistent" | "jobs" => true,
-        // Memory is both a read and a write surface; only its reads are safe.
+        // memory 既能读也是写面：只有读操作在 plan 模式下安全。
         "memory" => !matches!(
             arguments.get("action").and_then(Value::as_str),
             Some("search" | "recall" | "list" | "read")
@@ -1386,6 +1370,7 @@ fn blocked_in_plan_mode(name: &str, arguments: &Value) -> bool {
     }
 }
 
+/// plan 模式下被拒绝的调用，包装成与其他已完成调用同形的结果。
 fn plan_mode_failure(name: &str) -> ToolRun {
     approval_failure(
         &format!(
@@ -1395,11 +1380,10 @@ fn plan_mode_failure(name: &str) -> ToolRun {
     )
 }
 
-/// Resolve one `goal` call against the goal already folded from the log.
+/// 依据日志已折叠出的 goal 解析一次 `goal` 调用。
 ///
-/// The tool is never executed; the loop writes `goal.changed` and the normal
-/// result path pairs the call. Rounds started are carried over, not reset: they
-/// count how many continuation rounds were already spent on this goal.
+/// 工具从不执行；循环写 `goal.changed`，再由正常的结果路径给调用配对结果。
+/// 已开始的轮次是继承而不是清零：它数的是这个 goal 已经花掉多少续跑轮次。
 fn resolve_goal(
     writer: &mut SessionWriter,
     state: &mut TurnState,
@@ -1487,7 +1471,7 @@ fn resolve_goal(
     })
 }
 
-/// A `goal` call that cannot be resolved, shaped like any other finished call.
+/// 无法解析的 `goal` 调用，包装成与其他已完成调用同形的结果。
 fn goal_mode_failure(message: &str, code: &str) -> ToolRun {
     ToolRun {
         outcome: ToolOutcome::error(message),
@@ -1496,8 +1480,8 @@ fn goal_mode_failure(message: &str, code: &str) -> ToolRun {
     }
 }
 
-/// A call the approval policy did not let run, shaped like any other finished
-/// tool execution so it can be paired with its announcement.
+/// 审批策略没有放行的调用，包装成与其他已完成工具执行同形的结果，好与它的
+/// 宣告配对。
 fn approval_failure(message: &str, code: &str) -> ToolRun {
     ToolRun {
         outcome: ToolOutcome::error(message),
@@ -1506,8 +1490,8 @@ fn approval_failure(message: &str, code: &str) -> ToolRun {
     }
 }
 
-/// A call the event bus vetoed, shaped like any other finished tool execution
-/// so it is paired with its announcement and the fold sees no missing answer.
+/// 被事件总线否决的调用，包装成与其他已完成工具执行同形的结果，好与它的宣告
+/// 配对，让 fold 看不到缺失的回答。
 fn hook_denial_run(reason: &str) -> ToolRun {
     let reason = reason.trim();
     let text = if reason.is_empty() {
@@ -1522,11 +1506,11 @@ fn hook_denial_run(reason: &str) -> ToolRun {
     }
 }
 
-/// Resolve one `ask_user_question` call: request, wait, answer, result.
+/// 解析一次 `ask_user_question` 调用：请求、等待、回答、结果。
 ///
-/// The tool is never executed. Both question events land before the tool result
-/// so a crash between them leaves a question the fold still reports as pending,
-/// and a resumed run sees the missing result through the usual repair path.
+/// 工具从不执行。两个 question 事件都在工具结果之前落盘，所以它们之间崩溃时，
+/// fold 仍会把问题报告为 pending，续跑的 run 会经通常的修复路径看到缺失的
+/// 结果。
 async fn resolve_question(
     writer: &mut SessionWriter,
     state: &mut TurnState,
@@ -1622,7 +1606,7 @@ async fn resolve_question(
     })
 }
 
-/// Everything one turn accumulates while it runs.
+/// 一个 turn 运行期间累积的全部状态。
 struct TurnState {
     run_id: RunId,
     turn_id: TurnId,
@@ -1652,7 +1636,7 @@ impl TurnState {
         }
     }
 
-    /// Rebuild the state of an open run from the log alone.
+    /// 只凭日志重建一个未完成 run 的状态。
     fn resume(open: OpenRun, header: &SessionHeader, events: Vec<Event>) -> Self {
         let view = fold(header, &events);
         let final_text = view
@@ -1698,7 +1682,7 @@ impl TurnState {
     }
 }
 
-/// The parts of an unfinished run that a resume has to carry forward.
+/// 续跑必须带过来的、未完成 run 的各个部分。
 struct OpenRun {
     run_id: RunId,
     turn_id: TurnId,
@@ -1708,7 +1692,7 @@ struct OpenRun {
     records: Vec<ToolCallRecord>,
 }
 
-/// Find a run that started and never finished.
+/// 找出一个已开始却从未结束的 run。
 fn open_run(events: &[Event]) -> Option<OpenRun> {
     let start = events
         .iter()
@@ -1759,6 +1743,7 @@ fn open_run(events: &[Event]) -> Option<OpenRun> {
     })
 }
 
+/// 把预算停止原因映射成 `run.finished` 的 turn 原因。
 fn budget_reason(stop: BudgetStop, limits: &BudgetLimits, steps: u32) -> TurnReason {
     match stop {
         BudgetStop::Steps => TurnReason::MaxSteps {
@@ -1778,12 +1763,11 @@ fn budget_reason(stop: BudgetStop, limits: &BudgetLimits, steps: u32) -> TurnRea
     }
 }
 
-/// The reply a cancelled provider call reports: whatever text already arrived,
-/// no tool calls (they would be half-parsed), and an `aborted` finish reason.
+/// 被取消的 provider 调用报告的回复：已经到达的文本、没有工具调用（工具调用
+/// 只会被解析到一半）、以及 `aborted` 的 finish reason。
 ///
-/// The loop sees this like any other reply, so a cancelled step still writes
-/// its `assistant.message` when the model had said something and writes none
-/// when it had not — exactly the rule the log contract states.
+/// 循环把它当普通回复看待，所以被取消的 step 在模型已说过话时仍写
+/// `assistant.message`，没说话时就不写——正是日志契约规定的规则。
 fn interrupted_reply(text: String, reasoning: String) -> ModelReply {
     ModelReply {
         text,
@@ -1794,6 +1778,7 @@ fn interrupted_reply(text: String, reasoning: String) -> ModelReply {
     }
 }
 
+/// 把 agent 错误映射成 run 的终态与 turn 的停止原因。
 fn failure(err: AgentError) -> (RunStatus, TurnReason) {
     match err {
         AgentError::Cancelled => (
@@ -1813,6 +1798,7 @@ fn failure(err: AgentError) -> (RunStatus, TurnReason) {
     }
 }
 
+/// 用当前用量与在飞记录组装一条 `run.checkpoint` 数据。
 fn checkpoint(
     last_seq: u64,
     status: RunStatus,

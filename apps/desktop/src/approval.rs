@@ -1,9 +1,8 @@
-//! The window as an approval authority.
+//! 把窗口作为审批权威。
 //!
-//! A tool that wants confirmation emits `approval-requested` to the window and
-//! parks a oneshot sender here. The `approval_decide` command resolves it. No
-//! answer, a closed window, or a timeout all mean "unavailable", which the
-//! runner treats as a refusal: the desktop never silently allows a call.
+//! 需要确认的工具向窗口发 `approval-requested`，并在这里挂起一个 oneshot 发送端；
+//! `approval_decide` 命令负责放行。没人回答、窗口已关或等待超时都表示“不可用”，
+//! runner 将其视为拒绝：桌面端绝不静默放行调用。
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -15,35 +14,35 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::oneshot;
 
-/// How long a tool waits for the window to answer.
+/// 工具等待窗口回答的最长时间。
 ///
-/// Mirrors `drust_headless::APPROVAL_TIMEOUT` (crates/drust-headless/src/config.rs:38);
-/// that constant is not re-exported, and the crates are not ours to change, so
-/// the same value is restated here. The runner applies its own deadline too.
+/// 与 `drust_headless::APPROVAL_TIMEOUT`（crates/drust-headless/src/config.rs:38）保持一致；
+/// 那个常量没有重新导出，而这些 crate 不归本工程改，所以这里复述同一个值。
+/// runner 自己还会再套一层截止时间。
 const TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Payload the window receives.
+/// 窗口收到的审批负载。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalRequested {
-    /// Stable id the window echoes back with `approval_decide`.
+    /// id 稳定不变，窗口用它在 `approval_decide` 中回传决定。
     pub approval_id: String,
-    /// Tool asking for permission.
+    /// 请求授权的工具名。
     pub tool_name: String,
-    /// Arguments, as the model wrote them (usually a JSON object string).
+    /// 工具参数，保持模型写下的原样（通常是 JSON 对象字符串）。
     pub arguments: String,
-    /// Why the tool wants confirmation, when the tool says.
+    /// 工具说明的申请理由（若工具给了）。
     pub reason: Option<String>,
 }
 
-/// Keeps the pending confirmations and the handle used to ask the window.
+/// 保存待处理的确认请求，以及用来询问窗口的句柄。
 pub struct TauriApprover {
     app: AppHandle,
     pending: Mutex<HashMap<String, oneshot::Sender<bool>>>,
 }
 
 impl TauriApprover {
-    /// Build an approver bound to one window.
+    /// 构造绑定到某个窗口的审批器。
     pub fn new(app: AppHandle) -> Self {
         Self {
             app,
@@ -51,7 +50,7 @@ impl TauriApprover {
         }
     }
 
-    /// Resolve one pending request. Returns whether the id was waiting.
+    /// 结束一个待处理请求，返回该 id 是否仍在等待。
     pub fn resolve(&self, approval_id: &str, allowed: bool) -> bool {
         let sender = self
             .pending
@@ -83,7 +82,7 @@ impl Approver for TauriApprover {
             pending.insert(approval_id.clone(), tx);
         }
         if self.app.emit("approval-requested", payload).is_err() {
-            // No window to ask: drop the slot so a stray id cannot leak.
+            // 没有窗口可问：移除槽位，避免残留 id 泄漏。
             if let Ok(mut pending) = self.pending.lock() {
                 pending.remove(&approval_id);
             }
@@ -92,7 +91,7 @@ impl Approver for TauriApprover {
         let outcome = match tokio::time::timeout(TIMEOUT, rx).await {
             Ok(Ok(true)) => ApprovalOutcome::Allowed,
             Ok(Ok(false)) => ApprovalOutcome::Rejected,
-            // The sender was dropped (window gone) or the wait timed out.
+            // 发送端被丢弃（窗口没了），或等待超时。
             Ok(Err(_)) | Err(_) => ApprovalOutcome::Unavailable,
         };
         if let Ok(mut pending) = self.pending.lock() {

@@ -1,4 +1,4 @@
-//! Run traces: metadata about model and tool calls, never their content.
+//! 运行 trace：模型与工具调用的元数据，绝不包含它们的内容。
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -8,74 +8,73 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 
-/// One observable event of a run.
+/// 一次运行中可观测的事件。
 ///
-/// Every content-bearing field is a hash or a count. Prompts, completions, and
-/// tool arguments are never part of a trace, so a trace file can be shared
-/// without leaking session content.
+/// 所有可能携带内容的字段都只存 hash 或计数：prompt、补全与工具参数从不进入 trace，
+/// 所以 trace 文件可以对外分享而不泄露会话内容。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TraceEvent {
-    /// A run started against a provider and model.
+    /// 一次针对 provider 与 model 的运行开始。
     RunStarted {
-        /// Provider id, for example `openai`.
+        /// provider id，例如 `openai`。
         provider: String,
-        /// Model id, for example `gpt-4o-mini`.
+        /// model id，例如 `gpt-4o-mini`。
         model: String,
     },
 
-    /// One model call completed.
+    /// 一次模型调用完成。
     ModelCall {
-        /// Step number inside the run.
+        /// 运行内的步号。
         step: u32,
-        /// Wall-clock duration of the call in milliseconds.
+        /// 该次调用的墙钟耗时（毫秒）。
         duration_ms: u64,
-        /// Prompt tokens billed for the call.
+        /// 本次调用计费的 prompt token 数。
         input_tokens: u64,
-        /// Completion tokens billed for the call.
+        /// 本次调用计费的 completion token 数。
         output_tokens: u64,
-        /// Provider-reported finish reason.
+        /// provider 返回的 finish reason。
         finish_reason: String,
-        /// `hash_text` of the request payload.
+        /// 请求载荷的 `hash_text`。
         request_hash: String,
     },
 
-    /// One tool call completed.
+    /// 一次工具调用完成。
     ToolCall {
-        /// Correlation id shared with the session log's tool call record.
+        /// 与会话日志中该工具调用记录共享的关联 id。
         call_id: String,
-        /// Tool name.
+        /// 工具名。
         name: String,
-        /// Wall-clock duration of the call in milliseconds.
+        /// 该次调用的墙钟耗时（毫秒）。
         duration_ms: u64,
-        /// Whether the tool reported an error.
+        /// 工具是否报告了错误。
         is_error: bool,
-        /// `hash_text` of the tool arguments.
+        /// 工具参数的 `hash_text`。
         args_hash: String,
     },
 
-    /// A run finished.
+    /// 一次运行结束。
     RunFinished {
-        /// Terminal status, for example `completed` or `failed`.
+        /// 终止状态，例如 `completed` 或 `failed`。
         status: String,
-        /// Total wall-clock duration of the run in milliseconds.
+        /// 整次运行的总墙钟耗时（毫秒）。
         wall_ms: u64,
     },
 }
 
-/// Append-only writer for one run's trace file.
+/// 单个运行 trace 文件的只追加写入器。
 pub struct TraceWriter {
-    /// Append-mode handle to the trace file.
+    /// trace 文件的追加模式句柄。
     file: File,
-    /// Path of the trace file.
+    /// trace 文件路径。
     path: PathBuf,
 }
 
 impl TraceWriter {
-    /// Create or reopen `<dir>/<run_id>.jsonl` for appending.
+    /// 以追加方式创建或重新打开 `<dir>/<run_id>.jsonl`。
     ///
-    /// The directory is created when missing. An existing file is opened in
-    /// append mode, so reopening a run never truncates its earlier trace.
+    /// 目录缺失时自动创建；已存在的文件以追加模式打开，因此重开一个运行不会截断
+    /// 它先前的 trace。
     pub fn create(dir: &Path, run_id: &str) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
         let path = dir.join(format!("{run_id}.jsonl"));
@@ -83,10 +82,9 @@ impl TraceWriter {
         Ok(Self { file, path })
     }
 
-    /// Append one event as a single compact JSON line and make it durable.
+    /// 把一个事件作为单行紧凑 JSON 追加，并保证落盘。
     ///
-    /// Each line is flushed and synced before returning, so a crash after
-    /// `record` returns cannot lose the event.
+    /// 每行在返回前 flush 并 sync_data，因此 `record` 返回后即使崩溃也不会丢该事件。
     pub fn record(&mut self, event: &TraceEvent) -> Result<()> {
         serde_json::to_writer(&mut self.file, event)?;
         self.file.write_all(b"\n")?;
@@ -95,7 +93,7 @@ impl TraceWriter {
         Ok(())
     }
 
-    /// Path of the trace file this writer appends to.
+    /// 该写入器所追加的 trace 文件路径。
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -103,6 +101,9 @@ impl TraceWriter {
 
 #[cfg(test)]
 mod tests {
+    //! trace 写入、事件序列化与文件落盘语义的测试。
+    //!
+    //! 覆盖：事件顺序往返、重开不截断、目录自动创建、`kind` 标签与单行紧凑格式。
     use super::*;
 
     fn sample_events() -> Vec<TraceEvent> {
@@ -141,6 +142,7 @@ mod tests {
             .collect()
     }
 
+    // ---- 追加写入与重开语义 ----
     #[test]
     fn events_round_trip_in_order() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -196,6 +198,7 @@ mod tests {
         assert!(writer.path().exists());
     }
 
+    // ---- 序列化格式（kind 标签、单行紧凑）----
     #[test]
     fn serialized_kind_is_snake_case_string() {
         let events = vec![

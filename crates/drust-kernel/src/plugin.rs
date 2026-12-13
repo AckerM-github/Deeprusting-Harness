@@ -1,72 +1,67 @@
-//! What a plugin is.
+//! 插件的定义。
 //!
-//! A plugin has five pieces, mirroring DSH: an id, a hard dependency list, an
-//! optional dependency list, a config schema (kept as a JSON Schema for now),
-//! and an `apply` that registers services, tools, or hooks through the context.
+//! 一个插件由五部分组成（对齐 DSH）：稳定 id、硬依赖列表、可选依赖列表、
+//! 配置 JSON Schema，以及通过 [`Ctx`] 注册服务、工具或钩子的 `apply`。
+//! 本文件只定义接口与挂载容器，不负责依赖排序（`kernel`）与配置校验
+//! （`validate`）。
 
 use serde_json::Value;
 
 use crate::ctx::Ctx;
 use crate::error::Result;
 
-/// One unit of capability.
+/// 一个能力单元：内核装配与依赖排序的最小单位。
 pub trait Plugin: Send + Sync {
-    /// Stable id, used in configuration and diagnostics.
+    /// 稳定 id，用于配置与诊断输出。
     fn id(&self) -> &'static str;
 
-    /// Ids that must be applied before this one.
+    /// 必须先于本插件应用的插件 id。
     ///
-    /// A missing hard requirement aborts the build; use
-    /// [`Plugin::optional_requires`] for a dependency the plugin can work
-    /// without.
+    /// 硬依赖缺失会直接中止构建；若插件缺少某项能力仍能工作，改用
+    /// [`Plugin::optional_requires`]。
     fn requires(&self) -> &'static [&'static str] {
         &[]
     }
 
-    /// Service names this plugin can use if something provides them.
+    /// 本插件可以使用、但不强求存在的服务名。
     ///
-    /// A name is met when another active plugin lists it in
-    /// [`Plugin::provides`], or when it is the id of an active plugin. When a
-    /// name is not met, the kernel skips this plugin and records the missing
-    /// names in the [`BuildReport`](crate::BuildReport) instead of failing the
-    /// build.
+    /// 名字满足的条件：其他活跃插件在 [`Plugin::provides`] 里声明了它，或者它
+    /// 本身是一个活跃插件的 id。不满足时内核跳过本插件，并把缺失名字记进
+    /// [`BuildReport`](crate::BuildReport)，而不是让整个构建失败。
     ///
-    /// A satisfied optional requirement also orders the provider before this
-    /// plugin, exactly like a hard requirement.
+    /// 满足的可选依赖和硬依赖一样，会把对应提供方排在本插件之前。
     fn optional_requires(&self) -> &'static [&'static str] {
         &[]
     }
 
-    /// Service names this plugin registers once it is applied.
+    /// 本插件应用后会注册的服务名。
     ///
-    /// The kernel matches other plugins' optional requirements against these
-    /// names, and hosts can use them for diagnostics and settings pages. The
-    /// names are declarative: they do not have to be registered through
-    /// [`Ctx::provide_raw`](crate::Ctx::provide_raw), though that is the usual
-    /// way to share a raw service.
+    /// 内核用它匹配其他插件的可选依赖，宿主也可用于诊断与设置页。这些名字是
+    /// 声明式的：不要求真的通过 [`Ctx::provide_raw`](crate::Ctx::provide_raw)
+    /// 注册，虽然那是共享裸服务的常规做法。
     fn provides(&self) -> &'static [&'static str] {
         &[]
     }
 
-    /// JSON Schema for this plugin's configuration section.
+    /// 本插件配置节对应的 JSON Schema（可选）。
     fn schema(&self) -> Option<Value> {
         None
     }
 
-    /// Register everything this plugin contributes.
+    /// 注册本插件贡献的全部能力。
     fn apply(&self, ctx: &Ctx, config: &Value) -> Result<()>;
 }
 
-/// A plugin plus its configuration, as mounted in a kernel.
+/// 挂载进内核的插件及其配置。
 pub struct Mounted {
-    /// The plugin.
+    /// 插件本体。
     pub plugin: Box<dyn Plugin>,
-    /// Configuration section for it.
+    /// 该插件的配置节。
     pub config: Value,
 }
 
 impl Mounted {
-    /// Mount a plugin with no configuration.
+    /// 以空配置挂载插件。
     pub fn bare(plugin: impl Plugin + 'static) -> Self {
         Self {
             plugin: Box::new(plugin),
@@ -74,7 +69,7 @@ impl Mounted {
         }
     }
 
-    /// Mount a plugin with a configuration section.
+    /// 带配置节挂载插件。
     pub fn with_config(plugin: impl Plugin + 'static, config: Value) -> Self {
         Self {
             plugin: Box::new(plugin),

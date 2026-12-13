@@ -1,4 +1,10 @@
-//! One headless turn end to end: pick a session, build the stack, run.
+//! headless 单轮 turn 的完整链路：选会话 → 装配运行时 → 跑 agent loop → 收尾。
+//!
+//! 本文件只做编排：模型调用、工具执行、事件格式都属下层；这里拿到的每个配置项与
+//! 观察者都原样下传，不做能力决策。
+//!
+//! 关键不变量：会话事件只由 loop 与 runtime 写，headless 不重写日志；流式路径的
+//! 终止事件由本文件补发，因为只有 run 的调用方知道这一轮是怎么结束的。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,35 +23,35 @@ use crate::config::HeadlessConfig;
 use crate::error::{HeadlessError, Result};
 use crate::stream::{StreamHooks, TurnEvent};
 
-/// What one headless turn produced.
+/// 一轮 headless turn 的产出，供 CLI 的文本/JSON 输出直接使用。
 #[derive(Debug, Clone)]
 pub struct TurnOutcome {
-    /// Session the turn belongs to.
+    /// 本轮所属的会话 id。
     pub session_id: String,
-    /// Run id.
+    /// 本轮 run 的 id（日志里的 run_id）。
     pub run_id: String,
-    /// Terminal status.
+    /// 终止状态。
     pub status: RunStatus,
-    /// Why the turn stopped.
+    /// 停止原因，已格式化成可读文本。
     pub reason: String,
-    /// Final assistant text.
+    /// 最后一次 assistant 的文本。
     pub text: String,
-    /// Model calls.
+    /// 模型调用次数。
     pub steps: u32,
-    /// Tool calls.
+    /// 工具调用次数。
     pub tool_calls: u32,
-    /// Prompt tokens.
+    /// 输入（prompt）token 数。
     pub input_tokens: u64,
-    /// Completion tokens.
+    /// 输出（completion）token 数。
     pub output_tokens: u64,
-    /// Wall-clock milliseconds.
+    /// 墙钟耗时，毫秒。
     pub wall_ms: u64,
-    /// Where the log lives.
+    /// 会话日志的路径。
     pub session_path: String,
 }
 
 impl TurnOutcome {
-    /// One line for a terminal.
+    /// 给终端看的一行摘要。
     pub fn summary(&self) -> String {
         format!(
             "{} steps={} tools={} tokens={}/{} {}ms session={}",
@@ -59,7 +65,7 @@ impl TurnOutcome {
         )
     }
 
-    /// Machine-readable form.
+    /// 机器可读形式；`type` 字段固定为 `turn`，CLI 的 JSON 模式依赖它。
     pub fn to_json(&self) -> serde_json::Value {
         json!({
             "type": "turn",
@@ -78,29 +84,34 @@ impl TurnOutcome {
     }
 }
 
-/// A handle a caller keeps so it can stop the turn it started.
+/// 调用方持有的取消句柄，用来停掉自己启动的 turn。
 ///
-/// The loop owns the actual flag; this is bound to it just before the run
-/// begins, which is why it can be created before the session exists.
+/// 真正的标志位归 loop 所有；句柄在 run 真正开始前才 bind 上去，因此可以在会话
+/// 创建之前就构造好并交给上层（例如 HTTP handler），那时 cancel 只是空操作。
 #[derive(Clone, Default)]
 pub struct CancelToken {
     flag: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 impl CancelToken {
-    /// An unbound token.
+    /// 尚未绑定任何 run 的句柄。
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Point the token at a loop's flag.
+    /// 把句柄指向 loop 的取消标志位。
+    ///
+    /// 锁中毒时静默放弃：中毒只说明别处 panic 过，取消标志不是关键状态，
+    /// 不值得在这里再 panic 一次把错误传播得更远。
     pub fn bind(&self, flag: Arc<AtomicBool>) {
         if let Ok(mut slot) = self.flag.lock() {
             *slot = Some(flag);
         }
     }
 
-    /// Ask the running turn to stop. Returns whether a run was attached.
+    /// 请求停掉正在跑的 turn；返回当时是否有 run 挂在句柄上。
+    ///
+    /// 返回 `false` 只表示“还没有可停的 run”，不是错误。
     pub fn cancel(&self) -> bool {
         let Some(flag) = self.flag.lock().ok().and_then(|slot| slot.clone()) else {
             return false;
@@ -109,13 +120,18 @@ impl CancelToken {
         true
     }
 
-    /// Whether a run is currently attached.
+    /// 当前是否已经绑定了 run。
     pub fn is_bound(&self) -> bool {
         self.flag.lock().is_ok_and(|slot| slot.is_some())
     }
 }
 
-/// Run a single turn, creating the session when none is named.
+/// 跑单轮：给了 session 就续写该会话，否则新建会话。
+///
+/// # Errors
+///
+/// 配置非法、会话 id 非法、provider/工具/MCP 装配失败或 loop 失败时返回错误，
+/// 会话日志里可能已经留下部分事件。
 pub async fn run_turn(
     config: &HeadlessConfig,
     prompt: &str,
@@ -124,7 +140,9 @@ pub async fn run_turn(
     run_turn_with(config, prompt, session, None).await
 }
 
-/// Run a single turn with an extra observer alongside telemetry.
+/// 与 [`run_turn`] 相同，但额外挂一个观察者（例如嵌入式 UI 的事件桥）。
+///
+/// 观察者与 runtime 自带的遥测 hooks 会被合成一条链，双方各自收到一次事件。
 pub async fn run_turn_with(
     config: &HeadlessConfig,
     prompt: &str,
@@ -143,10 +161,10 @@ pub async fn run_turn_with(
     Ok(outcome(&writer, result))
 }
 
-/// Run a turn and stream what happens to a channel.
+/// 跑单轮，并把过程事件流式发到 channel。
 ///
-/// The terminal event is emitted here rather than by the loop, because only the
-/// caller of the run knows how the run ended.
+/// 终止事件在这里补发而不是由 loop 发：只有 run 的调用方知道整轮是怎么结束的
+/// （包括没走到 loop 正常返回的情况）。
 pub async fn run_turn_streaming(
     config: &HeadlessConfig,
     prompt: &str,
@@ -155,9 +173,8 @@ pub async fn run_turn_streaming(
     cancel: CancelToken,
 ) -> Result<TurnOutcome> {
     check(config, Some(prompt), session)?;
-    // One bus per turn: a child spawned by this turn relays its live progress
-    // into it, and the pump below turns that into turn events. The log keeps
-    // only terminal task.state effects; nothing here is ever persisted.
+    // 每轮一条独立总线：本轮派生的子 agent 把实时进度广播进来，下面的 pump 再把
+    // 它转成 turn 事件。日志里只保留最终的 task.state 效果，这里的进度一律不落盘。
     let (bus, mut progress_events) =
         tokio::sync::broadcast::channel::<drust_runtime::drust_team::AgentProgress>(128);
     let mut runtime = build_runtime_with_bus(config, session, None, Some(bus)).await?;
@@ -192,8 +209,8 @@ pub async fn run_turn_streaming(
         }
         Err(err) => Err(err.into()),
     };
-    // The turn is over; a child that outlives it must not keep feeding events
-    // to a channel nobody reads.
+    // turn 已结束，但子 agent 可能活得更久；留着 pump 只会往没人读的 channel 里
+    // 继续灌事件，所以收尾前直接 abort。
     progress_pump.abort();
     match result {
         Ok(result) => {
@@ -207,12 +224,11 @@ pub async fn run_turn_streaming(
     }
 }
 
-/// Run one turn that a schedule fired.
+/// 跑一次由定时任务触发的 turn。
 ///
-/// The session is fresh and its header says `origin = schedule`; the log opens
-/// with a `schedule.fired` record so a later reader can tell why the user never
-/// typed this prompt. Everything else is the ordinary turn path, including the
-/// workspace diff.
+/// 会话是全新的，header 里写 `origin = schedule`；日志第一条是 `schedule.fired`，
+/// 让后来的读者知道这条 prompt 不是用户敲的。其余流程与普通 turn 完全一致，
+/// 包括 workspace diff。
 pub async fn run_scheduled_turn(
     config: &HeadlessConfig,
     prompt: &str,
@@ -244,8 +260,8 @@ pub async fn run_scheduled_turn(
     Ok(outcome(&writer, result))
 }
 
-/// Watch the process working directory; a non-git cwd or a disabled config
-/// simply records nothing.
+/// 监视进程工作目录的变化；配置关闭时返回 disabled，非 git 目录也只是记录为空，
+/// 两者都不算错误。
 fn workspace_watch(config: &HeadlessConfig) -> WorkspaceWatch {
     if !config.workspace_diff {
         return WorkspaceWatch::disabled();
@@ -254,8 +270,8 @@ fn workspace_watch(config: &HeadlessConfig) -> WorkspaceWatch {
     WorkspaceWatch::new(root)
 }
 
-/// A session id is checked before anything else so a typo is reported as a
-/// typo and not as an unrelated provider problem.
+/// 先校验会话 id，再校验配置：这样拼错的 id 会报成 InvalidSessionId，而不是被
+/// 后面的 provider 装配错误盖住。
 fn check(config: &HeadlessConfig, prompt: Option<&str>, session: Option<&str>) -> Result<()> {
     if let Some(id) = session {
         check_session_id(id)?;
@@ -271,17 +287,22 @@ fn check(config: &HeadlessConfig, prompt: Option<&str>, session: Option<&str>) -
     Ok(())
 }
 
+// 只校验 id 的格式；会话是否存在交给 runtime 打开时判断，避免两处重复查磁盘。
 fn check_session_id(id: &str) -> Result<()> {
     SessionId::parse(id).map_err(|_| HeadlessError::InvalidSessionId(id.to_string()))?;
     Ok(())
 }
 
-/// Continue the unfinished run of an existing session, without a new prompt.
+/// 不带新 prompt，续跑已有会话里未完成的 run。
+///
+/// # Errors
+///
+/// 会话不存在、没有可续的 run 或 loop 失败时返回错误。
 pub async fn resume_turn(config: &HeadlessConfig, session: &str) -> Result<TurnOutcome> {
     resume_turn_with(config, session, None).await
 }
 
-/// Continue an unfinished run with an extra observer.
+/// 与 [`resume_turn`] 相同，但额外挂一个观察者。
 pub async fn resume_turn_with(
     config: &HeadlessConfig,
     session: &str,
@@ -449,6 +470,8 @@ fn runtime_error(error: drust_runtime::RuntimeError) -> HeadlessError {
     }
 }
 
+// 把 writer 与 agent 结果摊平成对外结构；字段名与 JSON 输出保持一致，改名会直接
+// 破坏按这些键解析的调用方脚本。
 fn outcome(writer: &SessionWriter, result: drust_agent::RunResult) -> TurnOutcome {
     TurnOutcome {
         session_id: writer.session_id().to_string(),
@@ -465,6 +488,7 @@ fn outcome(writer: &SessionWriter, result: drust_agent::RunResult) -> TurnOutcom
     }
 }
 
+// 这些字面量就是 JSON/text 输出的取值，属对外契约；改成别的拼写会破坏消费方。
 fn status_name(status: RunStatus) -> &'static str {
     match status {
         RunStatus::Running => "running",
@@ -474,6 +498,8 @@ fn status_name(status: RunStatus) -> &'static str {
     }
 }
 
+// 停止原因压成一行方便展示；保留 error code 与 limit 数值，脚本可据此判断
+// 是失败、被拦截还是撞到上限。
 fn reason_name(reason: &TurnReason) -> String {
     match reason {
         TurnReason::Completed => "completed".to_string(),

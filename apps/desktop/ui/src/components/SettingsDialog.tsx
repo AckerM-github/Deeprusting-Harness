@@ -1,15 +1,27 @@
+/** 设置弹窗：API 地址 / 模型 / Key / 系统提示 / 权限 / 异步委派 / 计划模式 / 主题，
+ * 以及定时任务面板与累计用量。受控表单：open 时从 view 重置字段，保存时只发改动过的字段；
+ * baselineRef 记住打开时的值，用来 diff（环境变量提供的项没改就不发，避免钉进配置文件）。
+ */
 import { useLayoutEffect, useRef, useState } from "react";
 import type { SandboxLevel, ScheduleEntry, ScheduleInput, SettingsPatch, SettingsView, UsageSummary } from "../types";
 import { SchedulePanel } from "./SchedulePanel";
 
+/** 设置弹窗入参；设置读取、保存与定时任务 IPC 全部由 App 注入。 */
 export interface SettingsDialogProps {
+  /** 是否打开；内部用原生 dialog 的 showModal/close 同步。 */
   open: boolean;
+  /** 当前生效的设置视图（可能含 null 字段）。 */
   view: SettingsView;
+  /** 累计用量；null 表示还没加载到。 */
   usage: UsageSummary | null;
+  /** 用量加载状态文案（失败/加载中）。 */
   usageState: string;
+  /** 当前是否深色主题。 */
   dark: boolean;
   onClose(): void;
+  /** 只带改动字段的 patch；App 负责调 bridge.settingsSet。 */
   onSave(patch: SettingsPatch): void;
+  /** 主题切换立即生效并持久化（不需要点保存）。 */
   onThemeChange(dark: boolean): void;
   schedules: ScheduleEntry[];
   schedulesState: string;
@@ -18,6 +30,7 @@ export interface SettingsDialogProps {
   onScheduleDelete(id: string): Promise<void>;
 }
 
+/** token 数量缩写：1.2k；不足 1000 显示原数（与状态栏口径一致）。 */
 function formatTokens(count: number): string {
   const n = Number(count) || 0;
   if (n < 1000) return String(n);
@@ -26,6 +39,7 @@ function formatTokens(count: number): string {
 
 /* 旧 settingsNote 的文案由 bridge.kind 决定，但 props 契约里没有 kind；
  * 就地按旧 bridge 选型的同一条件探测 window.__TAURI__。 */
+/** 是否运行在 Tauri 里：旧 bridge 也是按 window.__TAURI__ 选型，这里沿用同一判断。 */
 function isTauriRuntime(): boolean {
   if (typeof window === "undefined") return false;
   const tauri = (window as unknown as { __TAURI__?: unknown }).__TAURI__;
@@ -45,6 +59,7 @@ const SANDBOX_OPTIONS: ReadonlyArray<{ value: SandboxLevel; label: string; risk:
 ];
 
 /* Rust 侧可能送来旧版本不认识的字符串；兜底到默认级别。 */
+/** 沙箱级别收窄；Rust 可能送来旧版本不认识的字符串，兜底到默认级别。 */
 function normalizeSandbox(value: string | null | undefined): SandboxLevel {
   for (const option of SANDBOX_OPTIONS) {
     if (option.value === value) return option.value;
@@ -52,6 +67,7 @@ function normalizeSandbox(value: string | null | undefined): SandboxLevel {
   return "workspace-write";
 }
 
+/** 沙箱级别 → 中文标签；未知级别返回空串。 */
 function sandboxLabel(level: SandboxLevel): string {
   for (const option of SANDBOX_OPTIONS) {
     if (option.value === level) return option.label;
@@ -59,6 +75,7 @@ function sandboxLabel(level: SandboxLevel): string {
   return "";
 }
 
+/** 沙箱级别 → 风险说明，显示在下拉框下方。 */
 function sandboxRisk(level: SandboxLevel): string {
   for (const option of SANDBOX_OPTIONS) {
     if (option.value === level) return option.risk;
@@ -66,7 +83,7 @@ function sandboxRisk(level: SandboxLevel): string {
   return "";
 }
 
-/* 设置弹窗：受控表单，open 时从 view 重置字段，保存时只发改动过的值。 */
+/** 设置弹窗本体；字段全部是本地 state，只有“保存”或“主题”会外抛事件。 */
 export function SettingsDialog(props: SettingsDialogProps) {
   const {
     open,
@@ -84,6 +101,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
     onScheduleDelete,
   } = props;
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  /* 打开时的快照：保存时逐字段与它比较，只发改动过的值（含环境变量字段的特殊处理）。 */
   const baselineRef = useRef<SettingsView | null>(null);
   const [baseUrl, setBaseUrl] = useState("");
   const [model, setModel] = useState("");
@@ -123,6 +141,8 @@ export function SettingsDialog(props: SettingsDialogProps) {
     }
   }, [open]);
 
+  /* 组装 patch：API Key 只在输入了新值时发送（留空表示保持），
+   * 其余字段与快照比较后才发送；baseUrl/model 若来自环境变量且用户没改，则不发送。 */
   const save = () => {
     const prev = baselineRef.current;
     const patch: SettingsPatch = {};
@@ -148,6 +168,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
     onSave(patch);
   };
 
+  /* 只用最近 3 天：面板空间有限，更早的汇总在 Rust 侧仍有记录。 */
   const totals = usage && usage.totals ? usage.totals : null;
   const days = usage && Array.isArray(usage.by_day) ? usage.by_day.slice(-3).reverse() : [];
   const usageMeta = totals
@@ -155,6 +176,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
       ? "最近 " + days.length + " 天"
       : "最近 3 天无记录"
     : usageState || "暂无用量数据";
+  /* 成本显示精度：美元 ≥1 保留两位，否则四位，避免小额显示成 $0.00。 */
   const cost = totals ? Number(totals.cost_usd || 0) : 0;
 
   return (

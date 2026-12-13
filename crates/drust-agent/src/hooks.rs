@@ -1,5 +1,7 @@
-//! Observers for the loop. Every method has a no-op default, and the loop
-//! suppresses panics from them so a broken sink cannot break a run.
+//! 循环的观察者回调。
+//!
+//! 每个方法都有空默认实现；循环会吞掉回调里的 panic，所以一个坏掉的 sink
+//! 拖不垮一次 run。回调只用于流式展示与 trace，不得写会话日志。
 
 use drust_core::{CallId, Message, RunId};
 use drust_llm::ModelReply;
@@ -9,20 +11,20 @@ use drust_tools::ToolOutcome;
 use crate::approval::ApprovalRequest;
 use crate::context::ContextPlan;
 
-/// Streaming and lifecycle callbacks.
+/// 流式与生命周期回调。
 pub trait RunHooks: Send + Sync {
-    /// A run began.
+    /// 一次 run 开始。
     fn run_started(&self, _run: &RunId) {}
-    /// A step began; `step` is the zero-based index.
+    /// 一个 step 开始；`step` 是从 0 开始的序号。
     fn step_started(&self, _step: u32) {}
-    /// A text delta arrived from the provider.
+    /// 收到一段来自 provider 的文本增量。
     fn text_delta(&self, _delta: &str) {}
-    /// A reasoning delta arrived from the provider.
+    /// 收到一段来自 provider 的推理增量。
     fn reasoning_delta(&self, _delta: &str) {}
-    /// The assistant message for one step was committed.
+    /// 某个 step 的 assistant 消息已落盘。
     fn assistant_message(&self, _message: &Message) {}
-    /// One model call returned, with what the provider billed and how long it
-    /// took. Observers use this for traces; it is never written to the log.
+    /// 一次模型调用返回，带上 provider 计费的用量与耗时。观察者用它写 trace；
+    /// 这些内容从不写进会话日志。
     fn model_call_finished(
         &self,
         _step: u32,
@@ -31,9 +33,9 @@ pub trait RunHooks: Send + Sync {
         _reply: &ModelReply,
     ) {
     }
-    /// A tool call is about to run, with the raw argument JSON.
+    /// 一次工具调用即将执行，附带原始参数 JSON。
     fn tool_call_started(&self, _call: &CallId, _name: &str, _arguments: &str) {}
-    /// A tool call finished, with its wall-clock duration.
+    /// 一次工具调用结束，附带挂钟耗时。
     fn tool_call_finished(
         &self,
         _call: &CallId,
@@ -43,24 +45,23 @@ pub trait RunHooks: Send + Sync {
         _duration_ms: u64,
     ) {
     }
-    /// A tool call is waiting for an approval decision.
+    /// 一次工具调用正在等审批决定。
     fn approval_requested(&self, _request: &ApprovalRequest) {}
-    /// A compaction summary replaced a block of older messages.
+    /// 一段摘要替换了较旧的一整块消息。
     ///
-    /// `id` is the deterministic compaction id, `covered` is how many messages
-    /// the summary replaced, and `summary_tokens` is the estimated size of the
-    /// summary that now stands in their place.
+    /// `id` 是确定性 compaction id，`covered` 是被替换的消息条数，
+    /// `summary_tokens` 是顶替它们的摘要的估算大小。
     fn compacted(&self, _id: &str, _covered: usize, _summary_tokens: u64) {}
-    /// The run reached a terminal status.
+    /// run 到达终态。
     fn run_finished(&self, _status: RunStatus, _text: &str) {}
 }
 
-/// Discards every callback.
+/// 丢弃所有回调。
 pub struct NoopHooks;
 
 impl RunHooks for NoopHooks {}
 
-/// Never let an observer break a run: a panicking callback is swallowed.
+/// 绝不让观察者弄坏一次 run：回调里的 panic 一律吞掉。
 pub(crate) fn notify(action: impl FnOnce()) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(action));
 }

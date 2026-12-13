@@ -1,44 +1,48 @@
+//! 沙箱错误类型：所有沙箱操作失败的统一表示。
+//!
+//! 每个变体都是 fail-closed 语义的载体：实现宁可返回这里的错误，也不在没有请求的
+//! 隔离下执行。错误可序列化，便于跨进程边界或写进日志转发。
+
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 use crate::PathAccess;
 
-/// Every way a sandbox operation can fail.
+/// 沙箱操作可能失败的所有方式。
 ///
-/// The variants are fail-closed: an implementation returns one of them rather
-/// than executing without the requested confinement.
+/// 这些变体都是 fail-closed：实现返回其中之一，而不是在没有请求的隔离时执行。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum SandboxError {
-    /// The path is not accessible under the sandbox policy.
+    /// 该路径在沙箱策略下不可访问。
     #[error("sandbox denied {access:?} access to {path}: {reason}")]
     Denied {
-        /// The path that was refused, as it was handed to the sandbox.
+        /// 被拒绝的路径，与交给沙箱时的形式一致。
         path: PathBuf,
-        /// The access that was requested.
+        /// 请求的访问类型。
         access: PathAccess,
-        /// Human-readable policy reason.
+        /// 人能读懂的策略原因。
         reason: String,
     },
-    /// The child process could not be created.
+    /// 子进程无法创建。
     #[error("sandbox failed to start process: {message}")]
     Spawn {
-        /// Detail of the spawn failure.
+        /// 创建失败的细节。
         message: String,
     },
-    /// The timeout for a command could not be enforced.
+    /// 命令超时无法被强制执行。
     #[error("sandbox command timed out after {0} ms and could not be terminated")]
     Timeout(u64),
-    /// The requested combination is not supported on this platform or build.
+    /// 请求的组合在当前平台或构建上不受支持。
     #[error("sandbox operation is unsupported: {0}")]
     Unsupported(String),
-    /// An operating-system or filesystem operation failed.
+    /// 操作系统或文件系统操作失败。
     #[error("sandbox I/O error: {0}")]
     Io(String),
 }
 
 impl SandboxError {
-    /// Build [`SandboxError::Denied`].
+    /// 构造 [`SandboxError::Denied`]。
     pub fn denied(path: impl Into<PathBuf>, access: PathAccess, reason: impl Into<String>) -> Self {
         Self::Denied {
             path: path.into(),
@@ -47,14 +51,14 @@ impl SandboxError {
         }
     }
 
-    /// Build [`SandboxError::Spawn`].
+    /// 构造 [`SandboxError::Spawn`]。
     pub fn spawn(message: impl Into<String>) -> Self {
         Self::Spawn {
             message: message.into(),
         }
     }
 
-    /// Build [`SandboxError::Io`].
+    /// 构造 [`SandboxError::Io`]。
     pub fn io(message: impl Into<String>) -> Self {
         Self::Io(message.into())
     }
@@ -72,6 +76,7 @@ mod tests {
 
     use super::*;
 
+    // 拒绝错误必须把路径、访问类型和原因都带进 Display 文本。
     #[test]
     fn denied_displays_path_and_access() {
         let error = SandboxError::denied(Path::new("C:\\secret"), PathAccess::Write, "read-only");
@@ -81,6 +86,7 @@ mod tests {
         assert!(text.contains("read-only"), "{text}");
     }
 
+    // 五个变体都要能 JSON 往返，这是跨 crate 的既有契约。
     #[test]
     fn errors_round_trip_through_json() {
         let cases = [

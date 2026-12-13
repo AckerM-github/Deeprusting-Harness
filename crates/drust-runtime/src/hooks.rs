@@ -1,8 +1,8 @@
-//! Printing observers. The entry point is a stream, not a final blob, so
-//! progress has to be visible while it happens.
+//! 输出观察者：把一轮运行的过程实时写到 stdout。
 //!
-//! These used to live in `drust-headless`; they belong to the runtime now
-//! because printing is just one more observer the telemetry row installs.
+//! 入口是流式回调而不是最终结果，所以进度必须在发生时就能看到；这些回调原先
+//! 在 `drust-headless`，现在归 runtime，因为打印只是 telemetry 行安装的又一个
+//! 观察者。这里只负责展示，不写会话日志，也不改变本轮结果。
 
 use std::io::Write;
 use std::sync::Arc;
@@ -16,13 +16,13 @@ use drust_tools::ToolOutcome;
 
 use crate::config::OutputMode;
 
-/// Writes the run to stdout as it happens.
+/// 把本轮运行过程写到 stdout 的观察者；格式由 [`OutputMode`] 决定。
 pub struct OutputHooks {
     mode: OutputMode,
 }
 
 impl OutputHooks {
-    /// Build an observer for one output mode.
+    /// 为某个输出模式构造观察者。
     pub fn new(mode: OutputMode) -> Self {
         Self { mode }
     }
@@ -108,31 +108,34 @@ fn status_name(status: RunStatus) -> &'static str {
 }
 
 fn line(text: &str) {
+    // JSON 模式每行一个事件并立即 flush：下游按行消费，缓冲会破坏流式语义。
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{text}");
     let _ = out.flush();
 }
 
-/// Fans every callback out to several observers.
+/// 把每个回调按序转发给多个观察者。
 ///
-/// Order is preserved: the printing observer runs before the streaming one, so
-/// a slow sink never delays the terminal output.
+/// # Invariants
+///
+/// 转发顺序就是注册顺序：打印观察者排在流式 sink 之前，慢的 sink 不会拖慢
+/// 终端输出。
 pub struct FanoutHooks {
     sinks: Vec<Arc<dyn RunHooks>>,
 }
 
 impl FanoutHooks {
-    /// Build a fan-out over the given sinks.
+    /// 在给定的观察者列表上构造 fan-out。
     pub fn new(sinks: Vec<Arc<dyn RunHooks>>) -> Self {
         Self { sinks }
     }
 
-    /// Number of sinks.
+    /// 观察者数量。
     pub fn len(&self) -> usize {
         self.sinks.len()
     }
 
-    /// Whether there is nothing to notify.
+    /// 是否没有任何观察者。
     pub fn is_empty(&self) -> bool {
         self.sinks.is_empty()
     }

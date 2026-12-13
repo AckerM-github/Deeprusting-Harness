@@ -35,7 +35,7 @@ impl LlmProvider for FakeProvider {
 /// 空配置必须得到与 `builtin_registry` 完全相同的工具集合。
 ///
 /// 这里不写死数量：内置工具集是 drust-tools-builtin 的事实，运行时只负责原样
-/// 装配，所以两边必须逐名相等（当前仓库有 13 个，含 `shell_persistent`）。
+/// 装配，所以两边必须逐名相等（数量随内置工具增减，断言只比名字）。
 fn builtin_tool_names() -> Vec<String> {
     drust_tools_builtin::builtin_registry()
         .unwrap()
@@ -50,8 +50,9 @@ fn base_config(dir: &Path) -> RuntimeConfig {
     RuntimeConfig::new(dir).with_provider(Arc::new(FakeProvider))
 }
 
+// 空配置：工具集与 builtin_registry 逐名一致，provider 原样保留，默认不装沙箱。
 #[tokio::test]
-async fn empty_config_assembles_the_twelve_builtin_tools() {
+async fn empty_config_assembles_every_builtin_tool() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = assemble(&base_config(dir.path())).await.unwrap();
 
@@ -62,6 +63,7 @@ async fn empty_config_assembles_the_twelve_builtin_tools() {
     assert!(runtime.sandbox.is_none());
 }
 
+// minimal preset 只安装三个文件系统工具，不装 shell 等其它能力。
 #[tokio::test]
 async fn the_minimal_preset_only_installs_the_fs_tools() {
     let dir = tempfile::tempdir().unwrap();
@@ -76,6 +78,7 @@ async fn the_minimal_preset_only_installs_the_fs_tools() {
     );
 }
 
+// danger-full-access 不安装任何沙箱，保持与过去一致的行为。
 #[tokio::test]
 async fn danger_full_access_installs_no_sandbox() {
     let dir = tempfile::tempdir().unwrap();
@@ -87,6 +90,7 @@ async fn danger_full_access_installs_no_sandbox() {
     assert!(runtime.sandbox.is_none());
 }
 
+// Windows：workspace-write 安装平台沙箱，名字与模式都要对得上。
 #[cfg(windows)]
 #[tokio::test]
 async fn workspace_write_installs_the_windows_sandbox() {
@@ -105,6 +109,7 @@ async fn workspace_write_installs_the_windows_sandbox() {
     assert!(sandbox.mode().is_workspace_write());
 }
 
+// 非 Windows：workspace-write 降级为路径守卫，而不是静默放行。
 #[cfg(not(windows))]
 #[tokio::test]
 async fn workspace_write_installs_the_path_guard_off_windows() {
@@ -123,6 +128,7 @@ async fn workspace_write_installs_the_path_guard_off_windows() {
     assert!(sandbox.mode().is_workspace_write());
 }
 
+// 三档审批模式映射到对应的 ApprovalPolicy；Ask 必须仍然带默认超时，不能被静默降级。
 #[tokio::test]
 async fn approval_modes_map_to_the_expected_policies() {
     let dir = tempfile::tempdir().unwrap();
@@ -147,6 +153,7 @@ async fn approval_modes_map_to_the_expected_policies() {
     }
 }
 
+// 插件声明了未挂载的依赖时，kernel 报 UnknownRequirement 并指出是哪一行缺什么。
 #[tokio::test]
 async fn a_plugin_with_a_missing_requirement_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
@@ -171,6 +178,7 @@ async fn a_plugin_with_a_missing_requirement_is_rejected() {
     }
 }
 
+// 故意打乱挂载顺序：实际应用顺序只由 requires 决定。
 #[tokio::test]
 async fn the_kernel_applies_plugins_in_dependency_order() {
     let dir = tempfile::tempdir().unwrap();
@@ -201,6 +209,7 @@ async fn the_kernel_applies_plugins_in_dependency_order() {
     );
 }
 
+// dispose 之后四个运行时服务全部取不到，不允许把状态泄漏给下一次装配。
 #[tokio::test]
 async fn dispose_clears_every_runtime_service() {
     let dir = tempfile::tempdir().unwrap();
@@ -231,6 +240,7 @@ async fn dispose_clears_every_runtime_service() {
     assert!(kernel.get::<PromptService>().is_none());
 }
 
+// 打开 subagents 后工具集恰好多出 subagent 与 team 两个，名字与数量都校验。
 #[tokio::test]
 async fn subagents_add_the_two_team_tools() {
     let dir = tempfile::tempdir().unwrap();
@@ -245,6 +255,7 @@ async fn subagents_add_the_two_team_tools() {
     assert!(names.contains(&"team"));
 }
 
+// 打开 async_agents 时用五个异步工具替换阻塞式 subagent，team 批量工具保留。
 #[tokio::test]
 async fn async_agents_replace_the_blocking_subagent_tool() {
     let dir = tempfile::tempdir().unwrap();
@@ -273,6 +284,7 @@ async fn async_agents_replace_the_blocking_subagent_tool() {
     );
 }
 
+// 默认系统提示与 turn context 都被渲染出来，并带上工作目录与本地时间。
 #[tokio::test]
 async fn default_prompts_are_rendered() {
     let dir = tempfile::tempdir().unwrap();
@@ -286,6 +298,7 @@ async fn default_prompts_are_rendered() {
     assert!(turn.contains("Local time:"));
 }
 
+// plan_mode 在自定义系统提示之后追加计划模式段落与 exit_plan_mode 提示。
 #[tokio::test]
 async fn plan_mode_changes_the_prompt() {
     let dir = tempfile::tempdir().unwrap();
@@ -301,6 +314,7 @@ async fn plan_mode_changes_the_prompt() {
     assert!(system.contains("exit_plan_mode"));
 }
 
+// 压缩、自动标题、裁剪三份策略原样带进 runtime，装配不得改写。
 #[tokio::test]
 async fn policies_are_carried_into_the_runtime() {
     let dir = tempfile::tempdir().unwrap();
@@ -323,6 +337,7 @@ async fn policies_are_carried_into_the_runtime() {
     assert_eq!(runtime.prune, config.prune);
 }
 
+// 没有 provider 时装配失败并报 MissingProvider，而不是跑到第一次模型调用才炸。
 #[tokio::test]
 async fn a_config_without_a_provider_fails() {
     let dir = tempfile::tempdir().unwrap();
@@ -332,6 +347,7 @@ async fn a_config_without_a_provider_fails() {
     assert!(matches!(error, RuntimeError::MissingProvider));
 }
 
+// mcp.toml 语法损坏时装配失败，错误信息必须带文件路径方便定位。
 #[tokio::test]
 async fn a_broken_mcp_file_is_reported_with_its_path() {
     let dir = tempfile::tempdir().unwrap();
@@ -345,6 +361,7 @@ async fn a_broken_mcp_file_is_reported_with_its_path() {
     }
 }
 
+// 没有 mcp.toml 时 MCP host 仍然存在，只是 0 个 server、状态为空。
 #[tokio::test]
 async fn without_an_mcp_file_the_host_exists_with_no_servers() {
     let dir = tempfile::tempdir().unwrap();
@@ -357,6 +374,7 @@ async fn without_an_mcp_file_the_host_exists_with_no_servers() {
     assert!(mcp.0.status().is_empty());
 }
 
+// 起不来的 MCP server 在 startup=warn 下状态可见，但不使整个装配失败。
 #[tokio::test]
 async fn an_mcp_server_that_cannot_start_is_visible_but_does_not_fail_assembly() {
     let dir = tempfile::tempdir().unwrap();

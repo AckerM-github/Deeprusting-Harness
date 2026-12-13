@@ -1,4 +1,8 @@
-//! Running git and turning its output into changes.
+//! 调用 git，并把它的输出解析成变更列表。
+//!
+//! 只跑两条固定命令（porcelain=v2 status 与 numstat diff），输出用 NUL 分帧，
+//! 因此路径里出现空格、引号或换行也不会错位。解析失败或 git 不可用时返回空，
+//! 而不是返回错误。
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -6,26 +10,26 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// How long a single `git` call may take before the tracker gives up.
+/// 单次 `git` 调用的超时上限，超过就放弃快照。
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(1_000);
 
-/// What happened to one path.
+/// 一个路径发生了什么变更。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ChangeStatus {
-    /// The path exists now and did not before.
+    /// 路径现在存在，之前不存在。
     Added,
-    /// The path existed and its content changed.
+    /// 路径原本存在，内容发生了变化。
     Modified,
-    /// The path existed and is gone now.
+    /// 路径原本存在，现在已删除。
     Deleted,
-    /// The path moved; `path` is the destination.
+    /// 路径被移动/重命名；`path` 是目标位置。
     Renamed,
-    /// The path is not tracked by git.
+    /// 路径未被 git 跟踪。
     Untracked,
 }
 
 impl ChangeStatus {
-    /// Stable name used in events and UI.
+    /// 事件与 UI 中使用的稳定名称。
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Added => "added",
@@ -37,16 +41,16 @@ impl ChangeStatus {
     }
 }
 
-/// One changed file, with line counts when git can supply them.
+/// 一个变更文件；git 能给出时附带增删行数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileChange {
-    /// Path relative to the repository root.
+    /// 相对仓库根的路径。
     pub path: String,
-    /// What happened to it.
+    /// 变更状态。
     pub status: ChangeStatus,
-    /// Lines added, when git reports a number.
+    /// 新增行数（git 给出数字时）。
     pub additions: u64,
-    /// Lines removed, when git reports a number.
+    /// 删除行数（git 给出数字时）。
     pub deletions: u64,
 }
 
@@ -57,17 +61,16 @@ struct Entry {
     deletions: u64,
 }
 
-/// A point-in-time view of the dirty paths, keyed by path.
+/// 某一时刻脏路径的视图，按路径索引。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
     entries: BTreeMap<String, Entry>,
 }
 
 impl Snapshot {
-    /// Files whose status or line counts differ from `before`.
+    /// 状态或增删行数与 `before` 不同的文件。
     ///
-    /// `self` is the later snapshot. An empty result means the turn changed
-    /// nothing as far as git can tell.
+    /// `self` 是较晚的快照。结果为空表示在 git 看来这个 turn 什么都没改。
     pub fn changed_since(&self, before: &Snapshot) -> Vec<FileChange> {
         self.entries
             .iter()
@@ -81,13 +84,13 @@ impl Snapshot {
             .collect()
     }
 
-    /// Whether the tree had no dirty paths at all.
+    /// 工作树是否完全没有脏路径。
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 }
 
-/// Reads the working tree rooted at `root`.
+/// 读取以 `root` 为根的工作树。
 #[derive(Debug, Clone)]
 pub struct WorkspaceTracker {
     root: PathBuf,
@@ -95,7 +98,7 @@ pub struct WorkspaceTracker {
 }
 
 impl WorkspaceTracker {
-    /// Track the work tree at `root`.
+    /// 跟踪 `root` 处的工作树。
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
@@ -103,19 +106,19 @@ impl WorkspaceTracker {
         }
     }
 
-    /// Override the per-command timeout.
+    /// 覆盖单条命令的超时。
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
 
-    /// The tracked root.
+    /// 被跟踪的根目录。
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// `Some(snapshot)` when the root is a git work tree, `None` otherwise,
-    /// which is how every caller learns to skip the workspace event.
+    /// 根目录是 git 工作树时返回 `Some(snapshot)`，否则返回 `None`；调用方
+    /// 正是靠这个 `None` 决定跳过 workspace 事件。
     pub fn snapshot(&self) -> Option<Snapshot> {
         let status = self.git(&["status", "--porcelain=v2", "-z"])?;
         let mut entries = parse_status(&status);
@@ -126,6 +129,8 @@ impl WorkspaceTracker {
     }
 
     fn git(&self, args: &[&str]) -> Option<Vec<u8>> {
+        // 整个函数以“尽力而为”为原则：git 缺失、目录不存在、超时、退出码
+        // 非零都统一返回 None，调用方据此跳过，而不是让观测影响 turn 结果。
         if !self.root.exists() {
             return None;
         }
@@ -149,6 +154,8 @@ impl WorkspaceTracker {
 }
 
 fn wait_with_limit(child: &mut Child, timeout: Duration) -> bool {
+    // std 的 Child 没有带超时的 wait，这里用 try_wait 轮询；超时就 kill 并
+    // wait 回收，避免留下僵尸进程。5ms 的间隔对每轮一两次调用足够。
     let start = Instant::now();
     loop {
         match child.try_wait() {
@@ -167,6 +174,9 @@ fn wait_with_limit(child: &mut Child, timeout: Duration) -> bool {
 }
 
 fn parse_status(raw: &[u8]) -> BTreeMap<String, Entry> {
+    // porcelain=v2 的 -z 输出以 NUL 分帧：`1 <xy> ...` 是普通条目，
+    // `2 ...` 是重命名条目且旧路径单独占下一帧，`? ` 是未跟踪，`! ` 是忽略。
+    // 字段一律按位置切分，因为路径在末尾且已被 NUL 保证原样。
     let mut out = BTreeMap::new();
     let mut records = raw.split(|byte| *byte == 0).filter(|r| !r.is_empty());
     while let Some(record) = records.next() {
@@ -193,7 +203,7 @@ fn parse_status(raw: &[u8]) -> BTreeMap<String, Entry> {
             let _xy = parts.next();
             if let Some(path) = parts.nth(7) {
                 insert(&mut out, path, ChangeStatus::Renamed);
-                // The original path is its own NUL-terminated record.
+                // 旧路径是单独的一帧，必须消费掉，否则会被当成下一条记录解析。
                 let _ = records.next();
             }
         }
@@ -216,6 +226,8 @@ fn insert(out: &mut BTreeMap<String, Entry>, path: &str, status: ChangeStatus) {
 }
 
 fn status_from_xy(xy: &str) -> ChangeStatus {
+    // XY 两位分别表示暂存区与工作区状态，同一路径可能同时命中多个字母；
+    // 按“重命名/复制 > 删除 > 新增 > 修改”的优先级取最能描述结果的那个。
     if xy.contains('R') || xy.contains('C') {
         return ChangeStatus::Renamed;
     }
@@ -229,6 +241,8 @@ fn status_from_xy(xy: &str) -> ChangeStatus {
 }
 
 fn apply_numstat(entries: &mut BTreeMap<String, Entry>, raw: &[u8]) {
+    // numstat 每帧是 `<add>\t<del>\t<path>`；二进制文件用 `-` 表示计数不可用。
+    // 重命名时 path 为空，旧/新路径各占后续一帧。
     let mut records = raw.split(|byte| *byte == 0).filter(|r| !r.is_empty());
     while let Some(record) = records.next() {
         let text = String::from_utf8_lossy(record);
@@ -241,7 +255,7 @@ fn apply_numstat(entries: &mut BTreeMap<String, Entry>, raw: &[u8]) {
             _ => continue,
         };
         if path.is_empty() {
-            // Renames put the old and new path in the next two records.
+            // 重命名：接下来两帧依次是旧路径与新路径，取新路径作为目标。
             let _old = records.next();
             let new = records
                 .next()
@@ -262,6 +276,8 @@ fn apply_one(entries: &mut BTreeMap<String, Entry>, path: &str, additions: u64, 
     entries
         .entry(path.to_string())
         .and_modify(|entry| {
+            // 状态以 status 的输出为准，numstat 只补行数：同一路径在两个命令里
+            // 的呈现必须合并，不能因为 numstat 覆盖而丢掉 Renamed/Untracked。
             entry.additions = additions;
             entry.deletions = deletions;
         })
@@ -273,6 +289,7 @@ fn apply_one(entries: &mut BTreeMap<String, Entry>, path: &str, additions: u64, 
 }
 
 fn parse_count(raw: Option<&str>) -> Option<u64> {
+    // `-` 表示二进制文件或计数不可用；解析失败同样按“无计数”处理。
     match raw? {
         "-" => None,
         value => value.parse().ok(),

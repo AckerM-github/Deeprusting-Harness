@@ -1,5 +1,8 @@
-//! Background subagent tests: spawn returns at once, then list, wait, message,
-//! and interrupt drive the children.
+//! 后台子代理的集成测试：spawn 立即返回，之后靠 list、wait、send、interrupt
+//! 驱动子代理。
+//!
+//! 全部使用脚本化 provider，不联网、不读写真实用户目录；断言既看返回值也看
+//! 子会话日志里的用户消息与终态，验证「后台运行 + 按名寻址」这条链路。
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -18,7 +21,7 @@ use drust_session::{
 use drust_team::{ParentInfo, SubagentHost, SubagentSpec, TeamError, TeamRuntime, ToolKind};
 use drust_tools::{Registry, ToolContext};
 
-/// A provider that hands out pre-written replies in order.
+/// 按顺序发放预写回复的 provider。
 struct Scripted {
     replies: Mutex<VecDeque<ModelReply>>,
 }
@@ -53,7 +56,7 @@ impl LlmProvider for Scripted {
     }
 }
 
-/// A provider that sleeps, tracking how many streams overlap.
+/// 会睡眠的 provider，并记录同时进行的 stream 峰值，用于验证并发。
 struct Slow {
     delay: Duration,
     current: AtomicUsize,
@@ -154,7 +157,7 @@ fn session_files(dir: &Path) -> usize {
         .count()
 }
 
-/// Every user message a child session recorded, in order.
+/// 子会话按顺序记录的全部用户消息。
 fn user_messages(dir: &Path, id: &SessionId) -> Vec<String> {
     let loaded = read_session(dir, id.clone()).expect("read child session");
     loaded
@@ -167,6 +170,7 @@ fn user_messages(dir: &Path, id: &SessionId) -> Vec<String> {
         .collect()
 }
 
+/// spawn 必须立即返回，并登记一个 Running 状态的 agent。
 #[tokio::test]
 async fn spawn_returns_at_once_and_registers_a_running_agent() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -190,11 +194,12 @@ async fn spawn_returns_at_once_and_registers_a_running_agent() {
     assert_eq!(listed[0].status, RunStatus::Running);
     assert!(listed[0].text.is_none());
 
-    // The child must not dead-end the test: let it finish.
+    // 不能把测试留在子代理还跑着的状态：等它正常结束。
     let handles = runtime.wait(&[], Some(Duration::from_secs(5))).await;
     assert_eq!(handles[0].status, RunStatus::Completed);
 }
 
+/// wait 返回终态、最终文本与 token 用量。
 #[tokio::test]
 async fn wait_reports_the_final_text_and_usage() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -221,6 +226,7 @@ async fn wait_reports_the_final_text_and_usage() {
     assert_eq!(handle.name, "agent-1");
 }
 
+/// 两个子代理并行运行，峰值并发至少为 2。
 #[tokio::test]
 async fn two_agents_run_concurrently_and_both_finish() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -250,6 +256,7 @@ async fn two_agents_run_concurrently_and_both_finish() {
     );
 }
 
+/// wait_agent 对每个终态只写一次 task.state 效果。
 #[tokio::test]
 async fn wait_agent_records_terminal_states_once() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -300,6 +307,7 @@ async fn wait_agent_records_terminal_states_once() {
     );
 }
 
+/// interrupt 能及时把运行中的子代理停成 Cancelled。
 #[tokio::test]
 async fn interrupt_stops_a_running_agent() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -319,6 +327,7 @@ async fn interrupt_stops_a_running_agent() {
     assert_eq!(listed[0].status, RunStatus::Cancelled);
 }
 
+/// 向已结束或未知名字发消息一律返回 UnknownAgent。
 #[tokio::test]
 async fn send_to_a_finished_agent_is_unknown() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -340,6 +349,7 @@ async fn send_to_a_finished_agent_is_unknown() {
     assert!(matches!(err, TeamError::UnknownAgent { ref name } if name == "agent-9"));
 }
 
+/// send 的消息成为子会话日志里的下一个用户 turn。
 #[tokio::test]
 async fn send_lands_as_the_next_user_turn() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -366,6 +376,7 @@ async fn send_lands_as_the_next_user_turn() {
     );
 }
 
+/// wait 超时返回当前快照而不是报错。
 #[tokio::test]
 async fn wait_times_out_with_the_current_state() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -385,6 +396,7 @@ async fn wait_times_out_with_the_current_state() {
     assert!(handles[0].text.is_none());
 }
 
+/// list_agents 报告全部 agent，空运行时给出占位文本。
 #[tokio::test]
 async fn list_agents_tool_reports_every_agent() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -404,7 +416,7 @@ async fn list_agents_tool_reports_every_agent() {
     assert!(outcome.content.contains("completed"), "{}", outcome.content);
     assert!(outcome.content.contains("session="), "{}", outcome.content);
 
-    // A runtime with no children says so instead of returning an empty string.
+    // 没有子代理的运行时返回占位文本，而不是空串。
     let empty = new_runtime(dir.path(), Arc::new(Scripted::new(Vec::new())));
     let outcome = empty
         .tool(ToolKind::ListAgents)
@@ -413,7 +425,7 @@ async fn list_agents_tool_reports_every_agent() {
         .expect("list_agents");
     assert_eq!(outcome.content, "(no agents)");
 
-    // Every tool the runtime offers, with the names DSH uses.
+    // 运行时的每个工具都用 DSH 约定的名字暴露。
     let expected = [
         "spawn_agent",
         "wait_agent",
@@ -428,6 +440,7 @@ async fn list_agents_tool_reports_every_agent() {
     assert_eq!(names, expected.map(str::to_string));
 }
 
+/// 超过深度上限时拒绝 spawn，且不留下任何会话文件。
 #[tokio::test]
 async fn spawn_refuses_to_exceed_the_depth_limit() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -454,6 +467,7 @@ async fn spawn_refuses_to_exceed_the_depth_limit() {
     assert!(runtime.list().is_empty());
 }
 
+/// spawn_agent 工具把标题折叠为 40 字符并上报 running 状态。
 #[tokio::test]
 async fn spawn_agent_tool_reports_a_running_task_state() {
     let dir = tempfile::tempdir().expect("tempdir");

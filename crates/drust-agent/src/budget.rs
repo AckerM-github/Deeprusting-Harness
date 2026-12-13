@@ -1,61 +1,67 @@
-//! Run budgets and usage accounting.
+//! run 的预算上限与用量记账。
+//!
+//! 这里只做纯计算：上限怎么判、用量怎么累计。谁在什么时候检查预算由 runner
+//! 决定；token 与金额来自 provider 回报的 usage。时间一律用毫秒。
 
-/// Caps a run must respect. `None` means unlimited.
+/// 一次 run 必须遵守的上限；`None` 表示不设限。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct BudgetLimits {
-    /// Maximum model calls in one run.
+    /// 一次 run 最多做几次模型调用。
     pub max_steps: Option<u32>,
-    /// Maximum tokens (input + output) over the run.
+    /// run 累计 token（输入 + 输出）上限。
     pub max_tokens: Option<u64>,
-    /// Maximum wall-clock seconds.
+    /// 挂钟时间上限，单位秒。
     pub max_wall_seconds: Option<u64>,
-    /// Maximum spend, in USD.
+    /// 花费上限，单位美元。
     pub max_cost_usd: Option<f64>,
 }
 
-/// What the run has spent so far.
+/// 截至目前的用量。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct BudgetUsage {
-    /// Prompt tokens.
+    /// 输入（prompt）token 数。
     pub input_tokens: u64,
-    /// Completion tokens.
+    /// 输出（completion）token 数。
     pub output_tokens: u64,
-    /// Money spent, from provider pricing if configured.
+    /// 花费，单位美元；只有配置了 provider 价目表时才会累加。
     pub cost_usd: f64,
-    /// Tool calls executed.
+    /// 已执行的工具调用数。
     pub tool_calls: u32,
-    /// Wall-clock milliseconds.
+    /// 挂钟时间，单位毫秒。
     pub wall_ms: u64,
 }
 
 impl BudgetUsage {
-    /// Tokens billed for, both directions.
+    /// 计费 token 总数，输入与输出都算。
     pub fn total_tokens(&self) -> u64 {
         self.input_tokens + self.output_tokens
     }
 
-    /// Add one model reply's usage.
+    /// 累加一次模型回复的 token 用量。
     pub fn add_usage(&mut self, usage: &drust_llm::Usage) {
         self.input_tokens += usage.input_tokens;
         self.output_tokens += usage.output_tokens;
     }
 }
 
-/// Why a budget stopped the run.
+/// 预算为什么让 run 停下。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BudgetStop {
-    /// Step cap reached.
+    /// 触到步数上限。
     Steps,
-    /// Token cap reached.
+    /// 触到 token 上限。
     Tokens,
-    /// Wall-clock cap reached.
+    /// 触到挂钟时间上限。
     Wall,
-    /// Spend cap reached.
+    /// 触到花费上限。
     Cost,
 }
 
 impl BudgetLimits {
-    /// Check every cap. Returns the first one that is exhausted.
+    /// 依次检查所有上限，返回第一个已耗尽的项。
+    ///
+    /// 检查顺序固定为 步数 → token → 挂钟 → 花费，所以多个上限同时触顶时
+    /// 报告的是顺序更靠前的那一项，结果可复现。
     pub fn exhausted(&self, usage: &BudgetUsage, steps: u32) -> Option<BudgetStop> {
         if let Some(limit) = self.max_steps {
             if steps >= limit {

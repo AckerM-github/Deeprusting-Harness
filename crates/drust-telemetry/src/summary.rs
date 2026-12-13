@@ -1,8 +1,7 @@
-//! Read-only aggregation over the append-only usage ledger.
+//! 对只追加的 usage 账本做只读聚合。
 //!
-//! [`summarize`] folds `<dir>/usage.jsonl` into totals grouped by session,
-//! UTC day and model. It never writes to the ledger: the ledger is the source
-//! of truth for billing, and a summary is a pure projection of it.
+//! [`summarize`] 把 `<dir>/usage.jsonl` 折叠成按会话、UTC 日期与模型分组的汇总。
+//! 它从不写入账本：账本是计费的事实来源，汇总只是它的纯投影。
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -12,92 +11,91 @@ use serde::Serialize;
 use crate::error::Result;
 use crate::usage::UsageRecord;
 
-/// Aggregate usage across every valid record in a ledger.
+/// 一份账本中所有有效记录的合计用量。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UsageTotals {
-    /// Number of valid usage records.
+    /// 有效 usage 记录条数。
     pub runs: u64,
-    /// Total prompt tokens billed.
+    /// 计费的 prompt token 总数。
     pub input_tokens: u64,
-    /// Total completion tokens billed.
+    /// 计费的 completion token 总数。
     pub output_tokens: u64,
-    /// Total estimated cost in US dollars.
+    /// 估算成本总计，单位美元。
     pub cost_usd: f64,
-    /// Number of records whose price was unknown (`priced == false`).
+    /// 价格未知（`priced == false`）的记录条数。
     ///
-    /// Those runs contribute zero to `cost_usd` because no price was
-    /// available, so this counter tells "not billed" apart from "free".
+    /// 这些运行因没有价格而对 `cost_usd` 贡献 0，该计数用来区分“未出账”与“免费”。
     pub unpriced_runs: u64,
 }
 
-/// Usage rolled up for one session.
+/// 单个会话的用量汇总。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SessionUsage {
-    /// Session id shared by every record in the group.
+    /// 该组内所有记录共有的 session id。
     pub session_id: String,
-    /// Number of records recorded for this session.
+    /// 该会话的记录条数。
     pub runs: u64,
-    /// Total prompt tokens billed.
+    /// 计费的 prompt token 总数。
     pub input_tokens: u64,
-    /// Total completion tokens billed.
+    /// 计费的 completion token 总数。
     pub output_tokens: u64,
-    /// Total estimated cost in US dollars.
+    /// 估算成本总计，单位美元。
     pub cost_usd: f64,
-    /// Smallest record timestamp in the group, in Unix milliseconds.
+    /// 该组内最早的记录时间戳（Unix 毫秒）。
     pub first_ts: i64,
-    /// Largest record timestamp in the group, in Unix milliseconds.
+    /// 该组内最晚的记录时间戳（Unix 毫秒）。
     pub last_ts: i64,
 }
 
-/// Usage rolled up for one UTC day.
+/// 单个 UTC 日的用量汇总。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DayUsage {
-    /// UTC date in `YYYY-MM-DD` form.
+    /// UTC 日期，格式 `YYYY-MM-DD`。
     pub date: String,
-    /// Number of records recorded on this day.
+    /// 该日记录条数。
     pub runs: u64,
-    /// Total prompt tokens billed.
+    /// 计费的 prompt token 总数。
     pub input_tokens: u64,
-    /// Total completion tokens billed.
+    /// 计费的 completion token 总数。
     pub output_tokens: u64,
-    /// Total estimated cost in US dollars.
+    /// 估算成本总计，单位美元。
     pub cost_usd: f64,
 }
 
-/// Usage rolled up for one provider/model pair.
+/// 单个 provider/model 组合的用量汇总。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ModelUsage {
-    /// Provider id shared by every record in the group.
+    /// 该组内所有记录共有的 provider id。
     pub provider: String,
-    /// Model id shared by every record in the group.
+    /// 该组内所有记录共有的 model id。
     pub model: String,
-    /// Number of records recorded for this pair.
+    /// 该组合的记录条数。
     pub runs: u64,
-    /// Total prompt tokens billed.
+    /// 计费的 prompt token 总数。
     pub input_tokens: u64,
-    /// Total completion tokens billed.
+    /// 计费的 completion token 总数。
     pub output_tokens: u64,
-    /// Total estimated cost in US dollars.
+    /// 估算成本总计，单位美元。
     pub cost_usd: f64,
 }
 
-/// Complete read-only summary of a usage ledger.
+/// 一份 usage 账本的完整只读汇总。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UsageSummary {
-    /// Totals across every valid record.
+    /// 所有有效记录的合计。
     pub totals: UsageTotals,
-    /// Per-session rollups, ordered by `last_ts` descending.
+    /// 按会话的汇总，按 `last_ts` 降序。
     pub by_session: Vec<SessionUsage>,
-    /// Per-day rollups, ordered by date ascending.
+    /// 按日的汇总，按日期升序。
     pub by_day: Vec<DayUsage>,
-    /// Per-model rollups, ordered by total tokens descending.
+    /// 按模型的汇总，按总 token 数降序。
     pub by_model: Vec<ModelUsage>,
-    /// Lines that were neither empty nor parseable as a usage record.
+    /// 既非空行、也无法解析为 usage 记录的行数。
     pub skipped_lines: u64,
 }
 
 impl UsageSummary {
-    /// Build the all-zero summary returned when the ledger does not exist.
+    /// 账本不存在时返回的全零汇总。
     fn empty() -> Self {
         Self {
             totals: UsageTotals {
@@ -115,16 +113,13 @@ impl UsageSummary {
     }
 }
 
-/// Read the usage ledger and fold it into aggregated totals.
+/// 读取 usage 账本并折叠为聚合总计。
 ///
-/// The ledger lives at `<dir>/usage.jsonl`. Callers usually pass either the
-/// ledger directory itself or the data directory that contains it, so a
-/// `<dir>/usage/usage.jsonl` file is accepted as well.
+/// 账本位于 `<dir>/usage.jsonl`。调用方通常传入账本目录本身，或包含它的数据目录，
+/// 因此也接受 `<dir>/usage/usage.jsonl`。
 ///
-/// A missing directory or file yields an all-zero summary with empty vectors;
-/// nothing is created on disk. Empty lines are ignored, while lines that are
-/// not valid records increment [`UsageSummary::skipped_lines`] and are
-/// otherwise skipped.
+/// 目录或文件缺失时返回空向量的全零汇总，不在磁盘上创建任何东西。空行会被忽略；
+/// 不是有效记录的行计入 [`UsageSummary::skipped_lines`] 后跳过。
 pub fn summarize(dir: &Path) -> Result<UsageSummary> {
     let direct = dir.join("usage.jsonl");
     let nested = dir.join("usage").join("usage.jsonl");
@@ -139,7 +134,7 @@ pub fn summarize(dir: &Path) -> Result<UsageSummary> {
     Ok(summarize_text(&text))
 }
 
-/// Fold ledger text into a summary.
+/// 把账本文本折叠成汇总。
 fn summarize_text(text: &str) -> UsageSummary {
     let mut totals = UsageTotals {
         runs: 0,
@@ -258,11 +253,10 @@ fn summarize_text(text: &str) -> UsageSummary {
     }
 }
 
-/// Convert days since 1970-01-01 to a proleptic Gregorian `(year, month, day)`.
+/// 把 1970-01-01 起的天数转换为前推格里历的 `(年, 月, 日)`。
 ///
-/// This is Howard Hinnant's `civil_from_days` algorithm. The summary needs a
-/// single date conversion, so it is implemented here instead of depending on
-/// `chrono`.
+/// 这是 Howard Hinnant 的 `civil_from_days` 算法。汇总只需要这一次日期换算，
+/// 所以就地实现，避免为它依赖 `chrono`。
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -284,6 +278,9 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
 #[cfg(test)]
 mod tests {
+    //! 账本聚合的测试。
+    //!
+    //! 覆盖：日期换算、缺失账本、嵌套目录、各维度分组与排序、坏行/空行处理、费用累加。
     use std::io::Write;
     use std::path::Path;
 
@@ -330,6 +327,7 @@ mod tests {
         );
     }
 
+    // ---- 日期换算与账本定位 ----
     #[test]
     fn civil_from_days_matches_known_dates() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
@@ -385,6 +383,7 @@ mod tests {
     }
 
     #[test]
+    // ---- 单条记录与合计 ----
     fn single_record_fills_totals() {
         let dir = tempfile::tempdir().expect("temp dir");
         append_usage(
@@ -423,6 +422,7 @@ mod tests {
         assert_eq!(summary.skipped_lines, 0);
     }
 
+    // ---- 分组维度：会话 / UTC 日 / 模型 ----
     #[test]
     fn sessions_are_grouped_and_sorted_by_last_ts() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -498,6 +498,7 @@ mod tests {
         assert_eq!(summary.by_model[2].input_tokens, 10);
     }
 
+    // ---- 坏行、空行与浮点累加 ----
     #[test]
     fn malformed_lines_are_skipped_but_valid_records_aggregate() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -543,6 +544,7 @@ mod tests {
         assert_close(summary.by_model[0].cost_usd, 0.6);
     }
 
+    // ---- 未定价记录的计数 ----
     #[test]
     fn unpriced_runs_are_counted_in_totals() {
         let dir = tempfile::tempdir().expect("temp dir");

@@ -1,8 +1,9 @@
-//! Fold: a pure projection of the log into everything downstream needs.
+//! 折叠：把事件日志纯投影成下游所需的一切。
 //!
-//! The fold reads events and produces the message list a model sees and the
-//! state a UI renders. It never touches the clock, the filesystem, or the
-//! network, so replaying the same log always yields the same view.
+//! 本模块负责把事件流折成模型看到的消息列表与 UI 渲染的状态，涵盖消息替换、
+//! 压缩（compaction）、任务与交接、待批准/待回答项、工作区 diff。它不负责读写
+//! 日志、不做 I/O、不看时钟、不联网，因此同一份日志重放必得同一视图；无法解释
+//! 的事件不中止折叠，而是记入 FoldIssue 交由上层判定。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,174 +16,174 @@ use crate::event::{
 };
 use crate::header::SessionHeader;
 
-/// A todo item, as recorded by `todo.written`.
+/// 一条待办事项，来自 `todo.written` 事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TodoItem {
-    /// Item text.
+    /// 事项正文。
     pub content: String,
-    /// One of pending / in_progress / completed.
+    /// 取值为 pending / in_progress / completed 之一。
     pub status: String,
 }
 
-/// A file the agent handed to the user.
+/// Agent 交付给用户的文件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Deliverable {
-    /// Path relative to the session cwd, or absolute.
+    /// 相对于会话 cwd 的路径，也可能是绝对路径。
     pub path: String,
-    /// Optional caption.
+    /// 可选的说明文字。
     pub description: Option<String>,
 }
 
-/// The run goal, as recorded by `goal.changed`.
+/// 运行目标，来自 `goal.changed` 事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalState {
-    /// Stable goal id the log assigns.
+    /// 日志分配的稳定 goal id。
     pub goal_id: String,
-    /// The objective text shown to the user.
+    /// 展示给用户的目标文本。
     pub objective: String,
-    /// Revision the goal had when the state was recorded.
+    /// 记录该状态时 goal 所处的 revision。
     pub revision: u64,
-    /// One of active / paused / done.
+    /// 取值为 active / paused / done 之一。
     pub status: String,
-    /// Model rounds this goal has started so far.
+    /// 该 goal 至今已启动的模型轮数。
     pub rounds_started: u32,
 }
 
-/// One handoff recorded on a task.
+/// 任务上的一条交接记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskHandoff {
-    /// Who gave the task up.
+    /// 交出任务的一方。
     pub from: String,
-    /// Who took it over.
+    /// 接手任务的一方。
     pub to: String,
-    /// Optional context passed along with the handoff.
+    /// 交接触带的上下文，可为空。
     pub note: Option<String>,
-    /// Whether the receiver accepted it; `None` until a result is recorded.
+    /// 接收方是否接受；结果事件写入前为 `None`。
     pub result: Option<bool>,
-    /// Optional reason or outcome detail from the result event.
+    /// 结果事件里的可选原因或结果说明。
     pub result_detail: Option<String>,
 }
 
-/// A task as recorded by `task.state` and its handoffs.
+/// 一条任务视图，由 `task.state` 与交接事件累积而成。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskView {
-    /// Stable task id the log assigns.
+    /// 日志分配的稳定 task id。
     pub task_id: String,
-    /// Human-facing task title.
+    /// 面向用户的任务标题。
     pub title: String,
-    /// One of pending / running / completed / failed / cancelled.
+    /// 取值为 pending / running / completed / failed / cancelled 之一。
     pub status: String,
-    /// Who currently owns the task.
+    /// 当前负责人。
     pub assignee: Option<String>,
-    /// Free-form progress detail.
+    /// 自由格式的进度说明。
     pub detail: Option<String>,
-    /// Handoffs in the order they were recorded.
+    /// 按记录顺序排列的交接历史。
     pub handoffs: Vec<TaskHandoff>,
 }
 
-/// Session-wide state accumulated from state events.
+/// 从状态类事件累积出的会话级状态。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionState {
-    /// Provider serving the session.
+    /// 服务该会话的 provider。
     pub provider: Option<String>,
-    /// Model serving the session.
+    /// 服务该会话的 model。
     pub model: Option<String>,
-    /// Working directory the tools resolve against.
+    /// 工具解析路径所依据的工作目录。
     pub cwd: Option<String>,
-    /// Human-facing session title.
+    /// 面向用户的会话标题。
     pub title: Option<String>,
-    /// Current todo list.
+    /// 当前待办列表。
     pub todos: Vec<TodoItem>,
-    /// Files presented to the user.
+    /// 已交付给用户的文件。
     pub deliverables: Vec<Deliverable>,
-    /// Task panel entries, in the order their first state event appeared.
+    /// 任务面板条目，按各自首个状态事件出现的顺序排列。
     pub tasks: Vec<TaskView>,
-    /// Active plan mode, when the log turned it on.
+    /// 生效中的 plan mode；日志未开启时为 `None`。
     pub plan_mode: Option<String>,
-    /// Current run goal, when one was set.
+    /// 当前运行目标；未设置时为 `None`。
     pub goal: Option<GoalState>,
-    /// Questions the log shows as asked but not answered, in ask order.
+    /// 日志中已问未答的问题，按提问顺序排列。
     pub pending_questions: Vec<PendingQuestion>,
-    /// Files the last turn changed, as git reported them.
+    /// 最近一轮改动过的文件，按 git 的汇报。
     pub workspace: Option<WorkspaceDiff>,
 }
 
-/// The working-tree diff one turn left behind.
+/// 一轮对话结束后工作区留下的 diff。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkspaceDiff {
-    /// Files, in the order git listed them.
+    /// 文件列表，按 git 列出的顺序。
     pub files: Vec<WorkspaceFile>,
 }
 
-/// One changed file inside [WorkspaceDiff].
+/// [WorkspaceDiff] 里的一个改动文件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceFile {
-    /// Path relative to the repository root.
+    /// 相对于仓库根目录的路径。
     pub path: String,
-    /// One of added / modified / deleted / renamed / untracked.
+    /// 取值为 added / modified / deleted / renamed / untracked 之一。
     pub status: String,
-    /// Lines added.
+    /// 新增行数。
     pub additions: u64,
-    /// Lines removed.
+    /// 删除行数。
     pub deletions: u64,
 }
 
-/// An approval the log shows as requested but not decided.
+/// 日志中已请求但尚未裁决的批准。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingApproval {
-    /// Approval id a decision will reference.
+    /// 裁决事件将引用的 approval id。
     pub approval_id: String,
-    /// Call waiting for the decision.
+    /// 等待该裁决的工具调用 id。
     pub tool_call_id: Option<String>,
-    /// Tool name.
+    /// 工具名。
     pub tool_name: Option<String>,
-    /// Why approval was requested.
+    /// 请求批准的理由。
     pub reason: Option<String>,
 }
 
-/// A question the log shows as asked but not answered.
+/// 日志中已问但尚未回答的问题。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingQuestion {
-    /// Question id an answer will reference.
+    /// 回答事件将引用的 question id。
     pub question_id: String,
-    /// The question shown to the user.
+    /// 展示给用户的问题正文。
     pub question: String,
-    /// Options a user may pick from; empty means free-form only.
+    /// 用户可选的选项；为空表示只能自由作答。
     pub options: Vec<String>,
-    /// Whether a free-form answer is accepted in addition to the options.
+    /// 除选项外是否还接受自由作答。
     pub allow_custom: bool,
-    /// Call that asked the question, when a tool asked it.
+    /// 提问的工具调用 id；由工具提问时才有值。
     pub tool_call_id: Option<String>,
 }
 
-/// Something the fold noticed but could recover from.
+/// 折叠过程中发现但可恢复的异常。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoldIssue {
-    /// Seq of the event that caused it, when known.
+    /// 引发该异常的触发事件 seq；未知时为 0。
     pub seq: u64,
-    /// What is wrong.
+    /// 具体问题描述。
     pub detail: String,
 }
 
-/// Everything derived from one log.
+/// 由一份日志推导出的全部结果。
 #[derive(Debug, Clone, Default)]
 pub struct SessionView {
-    /// Messages in order, including fold-derived repairs.
+    /// 按顺序排列的消息，含折叠期修复出的消息。
     pub messages: Vec<Message>,
-    /// Accumulated state.
+    /// 累积出的会话状态。
     pub state: SessionState,
-    /// Approvals still waiting for an answer.
+    /// 仍在等待裁决的批准。
     pub pending_approvals: Vec<PendingApproval>,
-    /// Highest seq seen.
+    /// 已见到的最大事件 seq。
     pub last_seq: u64,
-    /// Most recently recorded message.
+    /// 最近记录的消息 id。
     pub last_message_id: Option<MessageId>,
-    /// Recoverable anomalies noticed while folding.
+    /// 折叠期间发现的可恢复异常。
     pub issues: Vec<FoldIssue>,
 }
 
 impl SessionView {
-    /// Text of the last assistant message, if any.
+    /// 最后一条 assistant 消息的文本；没有时返回 `None`。
     pub fn last_assistant_text(&self) -> Option<String> {
         self.messages
             .iter()
@@ -196,7 +197,12 @@ struct TurnFacts {
     reason: Option<TurnReason>,
 }
 
-/// Project a log into a view.
+/// 把会话头与事件日志投影成视图。
+///
+/// # Invariants
+///
+/// 纯函数：不读时钟、不做 I/O，视图只依赖入参，同一日志重放结果相同。
+/// 引用不存在对象的事件不报错，而是写入 `SessionView::issues` 继续折叠。
 pub fn fold(header: &SessionHeader, events: &[Event]) -> SessionView {
     let mut view = SessionView {
         state: SessionState {
@@ -205,7 +211,7 @@ pub fn fold(header: &SessionHeader, events: &[Event]) -> SessionView {
         },
         ..SessionView::default()
     };
-    // turn id -> what ended it, plus the turn each message belongs to.
+    // turn id -> 结束原因；message_turn 记录每条消息归属的 turn，供末尾配对修复用。
     let mut turns: BTreeMap<TurnId, TurnFacts> = BTreeMap::new();
     let mut message_turn: Vec<Option<TurnId>> = Vec::new();
     let mut current_turn: Option<TurnId> = None;
@@ -264,8 +270,8 @@ pub fn fold(header: &SessionHeader, events: &[Event]) -> SessionView {
                 pending.remove(&data.approval_id);
             }
             EventKind::QuestionRequested(data) => {
-                // The same question can be requested twice after a replay or a
-                // retried call; the first request wins.
+                // 重放或重试的同一次调用可能重复发出同一个问题；以首次提问为准，
+                // 否则待答列表会出现重复条目。
                 let known = view
                     .state
                     .pending_questions
@@ -299,6 +305,7 @@ pub fn fold(header: &SessionHeader, events: &[Event]) -> SessionView {
                     });
                 }
             }
+            // 替换只改正文与错误标记，不改变消息在列表中的位置。
             EventKind::MessageReplaced(data) => {
                 replace_message(&mut view, event, &data.message_id, &data.message);
             }
@@ -366,6 +373,7 @@ pub fn fold(header: &SessionHeader, events: &[Event]) -> SessionView {
                         .collect(),
                 });
             }
+            // 以下事件只影响运行期审计与元信息，不参与本视图的状态投影。
             EventKind::RunStarted(_)
             | EventKind::RunCheckpoint(_)
             | EventKind::RunFinished(_)
@@ -378,18 +386,21 @@ pub fn fold(header: &SessionHeader, events: &[Event]) -> SessionView {
             | EventKind::SandboxMode(_)
             | EventKind::ScheduleFired(_)
             | EventKind::McpServer(_) => {}
-            // A fork marker only describes lineage; it changes no projected state.
+            // fork 标记只描述血缘关系，不改变任何投影状态。
             EventKind::SessionForked(_) => {}
         }
     }
 
     view.pending_approvals = pending.into_values().collect();
+    // 压缩可能切掉 tool.call 与 tool.result 中的一侧，重放也可能丢半边；
+    // 收尾统一补配对，避免模型看到孤立的工具调用或结果。
     repair_tool_pairs(&mut view, &message_turn, &turns);
     view
 }
 
 fn push_message(
     view: &mut SessionView,
+    // 消息顺序严格跟随日志顺序，同时记住所属 turn，供之后配对修复使用。
     message_turn: &mut Vec<Option<TurnId>>,
     message: &Message,
     event: &Event,
@@ -400,6 +411,7 @@ fn push_message(
 }
 
 fn replace_message(view: &mut SessionView, event: &Event, id: &MessageId, message: &Message) {
+    // 找不到目标消息说明日志有缺口，但替换内容仍然有价值：记录 issue 后照常继续。
     if let Some(slot) = view.messages.iter_mut().find(|existing| existing.id == *id) {
         slot.content = message.content.clone();
         slot.is_error = message.is_error;
@@ -412,12 +424,12 @@ fn replace_message(view: &mut SessionView, event: &Event, id: &MessageId, messag
     }
 }
 
-/// Statuses a `task.state` event may carry.
+/// `task.state` 事件允许携带的状态取值。
 const TASK_STATUSES: [&str; 5] = ["pending", "running", "completed", "failed", "cancelled"];
 
-/// Apply a `task.state`: update the existing task in place or append a new one.
+/// 应用 `task.state`：已存在的任务就地更新，否则追加新条目。
 ///
-/// Updating keeps the handoff history, so a state change never erases it.
+/// 就地更新会保留交接历史，因此一次状态变更不会抹掉之前的 handoff。
 fn upsert_task(tasks: &mut Vec<TaskView>, data: &TaskStateData) {
     match tasks.iter_mut().find(|task| task.task_id == data.task_id) {
         Some(task) => {
@@ -437,8 +449,8 @@ fn upsert_task(tasks: &mut Vec<TaskView>, data: &TaskStateData) {
     }
 }
 
-/// Apply a `task.handoff`: append it to the task, creating a placeholder when
-/// the state event has not been seen yet.
+/// 应用 `task.handoff`：追加到对应任务；若还没见过该任务的 state 事件，
+/// 先建一个占位任务并记录 issue，保证交接信息不丢。
 fn apply_handoff(view: &mut SessionView, event: &Event, data: &TaskHandoffData) {
     let handoff = TaskHandoff {
         from: data.from.clone(),
@@ -472,8 +484,9 @@ fn apply_handoff(view: &mut SessionView, event: &Event, data: &TaskHandoffData) 
     }
 }
 
-/// Apply a `task.handoff.result`: fill the most recent open handoff for the
-/// same pair of agents.
+/// 应用 `task.handoff.result`：填充同一对 from/to 之间最近一条尚未出结果的交接。
+///
+/// 从后往前找，使重试产生的重复交接先匹配到最新的那条。
 fn apply_handoff_result(view: &mut SessionView, event: &Event, data: &TaskHandoffResultData) {
     let matched = view
         .state
@@ -500,13 +513,11 @@ fn apply_handoff_result(view: &mut SessionView, event: &Event, data: &TaskHandof
     }
 }
 
-/// Apply a `compaction.done` event: the summary stands where its block stood.
+/// 应用 `compaction.done`：摘要顶替被它覆盖的那段消息。
 ///
-/// The covered messages are removed in place and the summary is inserted at the
-/// first removed position, so everything before and after keeps its order. A
-/// `covers` list that names no usable contiguous block is recorded as an issue
-/// and the summary is appended instead; the log stays authoritative and the view
-/// stays recoverable.
+/// 被覆盖的消息就地删除，摘要插在第一个被删位置，前后顺序因此保持不变。若
+/// `covers` 无法解析成可用的连续区间，则记录 issue 并把摘要追加到末尾——日志
+/// 仍是唯一权威，视图也仍可恢复。
 fn apply_compaction(
     view: &mut SessionView,
     message_turn: &mut Vec<Option<TurnId>>,
@@ -518,7 +529,7 @@ fn apply_compaction(
             view.messages
                 .splice(start..end, std::iter::once(data.message.clone()));
             message_turn.splice(start..end, std::iter::once(event.ids.turn_id.clone()));
-            // Only a summary that now sits at the tail is the last durable message.
+            // 只有落在队尾的摘要才算最后一条持久消息；不在队尾时 last_message_id 不变。
             if start + 1 == view.messages.len() {
                 view.last_message_id = Some(data.message.id.clone());
             }
@@ -535,10 +546,10 @@ fn apply_compaction(
     }
 }
 
-/// Locate the contiguous block a `covers` list names, as a half-open range.
+/// 把 `covers` 列表定位成视图中的连续半开区间。
 ///
-/// Fails with an English reason when the list is empty, repeats a message, names
-/// a message the view does not hold, or names messages that are not adjacent.
+/// 列表为空、id 重复、id 不在视图中、或位置不相邻时返回英文原因串，由调用方
+/// 记为 FoldIssue 并回退到“追加摘要”的恢复路径。
 fn compaction_span(messages: &[Message], covers: &[MessageId]) -> Result<(usize, usize), String> {
     if covers.is_empty() {
         return Err("compaction.done has an empty covers list".to_string());
@@ -563,6 +574,7 @@ fn compaction_span(messages: &[Message], covers: &[MessageId]) -> Result<(usize,
     indices.sort_unstable();
     let start = indices[0];
     let end = start + indices.len();
+    // 排序后若首尾距离恰好等于元素个数，说明这些下标刚好覆盖一段连续区间。
     if indices[indices.len() - 1] != end - 1 {
         return Err(format!(
             "compaction.done covers messages that are not contiguous in the view (indices {indices:?})"
@@ -571,7 +583,10 @@ fn compaction_span(messages: &[Message], covers: &[MessageId]) -> Result<(usize,
     Ok((start, end))
 }
 
-/// Add the derived result for calls a stopped turn never answered.
+/// 为被中断的 turn 里始终没有结果的工具调用补一条派生结果。
+///
+/// 只补消息、不改日志：补齐后的视图仍可被再次折叠，且补出的结果带 repair 标记，
+/// 能和真正由工具写下的结果区分开。
 fn repair_tool_pairs(
     view: &mut SessionView,
     message_turn: &[Option<TurnId>],
@@ -597,7 +612,7 @@ fn repair_tool_pairs(
             continue;
         }
 
-        // Absorb the results that follow, then derive the ones that never came.
+        // 先吸收紧跟在调用之后的结果消息，再为始终没出现的结果推导补全。
         let mut answered: Vec<String> = Vec::new();
         while index < view.messages.len() {
             let candidate = &view.messages[index];
@@ -614,6 +629,8 @@ fn repair_tool_pairs(
         }
 
         let turn = message_turn.get(index.saturating_sub(1)).cloned().flatten();
+        // 非正常结束的 turn 里缺结果是预期内的（被中断）；正常完成却缺结果说明
+        // 日志本身不完整，需额外记一条 issue 以便排查。
         let stopped = turn
             .and_then(|turn| turns.get(&turn))
             .and_then(|facts| facts.reason.clone())
@@ -635,6 +652,7 @@ fn repair_tool_pairs(
                     }
                 }
                 Err(err) => view.issues.push(FoldIssue {
+                    // id 非法时无法构造修复结果，只能记录后跳过，不丢失调用本身。
                     seq: view.last_seq,
                     detail: format!("tool call id {call_id} is invalid: {err}"),
                 }),
@@ -647,6 +665,11 @@ fn repair_tool_pairs(
 
 #[cfg(test)]
 mod tests {
+    //! 折叠纯函数的行为测试。
+    //!
+    //! 覆盖顺序折叠、消息替换、压缩区间校验与堆叠、goal / plan mode / workspace
+    //! 状态、任务交接、待答问题，以及工具调用配对修复；每个测试自建事件日志，
+    //! 只断言投影结果，不触碰磁盘与时钟。
     use super::*;
     use crate::envelope::EventIds;
     use crate::event::{
@@ -735,6 +758,7 @@ mod tests {
         )
     }
 
+    // 顺序折叠一轮简单对话：消息、seq 与初始 cwd 都正确。
     #[test]
     fn simple_exchange_folds_in_order() {
         let ctx = Ctx::new();
@@ -787,6 +811,7 @@ mod tests {
         assert!(view.pending_approvals.is_empty());
     }
 
+    // 被中止的 turn 里没有结果的调用会补一条配对失败结果，而不是留孤儿调用。
     #[test]
     fn unanswered_call_in_aborted_turn_becomes_a_repair() {
         let ctx = Ctx::new();
@@ -840,6 +865,7 @@ mod tests {
         assert!(repair.id.is_repair());
     }
 
+    // message.replaced 就地改写正文，消息数量与顺序不变。
     #[test]
     fn replacement_mutates_in_place() {
         let ctx = Ctx::new();
@@ -875,6 +901,7 @@ mod tests {
         assert_eq!(view.last_message_id.as_ref(), Some(&id));
     }
 
+    // 压缩在被覆盖区间原位换成摘要；摘要不在队尾时 last_message_id 保持不变。
     #[test]
     fn compaction_replaces_the_covered_block_in_place() {
         let ctx = Ctx::new();
@@ -905,11 +932,11 @@ mod tests {
             view.messages[0].source,
             MessageSource::Compaction { .. }
         ));
-        // The summary did not land at the tail, so the last durable message is
-        // still the one that was already there.
+        // 摘要没有落在队尾，因此最后一条持久消息仍是原来那条。
         assert_eq!(view.last_message_id.as_ref(), Some(&third.id));
     }
 
+    // 压缩覆盖尾部时 last_message_id 改为摘要消息。
     #[test]
     fn compaction_of_the_tail_updates_last_message_id() {
         let ctx = Ctx::new();
@@ -939,6 +966,7 @@ mod tests {
         assert_eq!(view.last_message_id.as_ref(), Some(&view.messages[1].id));
     }
 
+    // covers 不连续时记 issue 并把摘要追加到末尾，消息一条不丢。
     #[test]
     fn compaction_rejects_non_contiguous_covers() {
         let ctx = Ctx::new();
@@ -963,7 +991,7 @@ mod tests {
         ];
 
         let view = fold(&header, &events);
-        // The view keeps every message and appends the summary, so nothing is lost.
+        // 视图保留全部消息并追加摘要，因此没有内容丢失。
         assert_eq!(view.messages.len(), 4);
         assert_eq!(view.issues.len(), 1);
         assert_eq!(view.issues[0].seq, 4);
@@ -976,6 +1004,7 @@ mod tests {
         assert_eq!(view.last_message_id.as_ref(), Some(&appended_id));
     }
 
+    // covers 指向视图中不存在的消息时记 issue 并追加摘要。
     #[test]
     fn compaction_rejects_unknown_message() {
         let ctx = Ctx::new();
@@ -1006,6 +1035,7 @@ mod tests {
         assert_eq!(view.messages[1].text(), "summary");
     }
 
+    // 空 covers 与重复 covers 都按可恢复异常处理。
     #[test]
     fn compaction_rejects_empty_and_duplicate_covers() {
         let ctx = Ctx::new();
@@ -1049,6 +1079,7 @@ mod tests {
         assert!(duplicate.issues[0].detail.contains("more than once"));
     }
 
+    // 两次压缩依次生效，第二次可覆盖第一次产生的摘要。
     #[test]
     fn two_compactions_stack_in_order() {
         let ctx = Ctx::new();
@@ -1092,6 +1123,7 @@ mod tests {
         assert_eq!(view.last_message_id.as_ref(), Some(&fourth.id));
     }
 
+    // goal.changed 记录目标与已启动轮数，plan mode 另行记录。
     #[test]
     fn goal_changed_records_the_goal_state() {
         let header = header();
@@ -1135,6 +1167,7 @@ mod tests {
         assert_eq!(view.state.plan_mode.as_deref(), Some("plan"));
     }
 
+    // goal.changed 携带 None 时清空目标与 plan mode。
     #[test]
     fn goal_changed_with_no_goal_clears_the_state() {
         let header = header();
@@ -1169,6 +1202,7 @@ mod tests {
         assert_eq!(view.state.plan_mode, None);
     }
 
+    // plan mode 多次切换时保留最新模式。
     #[test]
     fn plan_mode_changes_track_the_latest_mode() {
         let header = header();
@@ -1195,6 +1229,7 @@ mod tests {
         assert_eq!(view.state.plan_mode.as_deref(), Some("execute"));
     }
 
+    // 新的 workspace.changed 整体替换上一轮 diff。
     #[test]
     fn workspace_changes_replace_the_previous_diff() {
         let header = header();
@@ -1236,6 +1271,7 @@ mod tests {
         assert_eq!(diff.files[0].additions, 5);
     }
 
+    // task.state 就地更新同一任务并保留交接历史，新任务追加到尾部。
     #[test]
     fn task_state_upserts_in_place_and_keeps_handoffs() {
         let header = header();
@@ -1298,16 +1334,17 @@ mod tests {
         assert_eq!(first.status, "running");
         assert_eq!(first.assignee.as_deref(), Some("agent-b"));
         assert_eq!(first.detail.as_deref(), Some("halfway"));
-        // The in-place update keeps the handoff history.
+        // 就地更新保留了交接历史。
         assert_eq!(first.handoffs.len(), 1);
         assert_eq!(first.handoffs[0].from, "agent-a");
         assert_eq!(first.handoffs[0].to, "agent-b");
         assert_eq!(first.handoffs[0].note.as_deref(), Some("take over"));
         assert_eq!(first.handoffs[0].result, None);
-        // A new task id appends at the tail.
+        // 新 task id 追加到列表尾部。
         assert_eq!(view.state.tasks[1].task_id, "task_2");
     }
 
+    // 未见 state 的交接会建占位任务并记 issue。
     #[test]
     fn task_handoff_without_a_state_event_leaves_a_placeholder() {
         let header = header();
@@ -1341,6 +1378,7 @@ mod tests {
         );
     }
 
+    // 结果只填同一对 from/to 最近一条未决交接。
     #[test]
     fn task_handoff_result_fills_the_most_recent_open_handoff() {
         let header = header();
@@ -1394,13 +1432,14 @@ mod tests {
         assert!(view.issues.is_empty(), "{:?}", view.issues);
         let handoffs = &view.state.tasks[0].handoffs;
         assert_eq!(handoffs.len(), 3);
-        // Only the most recent open handoff for agent-a -> agent-b is filled.
+        // 只填 agent-a -> agent-b 最近一条未决交接。
         assert_eq!(handoffs[0].result, None);
         assert_eq!(handoffs[1].result, Some(true));
         assert_eq!(handoffs[1].result_detail.as_deref(), Some("detail 5"));
         assert_eq!(handoffs[2].result, None);
     }
 
+    // 匹配不到交接或匹配不到任务的 result 各记一条 issue。
     #[test]
     fn task_handoff_result_without_an_open_handoff_is_an_issue() {
         let header = header();
@@ -1459,6 +1498,7 @@ mod tests {
         assert!(view.state.tasks[0].handoffs.is_empty());
     }
 
+    // 未知任务状态记 issue，但事件仍照原样应用。
     #[test]
     fn task_state_with_an_unknown_status_is_an_issue() {
         let header = header();
@@ -1482,11 +1522,12 @@ mod tests {
             "{}",
             view.issues[0].detail
         );
-        // The event is still applied verbatim instead of being dropped.
+        // 事件仍按原样应用，没有被丢弃。
         assert_eq!(view.state.tasks.len(), 1);
         assert_eq!(view.state.tasks[0].status, "blocked");
     }
 
+    // 同一问题重复请求只保留首次；回答后从待答列表移除。
     #[test]
     fn question_request_is_pending_once_until_answered() {
         let header = header();
@@ -1534,6 +1575,7 @@ mod tests {
         assert!(view.issues.is_empty());
     }
 
+    // 回答未知问题时记一条 issue。
     #[test]
     fn answering_an_unknown_question_is_an_issue() {
         let header = header();
@@ -1559,6 +1601,7 @@ mod tests {
         assert_eq!(view.issues[0].seq, 1);
     }
 
+    // 同一日志两次折叠得到相同状态与 issues，验证纯函数性。
     #[test]
     fn question_replay_is_deterministic() {
         let header = header();
@@ -1602,6 +1645,7 @@ mod tests {
         );
     }
 
+    // hook 拒绝属于审计事件：turn 只折出工具调用与其失败结果，不补消息也不修复。
     #[test]
     fn a_denied_turn_folds_to_the_paired_result_only() {
         let ctx = Ctx::new();

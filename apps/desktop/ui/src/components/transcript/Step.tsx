@@ -1,3 +1,6 @@
+/** 一轮里的“一步”渲染：轨道 + 步号 + 内容（思考/工具/正文/用量）。
+ * 工具数 ≥2 时合并成“工具调用 ×N”分组；状态色（done/warn/running/note）由内容推导。
+ */
 import { useState } from "react";
 import type { ReactNode } from "react";
 import type { AssistantBlock, Block, ToolState } from "../../types";
@@ -12,7 +15,7 @@ function Icon({ name }: { name: string }) {
   );
 }
 
-/* 一步里的思考：默认收起，点一行展开。DSH 里这一行叫「思考」。 */
+/** 一步里的思考：默认收起，点一行展开。DSH 里这一行叫「思考」。 */
 function Reasoning({ text, seconds }: { text: string; seconds: number }) {
   const [open, setOpen] = useState(false);
   return (
@@ -39,7 +42,7 @@ function Reasoning({ text, seconds }: { text: string; seconds: number }) {
   );
 }
 
-/* 同一轮里的一组工具调用：两条以上时先给一行「工具调用 ×N」。 */
+/** 同一轮里的一组工具调用：只有一条时直接放卡片，避免多套一层标题。 */
 function ToolCalls({ tools }: { tools: ToolState[] }) {
   if (tools.length === 0) return null;
   if (tools.length === 1) return <ToolCard tool={tools[0]} />;
@@ -58,7 +61,7 @@ function ToolCalls({ tools }: { tools: ToolState[] }) {
   );
 }
 
-/* 一条已提交的 assistant 消息 = 一步：思考 → 工具 → 正文 → 用量。 */
+/** 一条已提交的 assistant 消息 = 一步：思考 → 工具 → 正文 → 用量。 */
 export function AssistantStep({ block }: { block: AssistantBlock }) {
   const usage = block.usage;
   return (
@@ -81,7 +84,8 @@ export function AssistantStep({ block }: { block: AssistantBlock }) {
   );
 }
 
-/* 一步：左边一条轨道 + 步号，右边是这一步的内容。 */
+/** 一步：左边一条轨道 + 步号，右边是这一步的内容。
+ * data-state 决定轨道圆点颜色；user 块不单独成步（气泡在轮头），直接返回 null。 */
 export function Step({ block, index }: { block: Block; index: number }) {
   let body: ReactNode = null;
   let state: string = "done";

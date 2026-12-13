@@ -1,3 +1,7 @@
+/** 一条已提交的 assistant 消息（旧版渲染路径）：思考 → 工具 → 正文 → usage。
+ * 与 Step.tsx 的 AssistantStep 结构相似但外壳不同（这里自带 .blk 容器）；
+ * 折叠状态是组件本地 state，不跨轮保留，也不写持久化。
+ */
 import { useState } from "react";
 import type { AssistantBlock as AssistantBlockModel } from "../../types";
 import { Markdown } from "./Markdown";
@@ -11,7 +15,8 @@ function Icon({ name }: { name: string }) {
   );
 }
 
-/* 旧 render.js 的 reasoningRow：默认收起，点 head 展开。 */
+/** 思考块：对齐旧 render.js 的 reasoningRow，默认收起，点标题行展开。
+ * 用 data-open + CSS 高度过渡，不用条件渲染，避免展开/收起时消息流跳动。 */
 function Reasoning({ text, seconds }: { text: string; seconds: number }) {
   const [open, setOpen] = useState(false);
   return (
@@ -37,7 +42,7 @@ function Reasoning({ text, seconds }: { text: string; seconds: number }) {
   );
 }
 
-/* 一条已提交的 assistant 消息：reasoning → tools → 正文 → usage，顺序同旧 assistantBody。 */
+/** assistant 消息块；顺序同旧 assistantBody：reasoning → tools → 正文 → usage。 */
 export function AssistantBlock({ block }: { block: AssistantBlockModel }) {
   const usage = block.usage;
   return (

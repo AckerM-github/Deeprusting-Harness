@@ -1,9 +1,10 @@
-//! `skill`: discover and read the skills installed in the workspace.
+//! `skill`：发现并读取工作区里安装的 skill。
 //!
-//! The tool layer cannot see the data directory, so skills are found at
-//! cwd-relative conventions: `<cwd>/.drust/skills/<name>/SKILL.md`, with
-//! `<cwd>/skills/<name>/SKILL.md` as a fallback for repositories that keep them
-//! at the top level.
+//! 工具层拿不到数据目录，因此按相对 cwd 的约定查找：
+//! `<cwd>/.drust/skills/<name>/SKILL.md`，并以 `<cwd>/skills/<name>/SKILL.md`
+//! 作为回退，兼容把 skill 放在仓库顶层的写法。
+//! 关键不变量：skill 名必须是单段目录名（禁止分隔符与 `..`，防目录穿越）；
+//! 同名冲突时首选根目录胜出；超长文件截断但保留头尾。
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
@@ -15,20 +16,22 @@ use tokio::fs;
 use crate::guard::guard;
 use drust_tools::{Result, Tool, ToolContext, ToolError, ToolOutcome};
 
-/// Name of the file that defines a skill.
+/// 定义一个 skill 的文件名；每个 skill 是一个含该文件的目录。
 const SKILL_FILE: &str = "SKILL.md";
-/// Preferred skill root, relative to the session cwd.
+/// 首选的 skill 根目录（相对会话 cwd）。
 const PRIMARY_DIR: &str = ".drust/skills";
-/// Fallback skill root, relative to the session cwd.
+/// 回退的 skill 根目录（相对会话 cwd）。
 const FALLBACK_DIR: &str = "skills";
-/// Longest skill file returned in full; longer files are cut with a note.
+/// 完整返回的 skill 文件字节上限；更长的文件截断并附说明。
 const MAX_SKILL_BYTES: usize = 64 * 1024;
 
+// 统一的参数错误构造：保持文案一致。
 fn invalid(message: impl Into<String>) -> ToolError {
     ToolError::InvalidArgs(message.into())
 }
 
-/// A skill name is one directory name: no separators and no traversal.
+/// skill 名必须是一个目录名：非空、≤64 字节、字母数字开头，
+/// 且只含 ASCII 字母数字、`-`、`_`、`.`（因此不含路径分隔符，杜绝目录穿越）。
 fn valid_skill_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
@@ -41,7 +44,7 @@ fn valid_skill_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-/// The first non-empty line, without leading `#` markers.
+/// 取第一条非空行作为一句话描述，并去掉行首的 `#` 标记；全空时给占位文案。
 fn first_line(text: &str) -> String {
     for line in text.lines() {
         let trimmed = line.trim();
@@ -57,12 +60,12 @@ fn first_line(text: &str) -> String {
     "(no description)".to_string()
 }
 
-/// Keep the head and the tail; a skill rarely exceeds the limit.
+/// 超限时保留头部与尾部：skill 通常不会超过上限，超出基本是复制粘贴了长内容。
 fn truncate(text: String, limit: usize) -> String {
     if text.len() <= limit {
         return text;
     }
-    // The head usually holds the title and setup; the tail holds the details.
+    // 头部通常是标题与准备说明，尾部才是细节，因此两端都留。
     let head_budget = limit / 8;
     let mut head_end = head_budget;
     while !text.is_char_boundary(head_end) {
@@ -80,7 +83,7 @@ fn truncate(text: String, limit: usize) -> String {
     )
 }
 
-/// Every installed skill, keyed by name. The primary root wins on a collision.
+/// 收集所有已安装 skill（名字 → SKILL.md 路径）；同名时首选根目录胜出。
 async fn collect_skills(ctx: &ToolContext) -> Result<BTreeMap<String, PathBuf>> {
     let mut found = BTreeMap::new();
     for relative in [PRIMARY_DIR, FALLBACK_DIR] {
@@ -108,8 +111,10 @@ async fn collect_skills(ctx: &ToolContext) -> Result<BTreeMap<String, PathBuf>> 
                 continue;
             }
             let skill_file = entry.path().join(SKILL_FILE);
+            // 缺省的根目录直接跳过，不当作错误：两种约定不必同时存在。
             match fs::metadata(&skill_file).await {
                 Ok(metadata) if metadata.is_file() => {
+                    // or_insert 而不是 insert：先扫到的主目录优先，后扫的回退目录不覆盖。
                     found.entry(name).or_insert(skill_file);
                 }
                 Ok(_) => {}
@@ -121,6 +126,7 @@ async fn collect_skills(ctx: &ToolContext) -> Result<BTreeMap<String, PathBuf>> 
     Ok(found)
 }
 
+// 列出所有 skill：每个先过沙箱，再读文件首行作为描述。
 async fn list_skills(ctx: &ToolContext) -> Result<ToolOutcome> {
     let skills = collect_skills(ctx).await?;
     if skills.is_empty() {
@@ -137,6 +143,7 @@ async fn list_skills(ctx: &ToolContext) -> Result<ToolOutcome> {
     Ok(ToolOutcome::ok(lines.join("\n")))
 }
 
+// 读取一个 skill 的完整内容；先首选根目录、再回退根目录，都找不到才 NotFound。
 async fn read_skill(ctx: &ToolContext, name: Option<&str>) -> Result<ToolOutcome> {
     let name = name.ok_or_else(|| invalid("name is required when action is \"read\""))?;
     if !valid_skill_name(name) {
@@ -162,11 +169,12 @@ async fn read_skill(ctx: &ToolContext, name: Option<&str>) -> Result<ToolOutcome
     )))
 }
 
+// 拼出某个 skill 的 SKILL.md 路径；name 已由 valid_skill_name 保证是单段目录名。
 fn skill_path(cwd: &Path, relative: &str, name: &str) -> PathBuf {
     cwd.join(relative).join(name).join(SKILL_FILE)
 }
 
-/// List the installed skills or read one of them.
+/// 列出已安装 skill 或读取其中之一的工具。
 pub struct Skill;
 
 #[async_trait::async_trait]
@@ -223,23 +231,27 @@ impl Tool for Skill {
     }
 }
 
+// 测试覆盖两个根目录的发现、回读、名字校验、未命中与截断。
 #[cfg(test)]
 mod tests {
     use super::*;
     use drust_tools::Registry;
 
+    // 通过完整注册表调用，顺带验证工具名与注册路径。
     fn registry() -> Registry {
         let mut registry = Registry::new();
         crate::register_builtin(&mut registry).unwrap();
         registry
     }
 
+    // 在给定根目录下按 skills/<name>/SKILL.md 的约定造一个测试 skill。
     fn write_skill(root: &Path, name: &str, content: &str) {
         let dir = root.join("skills").join(name);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(SKILL_FILE), content).unwrap();
     }
 
+    // 两个根目录都能发现，结果按名字排序（BTreeMap）。
     #[tokio::test]
     async fn lists_skills_from_both_locations() {
         let dir = tempfile::tempdir().unwrap();
@@ -256,6 +268,7 @@ mod tests {
         assert_eq!(out.content, "alpha — Alpha skill\nbeta — Beta skill");
     }
 
+    // 一个都没有时给出明确空态文案。
     #[tokio::test]
     async fn list_without_skills_says_none_are_installed() {
         let dir = tempfile::tempdir().unwrap();
@@ -270,6 +283,7 @@ mod tests {
         assert_eq!(out.content, "(no skills installed)");
     }
 
+    // read 返回文件的原始全文（不截断、不加行号）。
     #[tokio::test]
     async fn read_returns_the_whole_skill_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -286,6 +300,7 @@ mod tests {
         assert_eq!(out.content, "# Alpha skill\nDo the thing.\n");
     }
 
+    // 首选目录没有时回退到仓库 skills/ 目录。
     #[tokio::test]
     async fn read_falls_back_to_the_repository_skills_dir() {
         let dir = tempfile::tempdir().unwrap();
@@ -301,6 +316,7 @@ mod tests {
         assert!(out.content.contains("Alpha"));
     }
 
+    // read 缺 name 是参数错误。
     #[tokio::test]
     async fn read_requires_a_name() {
         let dir = tempfile::tempdir().unwrap();
@@ -314,6 +330,7 @@ mod tests {
         assert!(matches!(out, Err(ToolError::InvalidArgs(_))));
     }
 
+    // 带路径分隔符的名字直接拒绝，防目录穿越。
     #[tokio::test]
     async fn read_rejects_a_name_with_path_separators() {
         let dir = tempfile::tempdir().unwrap();
@@ -327,6 +344,7 @@ mod tests {
         assert!(matches!(out, Err(ToolError::InvalidArgs(_))));
     }
 
+    // 名字合法但两个根目录都没有时是 NotFound。
     #[tokio::test]
     async fn read_missing_skill_is_not_found() {
         let dir = tempfile::tempdir().unwrap();
@@ -340,6 +358,7 @@ mod tests {
         assert!(matches!(out, Err(ToolError::NotFound(_))));
     }
 
+    // 未知 action 是参数错误。
     #[tokio::test]
     async fn unknown_action_is_invalid() {
         let dir = tempfile::tempdir().unwrap();
@@ -353,6 +372,7 @@ mod tests {
         assert!(matches!(out, Err(ToolError::InvalidArgs(_))));
     }
 
+    // 超过 64 KiB 的 skill 会被截断，并带 truncation 说明。
     #[tokio::test]
     async fn a_long_skill_file_is_truncated_with_a_note() {
         let dir = tempfile::tempdir().unwrap();
@@ -371,6 +391,7 @@ mod tests {
         assert!(out.content.contains("bytes truncated"));
     }
 
+    // 名字规则：允许字母数字开头与 -、_、.，拒绝空串、..、嵌套路径。
     #[test]
     fn a_skill_name_has_to_be_a_plain_directory_name() {
         assert!(valid_skill_name("office-docx"));

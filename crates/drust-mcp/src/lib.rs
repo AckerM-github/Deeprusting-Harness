@@ -1,9 +1,9 @@
-//! Bridge between external MCP servers and the local tool registry.
+//! 外部 MCP server 与本地工具注册表之间的桥。
 //!
-//! MCP servers are separate processes that speak JSON-RPC 2.0 over stdio. This
-//! crate spawns them, performs the handshake, lists their tools and adapts each
-//! one as a [`drust_tools::Tool`] so the agent loop can call it like any other
-//! tool.
+//! MCP server 是通过 stdio 说 JSON-RPC 2.0 的独立进程：本 crate 拉起它们、完成
+//! `initialize` 握手、列出工具，并把每个工具适配成 [`drust_tools::Tool`]。本 crate
+//! 不实现 MCP 的其余能力（资源、提示、采样），只做工具桥接；单个 server 失败时
+//! 记日志后跳过，不影响其他 server。
 
 mod client;
 mod error;
@@ -18,56 +18,66 @@ use std::sync::Arc;
 use drust_tools::{Registry, Tool};
 use serde::Deserialize;
 
+/// 单个 MCP server 的有状态客户端。
 pub use client::McpClient;
+/// MCP 桥接可能返回的全部错误。
 pub use error::McpError;
+/// 管理多个 server 的 host、状态快照与启动策略。
 pub use host::{McpHost, McpServerStatus, McpStartupPolicy, ServerState};
+/// JSON-RPC 载荷解码后的协议类型。
 pub use protocol::{CallToolResult, McpContent, McpTool};
+/// 工具适配器与工具名/描述的公开上限。
 pub use tool::{tool_name, McpToolAdapter, MAX_DESCRIPTION_CHARS, MAX_TOOL_NAME_LEN};
+/// 传输层 seam 及其 stdio 实现。
 pub use transport::{McpTransport, StdioTransport};
 
-/// One MCP server the host can launch.
+/// host 可以启动的一个 MCP server。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpServerConfig {
-    /// Short name used in adapted tool names and log messages.
+    /// 短名，用于拼装工具名与日志消息。
     pub name: String,
-    /// Program to run.
+    /// 要运行的程序。
     pub command: String,
-    /// Arguments passed to the program.
+    /// 传给该程序的参数。
     #[serde(default)]
     pub args: Vec<String>,
-    /// Extra environment variables for the child process.
+    /// 子进程额外的环境变量。
     #[serde(default)]
     pub env: BTreeMap<String, String>,
 }
 
-/// The parsed contents of an MCP configuration file.
+/// 解析后的 MCP 配置文件内容。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpSettings {
-    /// Servers to connect to.
+    /// 要连接的 server 列表。
     #[serde(default)]
     pub servers: Vec<McpServerConfig>,
-    /// What to do when a server fails to start or handshake: `"warn"` keeps it
-    /// in `Failed` state and skips its tools, `"fail"` fails the assembly.
+    /// server 启动或握手失败时的策略：`"warn"` 保留 `Failed` 状态并跳过其工具，
+    /// `"fail"` 在首个失败后停止启动其余 server。
     ///
-    /// Missing means `"warn"`. The value is validated while parsing, so a typo
-    /// is a config error at the offending line instead of a silent fallback.
+    /// 缺省即 `"warn"`；取值在解析期校验，写错会在出错行报配置错误，
+    /// 而不是静默回落。
     #[serde(default, deserialize_with = "deserialize_startup")]
     pub startup: Option<String>,
 }
 
 impl McpSettings {
-    /// Parse a TOML document with one `[[servers]]` table per server.
+    /// 解析 TOML 文档，每个 server 对应一个 `[[servers]]` 表。
+    ///
+    /// # Errors
+    ///
+    /// TOML 语法错误、未知字段或非法的 `startup` 取值都返回
+    /// [`McpError::Config`]，错误文本带上 TOML 的位置信息。
     pub fn parse(text: &str) -> Result<McpSettings, McpError> {
         toml::from_str(text).map_err(|error| McpError::Config(error.to_string()))
     }
 
-    /// The host startup policy selected by the `startup` key.
+    /// `startup` 键选出的 host 启动策略。
     ///
-    /// Missing values mean `Warn`: a server that fails its handshake is kept in
-    /// `Failed` state with its stderr tail and skipped, instead of failing the
-    /// whole assembly.
+    /// 缺省为 `Warn`：握手失败的 server 保留 `Failed` 状态与 stderr 尾部并被
+    /// 跳过，而不是让整个装配失败。
     pub fn startup_policy(&self) -> McpStartupPolicy {
         match self.startup.as_deref() {
             Some("fail") => McpStartupPolicy::Fail,
@@ -76,8 +86,7 @@ impl McpSettings {
     }
 }
 
-/// Accept only `"warn"` or `"fail"`; the TOML error keeps the position of the
-/// offending value.
+/// 只接受 `"warn"` 或 `"fail"`；TOML 报错会保留出错值的位置。
 fn deserialize_startup<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -91,10 +100,15 @@ where
     }
 }
 
-/// Connect to every configured server and register the tools it offers.
+/// 连接每个配置好的 server，并注册它提供的工具。
 ///
-/// A server that cannot be started, handshaken or listed is logged and skipped;
-/// only tools that reached the registry are returned, in registration order.
+/// 启动、握手或列工具失败的 server 记一条日志后跳过；只返回真正注册进注册表
+/// 的工具名，顺序与注册顺序一致。
+///
+/// # Errors
+///
+/// 目前不会返回 `Err`：单个 server 的失败按跳过处理。保留 `Result` 是为了
+/// 与 [`McpHost`] 的启动路径保持同一形状。
 pub async fn connect_all(
     settings: &McpSettings,
     registry: &mut Registry,
@@ -105,7 +119,7 @@ pub async fn connect_all(
     .await
 }
 
-/// [`connect_all`] with an injectable launcher, so tests can script transports.
+/// 与 [`connect_all`] 相同，但可注入启动器，让测试用脚本化传输层。
 pub(crate) async fn connect_all_with(
     settings: &McpSettings,
     registry: &mut Registry,

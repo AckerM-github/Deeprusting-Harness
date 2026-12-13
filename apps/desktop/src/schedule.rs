@@ -1,17 +1,11 @@
-//! The schedule host: a small JSON table plus the ticker that fires it.
+//! 计划任务宿主：一张小型 JSON 表，加上驱动它的 30s 定时器。
 //!
-//! Schedules live in `<data_dir>/schedules.json` and every timestamp is UTC
-//! seconds since the Unix epoch. The same types cross the Tauri IPC boundary
-//! into the settings dialog, so all fields serialize in camelCase.
+//! 任务存于 `<data_dir>/schedules.json`，时间戳一律是 Unix 纪元起的 UTC 秒；这些类型同时
+//! 跨 Tauri IPC 进入设置对话框，因此字段都按 camelCase 序列化。
 //!
-//! The ticker is the only writer: on a due entry it records `last_fired` and
-//! the recomputed `next_at` *before* spawning the turn, which debounces a
-//! second tick while the first run is still starting. Several missed
-//! occurrences collapse into one catch-up run and the skipped count is
-//! reported as `missed` instead of replaying every slot.
-//!
-//! There is no OS-level scheduler here: schedules only fire while the desktop
-//! app is running. `start` and `stop` keep that lifetime tied to the window.
+//! 定时器是唯一写入者：到点后先记录 `last_fired` 和重算的 `next_at`，再启动这一轮，避免
+//! 启动期间第二次 tick 重复触发；错过的多次只合并成一次补跑，跳过数记入 `missed`。这里没有
+//! 操作系统级调度，任务仅在桌面应用运行时触发，`start`/`stop` 把这一生命周期绑定到窗口。
 
 use std::fs;
 use std::io::Write;
@@ -25,16 +19,18 @@ use tauri::{AppHandle, Manager};
 
 use crate::state::AppState;
 
-/// File inside the data directory that holds the schedule table.
+/// 数据目录下存放任务表的文件名。
 const SCHEDULES_FILE: &str = "schedules.json";
-/// Desktop-owned correlation log; the session event enum has no schedule kind.
+/// 桌面端自有的触发关联日志；会话事件枚举里没有 schedule 类型。
 const FIRES_FILE: &str = "schedule-fires.jsonl";
-/// How often the ticker looks for due entries.
+/// 定时器扫描到期条目的间隔。
 const TICK: Duration = Duration::from_secs(30);
+/// 一天的秒数，用于把 UTC 时间戳归到当天零点。
 const SECS_PER_DAY: i64 = 86_400;
+/// 进程内自增序号，保证同一秒内新建的任务 id 也不重复。
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-/// Current UTC time in whole seconds.
+/// 当前 UTC 时间，取整到秒；系统时钟异常时钳到 i64 边界或 0。
 pub fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -42,44 +38,47 @@ pub fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Path of the schedule table inside a data directory.
+/// 数据目录里任务表的路径。
 pub fn schedules_path(data_dir: &Path) -> PathBuf {
     data_dir.join(SCHEDULES_FILE)
 }
 
-/// Path of the fired-correlation log inside a data directory.
+/// 数据目录里触发日志的路径。
 pub fn fires_path(data_dir: &Path) -> PathBuf {
     data_dir.join(FIRES_FILE)
 }
 
-/// One scheduled prompt.
+/// 一条计划任务。
 ///
-/// Exactly one of `every_secs` (a fixed interval) and `at` (a daily HH:MM in
-/// UTC) is set. `next_at` is authoritative while present: `None` means the
-/// entry is paused or has not been computed yet.
+/// `every_secs`（固定间隔）与 `at`（UTC 的每日 `HH:MM`）恰好设置一个。`next_at` 存在时是
+/// 权威值：`None` 表示任务已暂停或尚未计算。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Schedule {
+    /// 任务 id，形如 `sch-<十六进制时间戳>-<序号>`。
     pub id: String,
+    /// 到点后发给模型的一轮提示词。
     pub prompt: String,
     #[serde(default)]
+    /// 固定间隔（秒）；与 `at` 互斥。
     pub every_secs: Option<u64>,
     #[serde(default)]
+    /// 每日触发时刻（规范化的 UTC `HH:MM`）；与 `every_secs` 互斥。
     pub at: Option<String>,
     #[serde(default)]
+    /// 是否暂停；暂停时不计算 `next_at`，也不会触发。
     pub paused: bool,
     #[serde(default)]
+    /// 最近一次真实触发时间（UTC 秒），仅用于展示。
     pub last_fired: Option<i64>,
     #[serde(default)]
+    /// 下一次应触发时间（UTC 秒）；`None` 表示暂停或尚未计算。
     pub next_at: Option<i64>,
 }
 
 impl Schedule {
-    /// Next occurrence strictly after `base`.
-    ///
-    /// An interval advances by its own length; a daily time moves to the next
-    /// matching day, never the current one, so a fire cannot repeat the slot it
-    /// was just recorded for.
+    // 计算严格晚于 `base` 的下一次触发时刻。间隔型按自身长度前进；每日型跳到下一个
+    // 匹配日（绝不含当天），这样刚记录过的槽位不会被再触发一次。
     fn next_after(&self, base: i64) -> Option<i64> {
         if self.paused {
             return None;
@@ -97,7 +96,7 @@ impl Schedule {
         Some(candidate)
     }
 
-    /// Recompute `next_at` for the schedule's stored fields at `now`.
+    // 按存储字段和 `now` 重算 `next_at`。
     fn compute_next_at(&self, now: i64) -> Option<i64> {
         if self.paused {
             return None;
@@ -106,8 +105,7 @@ impl Schedule {
         self.next_after(base)
     }
 
-    /// Whether this entry is due at `now`, and how many extra occurrences were
-    /// skipped between the stored `next_at` and now.
+    // 判断 `now` 时是否到期，并算出从 `next_at` 到现在跳过了几个槽位。
     fn due_parts(&self, now: i64) -> Option<(i64, u32)> {
         if self.paused {
             return None;
@@ -125,32 +123,34 @@ impl Schedule {
         Some((scheduled_for, u32::try_from(missed).unwrap_or(u32::MAX)))
     }
 
-    /// Record a fire at `now` before the turn is spawned.
+    // 在启动这一轮之前先记录触发：`last_fired` 与新的 `next_at` 一起写，供去重和展示。
     fn mark_fired(&mut self, now: i64) {
         self.last_fired = Some(now);
         self.next_at = self.next_after(now);
     }
 }
 
-/// One due entry, captured with its schedule so the ticker can spawn a turn.
+/// 一条到期待触发的任务快照，连同它对应的槽位，供定时器启动这一轮。
 #[derive(Debug, Clone)]
 pub struct DueFire {
+    /// 到期时的任务副本。
     pub schedule: Schedule,
-    /// The slot this catch-up run stands in for.
+    /// 这次补跑代表的槽位时间。
     pub scheduled_for: i64,
-    /// Occurrences skipped beyond the one being caught up.
+    /// 除正在补跑的一次之外，被跳过的槽位次数。
     pub missed: u32,
 }
 
-/// The JSON table. A missing or corrupt file reads as an empty table rather
-/// than preventing the window from starting.
+/// JSON 任务表。文件缺失或损坏时按空表读取，而不是让窗口启动失败。
 pub struct ScheduleStore {
     path: PathBuf,
     schedules: Vec<Schedule>,
 }
 
 impl ScheduleStore {
-    /// Load the table for `data_dir`, recomputing missing next times.
+    /// 为 `data_dir` 载入任务表，并补算缺失的下次触发时间。
+    ///
+    /// 读不到或解析不了只打日志并退回空表：一次性的文件问题不应让设置窗口打不开。
     pub fn load(data_dir: &Path) -> Self {
         let path = schedules_path(data_dir);
         let mut schedules: Vec<Schedule> = match fs::read_to_string(&path) {
@@ -178,13 +178,14 @@ impl ScheduleStore {
         Self { path, schedules }
     }
 
-    /// Path of the backing file.
-    /// Every schedule, in insertion order.
+    /// 按插入顺序返回全部任务。
     pub fn schedules(&self) -> &[Schedule] {
         &self.schedules
     }
 
-    /// Add a schedule. `every_secs` and `at` are mutually exclusive.
+    /// 新增一条任务；`every_secs` 与 `at` 互斥。
+    ///
+    /// 校验失败返回可直接展示给前端的错误文案。
     pub fn create(
         &mut self,
         prompt: &str,
@@ -224,10 +225,10 @@ impl ScheduleStore {
         Ok(schedule)
     }
 
-    /// Pause, resume, or (with `None`) flip a schedule.
+    /// 暂停、恢复，或以 `None` 翻转一条任务。
     ///
-    /// Resuming never replays the paused gap: the next run is computed from
-    /// now, while `last_fired` stays as the last real run for display.
+    /// 恢复不会补跑暂停期间的槽位：下次触发从 now 算起，`last_fired` 仍保留最后一次真实
+    /// 运行时间供展示。
     pub fn toggle(&mut self, id: &str, paused: Option<bool>, now: i64) -> Result<Schedule, String> {
         let schedule = self
             .schedules
@@ -245,7 +246,7 @@ impl ScheduleStore {
         Ok(saved)
     }
 
-    /// Remove a schedule. Returns whether the id was present.
+    /// 删除一条任务，返回 id 是否存在。
     pub fn delete(&mut self, id: &str) -> Result<bool, String> {
         let before = self.schedules.len();
         self.schedules.retain(|schedule| schedule.id != id);
@@ -256,10 +257,9 @@ impl ScheduleStore {
         Ok(true)
     }
 
-    /// Mark every due entry as fired and return them.
+    /// 把所有到期任务标记为已触发并返回。
     ///
-    /// The table is persisted before the caller spawns any turn, so a crash
-    /// between marking and firing cannot double-run the same slot.
+    /// 在调用方 spawn 任何一轮之前先持久化，因此标记与触发之间崩溃也不会重复跑同一个槽位。
     pub fn take_due(&mut self, now: i64) -> Vec<DueFire> {
         let mut fires = Vec::new();
         for schedule in &mut self.schedules {
@@ -280,7 +280,7 @@ impl ScheduleStore {
         fires
     }
 
-    /// Write the table atomically: temp file in the same directory, then rename.
+    // 原子写表：先写同目录临时文件再 rename，中途崩溃不会留下半截 JSON。
     fn persist(&self) -> Result<(), String> {
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir).map_err(|err| {
@@ -298,14 +298,14 @@ impl ScheduleStore {
     }
 }
 
-/// Process-wide owner of the schedule table and the ticker lifetime.
+/// 进程内唯一的任务表与定时器所有权。
 pub struct ScheduleHost {
     store: Mutex<ScheduleStore>,
     shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
 impl ScheduleHost {
-    /// Load the table and leave the ticker stopped.
+    /// 载入任务表，并先让定时器保持停止。
     pub fn new(data_dir: &Path) -> Self {
         Self {
             store: Mutex::new(ScheduleStore::load(data_dir)),
@@ -313,14 +313,14 @@ impl ScheduleHost {
         }
     }
 
-    /// Every schedule, in insertion order.
+    /// 按插入顺序返回全部任务。
     pub fn list(&self) -> Vec<Schedule> {
         self.lock()
             .map(|store| store.schedules().to_vec())
             .unwrap_or_default()
     }
 
-    /// Add a schedule; see [`ScheduleStore::create`].
+    /// 新增一条任务；见 [`ScheduleStore::create`]。
     pub fn create(
         &self,
         prompt: &str,
@@ -333,7 +333,7 @@ impl ScheduleHost {
         store.create(prompt, every_secs, at, now_secs())
     }
 
-    /// Pause or resume a schedule; `None` flips the current state.
+    /// 暂停或恢复一条任务；`None` 翻转当前状态。
     pub fn toggle(&self, id: &str, paused: Option<bool>) -> Result<Schedule, String> {
         let mut store = self
             .lock()
@@ -341,7 +341,7 @@ impl ScheduleHost {
         store.toggle(id, paused, now_secs())
     }
 
-    /// Delete a schedule. Returns whether the id existed.
+    /// 删除一条任务，返回 id 是否存在。
     pub fn delete(&self, id: &str) -> Result<bool, String> {
         let mut store = self
             .lock()
@@ -349,14 +349,16 @@ impl ScheduleHost {
         store.delete(id)
     }
 
-    /// Mark due entries as fired. Exposed for the ticker and for tests.
+    /// 把到期任务标记为已触发；暴露给定时器与测试。
     pub fn tick(&self, now: i64) -> Vec<DueFire> {
         self.lock()
             .map(|mut store| store.take_due(now))
             .unwrap_or_default()
     }
 
-    /// Start the 30s ticker. A previous ticker is stopped first.
+    /// 启动 30s 定时器；已有定时器会先停掉。
+    ///
+    /// 停机通过 watch 通道实现：旧循环看到通道关闭或收到 true 就退出。
     pub fn start(&self, app: AppHandle) {
         self.stop();
         let (tx, mut rx) = tokio::sync::watch::channel(false);
@@ -388,7 +390,7 @@ impl ScheduleHost {
         });
     }
 
-    /// Ask the ticker to stop. Safe to call when it was never started.
+    /// 请求定时器停止；从未启动时调用也安全。
     pub fn stop(&self) {
         if let Ok(mut slot) = self.shutdown.lock() {
             if let Some(tx) = slot.take() {
@@ -397,12 +399,13 @@ impl ScheduleHost {
         }
     }
 
+    // 锁中毒统一映射为空错误，由调用方转成“任务表不可用”，不把 PoisonError 漏给 IPC。
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, ScheduleStore>, ()> {
         self.store.lock().map_err(|_| ())
     }
 }
 
-/// Spawn one scheduled turn. The ticker is never blocked by the model call.
+/// 启动一次计划好的对话轮次；ticker 不会等待模型调用，因此不会被卡住。
 fn fire_schedule(app: &AppHandle, schedule: Schedule, scheduled_for: i64, missed: u32) {
     let Some(config) = app.state::<AppState>().config() else {
         eprintln!(
@@ -450,7 +453,7 @@ fn fire_schedule(app: &AppHandle, schedule: Schedule, scheduled_for: i64, missed
     });
 }
 
-/// One line of the desktop-owned correlation log.
+/// 触发关联日志的一行。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct FireRecord {
@@ -465,6 +468,7 @@ struct FireRecord {
     error: Option<String>,
 }
 
+// 追加一行 JSONL；日志写失败只打到 stderr，不影响已经跑完的那一轮。
 fn append_fire(data_dir: &Path, record: &FireRecord) {
     if let Err(err) = fs::create_dir_all(data_dir) {
         eprintln!(
@@ -490,7 +494,9 @@ fn append_fire(data_dir: &Path, record: &FireRecord) {
     }
 }
 
-/// Parse `HH:MM` into seconds after midnight.
+/// 把 `HH:MM` 解析成午夜之后的秒数。
+///
+/// 错误文案固定，可直接展示给用户。
 fn parse_at(value: &str) -> Result<u32, String> {
     let trimmed = value.trim();
     let (hour, minute) = trimmed
@@ -511,12 +517,13 @@ fn parse_at(value: &str) -> Result<u32, String> {
     Ok(hour * 3600 + minute * 60)
 }
 
-/// Canonical `HH:MM` form of a stored time of day.
+/// 存储时刻的规范 `HH:MM` 形式（去空格、补零）。
 fn normalize_at(value: &str) -> Result<String, String> {
     let secs = parse_at(value)?;
     Ok(format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60))
 }
 
+// id 用十六进制时间戳加进程内序号，避免同一秒内冲突，也不依赖随机数生成器。
 fn new_id(now: i64) -> String {
     let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     format!("sch-{:x}-{seq:x}", now.max(0))
@@ -524,6 +531,7 @@ fn new_id(now: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    //! 计划表读写的单元测试：计算、校验、暂停、错过合并、持久化与损坏文件。
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -542,6 +550,7 @@ mod tests {
         (dir, store)
     }
 
+    // ---- next_at 计算 ----
     #[test]
     fn next_at_for_an_interval_counts_from_now() {
         let (dir, mut store) = store("interval");
@@ -556,21 +565,22 @@ mod tests {
     #[test]
     fn next_at_for_a_daily_time_rolls_to_tomorrow() {
         let (dir, mut store) = store("daily");
-        // 00:00 UTC -> 09:00 the same day.
+        // 基准 00:00 UTC → 当天 09:00。
         let schedule = store
             .create("standup", None, Some("09:00".to_string()), 0)
             .expect("create");
         assert_eq!(schedule.next_at, Some(32_400));
-        // 10:00 UTC -> the next matching slot is tomorrow.
+        // 基准 10:00 UTC → 下一个匹配槽位已是明天。
         let later = store
             .create("later", None, Some("9:5".to_string()), 36_000)
             .expect("create");
         assert_eq!(later.at.as_deref(), Some("09:05"));
-        // 09:05 is 32_700s into the day; the 10:00 base is already past it.
+        // 09:05 是当天第 32_700 秒，基准 10:00 已越过它。
         assert_eq!(later.next_at, Some(32_700 + SECS_PER_DAY));
         let _ = fs::remove_dir_all(dir);
     }
 
+    // ---- 参数校验 ----
     #[test]
     fn invalid_schedules_are_rejected() {
         let (dir, mut store) = store("invalid");
@@ -587,6 +597,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    // ---- 暂停与恢复 ----
     #[test]
     fn paused_schedules_never_fire() {
         let (dir, mut store) = store("paused");
@@ -603,12 +614,13 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    // ---- 错过槽位合并 ----
     #[test]
     fn missed_occurrences_collapse_into_one_catch_up() {
         let (dir, mut store) = store("missed");
         let schedule = store.create("tick", Some(10), None, 0).expect("create");
         assert_eq!(schedule.next_at, Some(10));
-        // now=35: slots 10, 20, 30 were due; one catch-up run, 2 skipped.
+        // now=35：10、20、30 三个槽位都到期，只补跑一次并记 2 次跳过。
         let fires = store.take_due(35);
         assert_eq!(fires.len(), 1);
         assert_eq!(fires[0].missed, 2);
@@ -636,6 +648,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    // ---- 触发节奏 ----
     #[test]
     fn two_second_interval_fires_twice_in_five_seconds() {
         let (dir, mut store) = store("ticks");
@@ -646,11 +659,12 @@ mod tests {
                 fired_at.push(now);
             }
         }
-        // A 100ms-ish tick over five seconds would hit the 2s and 4s slots.
+        // 以约 100ms 的 tick 走五秒，只会命中 2s 和 4s 两个槽位。
         assert_eq!(fired_at, vec![2, 4]);
         let _ = fs::remove_dir_all(dir);
     }
 
+    // ---- 持久化与损坏文件 ----
     #[test]
     fn persist_round_trips_the_table() {
         let (dir, mut store) = store("persist");
@@ -665,13 +679,13 @@ mod tests {
         assert!(!bytes.starts_with(&[0xEF, 0xBB, 0xBF]), "no BOM");
         let reloaded = ScheduleStore::load(&dir);
         assert_eq!(reloaded.schedules(), &[first.clone(), second.clone()]);
-        // A pause survives a restart.
+        // 暂停状态能跨重启保留。
         let paused_at = store.toggle(&first.id, Some(true), 2_000).expect("pause");
         assert_eq!(paused_at.next_at, None);
         let reloaded = ScheduleStore::load(&dir);
         assert!(reloaded.schedules()[0].paused);
         assert_eq!(reloaded.schedules()[0].next_at, None);
-        // Deletes are persisted too.
+        // 删除同样会落盘。
         assert!(store.delete(&second.id).expect("delete"));
         assert!(!store.delete(&second.id).expect("delete again"));
         let reloaded = ScheduleStore::load(&dir);

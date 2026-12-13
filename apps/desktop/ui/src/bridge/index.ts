@@ -1,12 +1,13 @@
-/* DeepRusting — bridge 入口。
- * 旧 web/js/bridge.js 的 DR.createBridge()：检测 window.__TAURI__，
- * 有 core.invoke + core.Channel 走真实 IPC，否则退回内存 Mock。
- * 其它模块只依赖 ./types 的 Bridge，不直接碰 window.__TAURI__。 */
+/** DeepRusting — bridge 入口：检测运行环境，选择真实 Tauri IPC 或内存 Mock。
+ * 有 window.__TAURI__.core.invoke + core.Channel 时用 createTauriBridge，否则 createMockBridge。
+ * 关键约束：其它模块只依赖 types.ts 的 Bridge 接口，不直接碰 window.__TAURI__；
+ * 「两套实现同接口」是这一层唯一要保证的不变量。 */
 
 import type { Bridge } from "../types";
 import { createMockBridge } from "./mock";
 import { createTauriBridge, type ChannelCtor, type TauriInvoke } from "./tauri";
 
+/** 从 window.__TAURI__ 收窄出来的最小 core 形状。 */
 interface TauriCoreParts {
   invoke: TauriInvoke;
   Channel: ChannelCtor<unknown>;
@@ -28,6 +29,7 @@ function readTauriCore(): TauriCoreParts | null {
   };
 }
 
+/** 创建当前环境下可用的 Bridge：检测到 Tauri 走真实 IPC，否则用内存 Mock。 */
 export function createBridge(): Bridge {
   const core = readTauriCore();
   return core ? createTauriBridge(core.invoke, core.Channel) : createMockBridge();

@@ -1,4 +1,8 @@
-//! Integration tests for the preset loader and its built-in plugins.
+//! 预设加载器与内置工具插件的集成测试。
+//!
+//! 覆盖：内置预设的工具集合与顺序、用户层的补丁语义、错误归因到具体文件、
+//! 以及装配出的工具能真正读写文件。这些测试只读仓库内 `presets/*.toml` 并
+//! 在临时目录里造用户层，不联网、不写仓库。
 
 use std::path::Path;
 
@@ -10,6 +14,7 @@ use serde_json::json;
 use tempfile::TempDir;
 
 fn write_file(dir: &Path, relative: &str, content: &str) {
+    // 统一用正斜杠拼相对路径，Windows 下 PathBuf::join 也能正确解析。
     let path = dir.join(relative);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("create fixture directories");
@@ -26,6 +31,7 @@ fn load_standard(data_dir: Option<&Path>) -> Preset {
 }
 
 #[test]
+// 标准预设应注册全部内置工具，且插件顺序符合 standard.toml 的排序提示。
 fn standard_registers_every_builtin_tool() {
     let preset = load_standard(None);
     assert_eq!(
@@ -47,7 +53,7 @@ fn standard_registers_every_builtin_tool() {
             "write_file"
         ]
     );
-    // The standard preset asks for the shell to run ahead of the file tools.
+    // 标准预设要求 shell 排在文件工具之前。
     assert_eq!(
         preset.ids(),
         ["tool-shell", "tool-fs", "tool-agent", "tool-web"]
@@ -55,6 +61,7 @@ fn standard_registers_every_builtin_tool() {
 }
 
 #[test]
+// 每个工具都要有非空描述与对象型 schema，且两次加载结果完全一致。
 fn standard_tool_specs_have_schemas_and_a_stable_order() {
     let preset = load_standard(None);
     let specs = preset.tool_specs();
@@ -97,13 +104,14 @@ fn standard_tool_specs_have_schemas_and_a_stable_order() {
             spec.name
         );
     }
-    // Loading twice must produce exactly the same registry.
+    // 加载两次必须产出完全相同的工具表（加载是纯只读的）。
     let again = load_standard(None);
     assert_eq!(preset.tool_specs(), again.tool_specs());
     assert_eq!(preset.ids(), again.ids());
 }
 
 #[test]
+// 最小预设只有文件工具，不注册 shell。
 fn minimal_has_file_tools_but_no_shell() {
     let preset = load(None, "minimal").expect("minimal preset assembles");
     assert_eq!(
@@ -114,6 +122,7 @@ fn minimal_has_file_tools_but_no_shell() {
 }
 
 #[test]
+// 审批只是声明：默认 standard 里 shell 声明需要审批，但工具仍被注册。
 fn standard_keeps_the_shell_approval_declaration() {
     let preset = load_standard(None);
     let tools = preset.tools();
@@ -122,6 +131,7 @@ fn standard_keeps_the_shell_approval_declaration() {
 }
 
 #[test]
+// 用户层可以把整组工具 enabled=false，同时保留该行的位置。
 fn preset_layer_can_disable_a_tool_group() {
     let dir = TempDir::new().expect("temp dir");
     write_file(
@@ -144,7 +154,7 @@ enabled = false
         "shell must be disabled"
     );
     assert!(tools.contains(&"read_file".to_string()));
-    // The row itself survives so ordering hints stay addressable.
+    // 行本身会保留，排序提示仍然可被寻址。
     assert_eq!(
         preset.ids(),
         ["tool-shell", "tool-fs", "tool-agent", "tool-web"]
@@ -152,6 +162,7 @@ enabled = false
 }
 
 #[test]
+// 后一层（plugins.toml）覆盖前一层：重新启用 shell 并去掉审批声明。
 fn user_files_patch_earlier_layers_in_order() {
     let dir = TempDir::new().expect("temp dir");
     write_file(
@@ -166,8 +177,7 @@ plugin = "shell"
 enabled = false
 "#,
     );
-    // The last layer wins: re-enable the shell and drop its approval
-    // declaration, which the standard preset left at its default.
+    // 最后一层胜出：重新启用 shell，并去掉 standard 里默认的审批声明。
     write_file(
         dir.path(),
         "plugins.toml",
@@ -189,6 +199,7 @@ require_approval = false
 }
 
 #[test]
+// 未知排序目标要报 Toml 错误，且消息里带目标 id 与文件路径。
 fn unknown_order_target_in_plugins_toml_is_reported_with_its_path() {
     let dir = TempDir::new().expect("temp dir");
     write_file(
@@ -216,6 +227,7 @@ before = ["not-a-plugin"]
 }
 
 #[test]
+// 非法 TOML 要报 Toml 错误，并带出用户层的绝对路径。
 fn malformed_plugins_toml_is_reported_with_its_path() {
     let dir = TempDir::new().expect("temp dir");
     write_file(dir.path(), "plugins.toml", "[[plugins]\nid = \"tool-fs\"\n");
@@ -234,6 +246,7 @@ fn malformed_plugins_toml_is_reported_with_its_path() {
 }
 
 #[test]
+// 未知预设名在碰数据目录之前就被拒；数据目录里自造同名文件也不能“发明”预设。
 fn unknown_preset_name_is_rejected() {
     let error = load(None, "does-not-exist").expect_err("unknown preset must fail");
     assert!(
@@ -242,8 +255,7 @@ fn unknown_preset_name_is_rejected() {
     );
     assert!(error.to_string().contains("does-not-exist"));
 
-    // The name is checked against the built-in table even when a data dir is
-    // given, so a stray user file cannot invent a preset.
+    // 即使给了数据目录，名字也只对内置表校验，因此野生用户文件无法发明预设。
     let dir = TempDir::new().expect("temp dir");
     write_file(dir.path(), "presets/does-not-exist.toml", "[[plugins]]\n");
     let error = load(Some(dir.path()), "does-not-exist").expect_err("unknown preset must fail");
@@ -254,6 +266,7 @@ fn unknown_preset_name_is_rejected() {
 }
 
 #[test]
+// before 排序提示必须生效：新行插到目标行前面。
 fn order_hints_are_honoured() {
     let dir = TempDir::new().expect("temp dir");
     write_file(
@@ -283,6 +296,7 @@ before = ["tool-fs"]
 }
 
 #[test]
+// noop 工厂只加一行、不注册任何工具。
 fn noop_factory_adds_a_row_without_tools() {
     let dir = TempDir::new().expect("temp dir");
     write_file(
@@ -298,7 +312,7 @@ before = ["tool-fs"]
 
     let preset = load(Some(dir.path()), "minimal").expect("noop row assembles");
     assert_eq!(preset.ids(), ["tool-noop", "tool-fs"]);
-    // Noop registers nothing, so the tool set is unchanged.
+    // noop 不注册任何工具，所以工具集合不变。
     assert_eq!(
         names(&preset.tools()),
         ["list_dir", "read_file", "write_file"]
@@ -306,6 +320,7 @@ before = ["tool-fs"]
 }
 
 #[test]
+// 缺用户层不算错误；加载不得创建数据目录，重复加载结果一致。
 fn missing_user_files_are_a_no_op_and_create_nothing() {
     let dir = TempDir::new().expect("temp dir");
     let data_dir = dir.path().join("never-created");
@@ -319,13 +334,14 @@ fn missing_user_files_are_a_no_op_and_create_nothing() {
         "loading must not create the data directory"
     );
 
-    // A data dir that exists but holds neither user layer behaves the same.
+    // 数据目录存在但两个用户层都没有时，行为相同。
     let empty = TempDir::new().expect("temp dir");
     let third = load_standard(Some(empty.path()));
     assert_eq!(first.tool_specs(), third.tool_specs());
 }
 
 #[test]
+// 插件配置值类型不对时返回可读的配置错误，而不是 panic 或静默忽略。
 fn bad_plugin_config_is_an_error_not_a_panic() {
     let dir = TempDir::new().expect("temp dir");
     write_file(
@@ -355,6 +371,7 @@ max_read_bytes = "a lot"
 }
 
 #[test]
+// config 不是表（这里是数字）时应报配置错误，并带出文件路径。
 fn mismatched_config_type_is_an_error() {
     let dir = TempDir::new().expect("temp dir");
     write_file(
@@ -374,6 +391,7 @@ config = 7
 }
 
 #[test]
+// critical 行引用了不存在的工厂：报错消息要同时给出工厂名与文件路径。
 fn missing_critical_factory_is_an_error_with_its_path() {
     let dir = TempDir::new().expect("temp dir");
     write_file(
@@ -401,6 +419,7 @@ critical = true
 }
 
 #[test]
+// 工厂注册表应暴露全部内置工厂名。
 fn factory_registry_exposes_the_builtin_factories() {
     let registry = factory_registry();
     for name in ["agent", "fs", "shell", "web_fetch", "noop"] {
@@ -409,6 +428,7 @@ fn factory_registry_exposes_the_builtin_factories() {
 }
 
 #[test]
+// 两个内置 TOML 都能解析成 bundle，且行 id/kind 的划分符合预期。
 fn builtin_presets_are_parseable_bundles() {
     assert_eq!(builtin_names(), ["standard", "minimal"]);
     let standard = drust_kernel::Bundle::parse(include_str!("../../../presets/standard.toml"))
@@ -454,6 +474,7 @@ fn builtin_presets_are_parseable_bundles() {
 }
 
 #[test]
+// PresetOptions 的 name/data_dir 应等价于直接调用 load。
 fn preset_options_load_the_named_builtin() {
     let preset = drust_presets::load_with(&PresetOptions::new("minimal")).expect("options load");
     assert_eq!(preset.ids(), ["tool-fs"]);
@@ -474,6 +495,7 @@ plugin = "shell"
 }
 
 #[tokio::test]
+// 从预设取出的文件工具应能真正写盘并读回内容。
 async fn tools_from_a_preset_write_and_read_real_files() {
     let preset = load_standard(None);
     let tools = preset.tools();
@@ -501,6 +523,7 @@ async fn tools_from_a_preset_write_and_read_real_files() {
 }
 
 #[tokio::test]
+// 用户层配置的 max_read_bytes 必须在大文件上先于工具自身上限生效。
 async fn configured_read_limit_is_enforced() {
     let dir = TempDir::new().expect("temp dir");
     write_file(
@@ -543,11 +566,12 @@ max_read_bytes = 4
 }
 
 #[tokio::test]
+// Preset::tools() 返回快照：改快照不影响预设，再次取仍完整。
 async fn preset_tools_registry_is_a_snapshot() {
     let preset = load(None, "minimal").expect("minimal assembles");
     let snapshot = preset.tools();
     assert!(snapshot.get("read_file").is_some());
-    // Dropping a tool from a snapshot must not change the preset.
+    // 改动这份快照不得影响预设本身。
     let _ = snapshot.len();
     let again = preset.tools();
     assert!(again.get("read_file").is_some());
@@ -555,9 +579,10 @@ async fn preset_tools_registry_is_a_snapshot() {
 }
 
 #[test]
+// standard 必须包含非 critical 的 web 行，且 web_fetch schema 的关键字段不退化。
 fn standard_preset_registers_web_fetch() {
     let preset = load_standard(None);
-    // The row is non-critical, but the standard preset still lists it.
+    // 该行非 critical，但 standard 预设仍然列着它。
     assert!(preset.ids().contains(&"tool-web"));
     let specs = preset.tool_specs();
     let spec = specs
@@ -576,6 +601,7 @@ fn standard_preset_registers_web_fetch() {
 }
 
 #[test]
+// layers() 返回未合并的原始层，顺序为“内置 → presets/<name>.toml → plugins.toml”。
 fn layers_return_the_raw_source_layers_in_order() {
     let dir = TempDir::new().expect("temp dir");
     write_file(
@@ -627,6 +653,7 @@ fn layers_return_the_raw_source_layers_in_order() {
 }
 
 #[test]
+// 用户层里的 runtime 行不参与工具装配，但 layers() 仍原样交给运行时装配器。
 fn runtime_rows_in_user_layers_do_not_reach_the_tool_assembler() {
     let dir = TempDir::new().expect("temp dir");
     write_file(
@@ -644,14 +671,14 @@ approval = "deny"
 "#,
     );
 
-    // Loading the tool host must skip the runtime row, not fail on it.
+    // 工具装配必须跳过 runtime 行，而不是因为它报错。
     let preset = load_standard(Some(dir.path()));
     assert_eq!(
         preset.ids(),
         ["tool-shell", "tool-fs", "tool-agent", "tool-web"]
     );
 
-    // The raw layers still expose it for the runtime assembler.
+    // 原始层仍把它暴露给运行时装配器。
     let layers = layers(Some(dir.path()), "standard").expect("layers load");
     let row = &layers[1].plugins[0];
     assert_eq!(row.id, "runtime-policy");

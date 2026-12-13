@@ -1,4 +1,4 @@
-//! Automatic naming: a session.title event is a best-effort tail on a run.
+//! 自动命名：`session.title` 事件是 run 尾部的一次尽力而为调用，失败也不影响 run。
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,15 +16,15 @@ use drust_session::{
 };
 use drust_tools::Registry;
 
-/// What one scripted provider call does.
+/// 脚本化 provider 一次调用要做的事。
 enum ScriptedStep {
-    /// Answer with this text.
+    /// 用这段文本作答。
     Reply(String),
-    /// Fail the call.
+    /// 让这次调用失败。
     Fail,
 }
 
-/// A provider that answers from a script and counts its calls.
+/// 按脚本作答、并统计调用次数的 provider。
 struct Scripted {
     steps: Mutex<VecDeque<ScriptedStep>>,
     calls: AtomicUsize,
@@ -133,7 +133,7 @@ fn zero_budgets() -> Budgets {
     }
 }
 
-/// Write the prefix of a run that died before its first model reply landed.
+/// 写一段「第一次模型回复还没落地就死掉」的 run 前缀。
 fn write_crashed_prefix(writer: &mut SessionWriter) {
     let ts = 1_700_000_000_000;
     let run_id = RunId::new();
@@ -183,6 +183,7 @@ fn write_crashed_prefix(writer: &mut SessionWriter) {
         .expect("checkpoint");
 }
 
+/// 新 run 在结束后命名：恰好一次 session.title、是最后一条事件，折叠后 state.title 到位。
 #[tokio::test]
 async fn a_new_run_names_the_session_after_it_finishes() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -224,6 +225,7 @@ async fn a_new_run_names_the_session_after_it_finishes() {
     assert_eq!(view.state.title.as_deref(), Some("Fix the build"));
 }
 
+/// 自动命名默认关闭：只调用一次模型，不产生 session.title。
 #[tokio::test]
 async fn auto_title_is_off_by_default() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -238,6 +240,7 @@ async fn auto_title_is_off_by_default() {
     assert!(!event_names(&writer).contains(&"session.title".to_string()));
 }
 
+/// 已有标题永不覆盖：不再为标题多花一次模型调用，标题保持手写值。
 #[tokio::test]
 async fn an_existing_title_is_never_replaced() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -267,6 +270,7 @@ async fn an_existing_title_is_never_replaced() {
     assert_eq!(titles[0].title, "manual");
 }
 
+/// 标题调用失败不拖垮 run：run 仍 Completed，无 session.title，最后事件是 run.finished。
 #[tokio::test]
 async fn a_failed_title_call_does_not_fail_the_run() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -292,6 +296,7 @@ async fn a_failed_title_call_does_not_fail_the_run() {
     assert_eq!(names.last().map(String::as_str), Some("run.finished"));
 }
 
+/// resume 从不命名会话：不额外花一次调用，只统计到一次 run.finished。
 #[tokio::test]
 async fn resume_never_names_the_session() {
     let dir = tempfile::tempdir().expect("tempdir");

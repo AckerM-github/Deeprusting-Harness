@@ -20,12 +20,11 @@ pub fn local_offset_minutes() -> i32 {
 fn windows_offset_minutes() -> i32 {
     use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
 
-    /// `TIME_ZONE_ID_DAYLIGHT`: the value `GetTimeZoneInformation` returns while
-    /// daylight saving time is in effect. `windows-sys` does not export the
-    /// constant, so it is spelled out here.
+    /// `TIME_ZONE_ID_DAYLIGHT`：`GetTimeZoneInformation` 在夏令时生效期间返回的
+    /// 值；`windows-sys` 没有导出这个常量，只能在这里写死。
     const TIME_ZONE_ID_DAYLIGHT: u32 = 2;
 
-    // SAFETY: the struct is plain old data and the call only writes into it.
+    // SAFETY: 结构体是纯数据，调用只会往里写值，不会越界或持有引用。
     unsafe {
         let mut info: TIME_ZONE_INFORMATION = std::mem::zeroed();
         let id = GetTimeZoneInformation(&mut info);
@@ -34,7 +33,7 @@ fn windows_offset_minutes() -> i32 {
         } else {
             info.Bias.saturating_add(info.StandardBias)
         };
-        // Windows reports minutes west of UTC, so the sign flips.
+        // Windows 报的是「UTC 以西的分钟数」，方向与本地偏移相反，故取负。
         bias.saturating_neg()
     }
 }

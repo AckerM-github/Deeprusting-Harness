@@ -1,25 +1,30 @@
-//! The DeepSeek provider wrapper.
+//! DeepSeek provider 包装层。
+//!
+//! 不实现协议：只把名字改成 deepseek，其余全部委托给 `drust-llm-openai`。
 
 use async_trait::async_trait;
 use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest};
 use drust_llm_openai::{OpenAiConfig, OpenAiProvider};
 use tokio::sync::mpsc;
 
-/// DeepSeek's OpenAI-compatible endpoint root.
+/// DeepSeek 的 OpenAI 兼容端点根。
 pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com/v1";
 
-/// A provider that talks to DeepSeek, reported under its own name.
+/// 与 DeepSeek 通信、但以自己名字上报的 provider。
 ///
-/// The wire work is delegated to [OpenAiProvider]; the wrapper exists so the
-/// runtime records and logs the provider as deepseek rather than as the generic
-/// openai-compatible transport.
+/// 线上工作全部委托给 `OpenAiProvider`；这层包装存在的意义是让运行时把 provider
+/// 记录/打印成 deepseek，而不是通用的 openai-compatible 传输。
 #[derive(Debug, Clone)]
 pub struct DeepSeekProvider {
     inner: OpenAiProvider,
 }
 
 impl DeepSeekProvider {
-    /// Build a provider from explicit settings.
+    /// 用显式配置构造 provider。
+    ///
+    /// # Errors
+    ///
+    /// API key 或 base URL 为空时返回 [`LlmError`]。
     pub fn new(config: OpenAiConfig) -> Result<Self, LlmError> {
         let inner = OpenAiProvider::new(config)?;
         Ok(Self { inner })
@@ -45,6 +50,7 @@ impl LlmProvider for DeepSeekProvider {
 mod tests {
     use super::*;
 
+    // 包装层报告自己的名字 deepseek。
     #[test]
     fn the_provider_reports_the_deepseek_name() {
         let provider = DeepSeekProvider::new(OpenAiConfig {
@@ -56,6 +62,7 @@ mod tests {
         assert_eq!(provider.name(), "deepseek");
     }
 
+    // 缺少 API key 时构造失败。
     #[test]
     fn a_missing_key_is_rejected() {
         let error = DeepSeekProvider::new(OpenAiConfig {

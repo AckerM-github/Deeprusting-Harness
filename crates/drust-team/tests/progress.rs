@@ -1,5 +1,7 @@
-//! Live progress tests: the parent follows a running child instead of waiting
-//! for it to finish.
+//! 实时进度的集成测试：父会话不必等子代理结束就能观察它在做什么。
+//!
+//! 覆盖工具开始事件、终态事件只发一次、无人订阅时照常完成、慢接收端丢事件
+//! 计数，以及进度 sink 与既有 hooks 并排扇出这几种情况。
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -19,7 +21,7 @@ use drust_team::{
 };
 use drust_tools::{Registry, Result as ToolResult, Tool, ToolContext, ToolOutcome};
 
-/// A provider that hands out pre-written replies in order, after a delay.
+/// 延迟后按顺序发放预写回复的 provider。
 struct Scripted {
     replies: Mutex<VecDeque<ModelReply>>,
     delay: Duration,
@@ -59,7 +61,7 @@ impl LlmProvider for Scripted {
     }
 }
 
-/// A provider that streams many text fragments at once, for the lag test.
+/// 一次性涌出大量文本片段的 provider，用于制造接收端落后。
 struct Burst {
     delay: Duration,
     chunks: usize,
@@ -114,7 +116,7 @@ fn tool_reply(name: &str, arguments: Value) -> ModelReply {
     }
 }
 
-/// A tool that stays busy long enough for the parent to watch it run.
+/// 会忙足够久、方便父会话观察其运行过程的工具。
 struct Sleepy;
 
 #[async_trait]
@@ -137,7 +139,7 @@ impl Tool for Sleepy {
     }
 }
 
-/// RunHooks sink a factory builds per child, recording the session it saw.
+/// 工厂为每个子会话构建的 RunHooks，记录它所属的会话。
 struct RecordingHooks {
     session: String,
     log: Arc<Mutex<Vec<String>>>,
@@ -205,7 +207,7 @@ fn spec(prompt: &str) -> SubagentSpec {
     }
 }
 
-/// Take every event already buffered by a receiver.
+/// 取走接收端已经缓冲的全部事件。
 fn drain(receiver: &mut ProgressReceiver) -> Vec<AgentProgress> {
     let mut events = Vec::new();
     while let Some(event) = receiver.try_recv() {
@@ -214,6 +216,7 @@ fn drain(receiver: &mut ProgressReceiver) -> Vec<AgentProgress> {
     events
 }
 
+/// 子代理还在运行时父会话就能收到 ToolStarted 事件。
 #[tokio::test]
 async fn parent_sees_a_tool_started_while_the_child_runs() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -271,6 +274,7 @@ async fn parent_sees_a_tool_started_while_the_child_runs() {
     assert_eq!(handles[0].tool_calls, 1);
 }
 
+/// 一次正常完成的 run 只发一个 Finished 事件，且带非空原因。
 #[tokio::test]
 async fn finished_reports_the_final_status_once() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -301,6 +305,7 @@ async fn finished_reports_the_final_status_once() {
     assert!(!finished[0].1.is_empty(), "the reason must say something");
 }
 
+/// 没有任何进度接收端时子代理照常完成，lagged 为 0。
 #[tokio::test]
 async fn a_child_finishes_without_any_progress_receiver() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -328,6 +333,7 @@ async fn a_child_finishes_without_any_progress_receiver() {
     );
 }
 
+/// 慢接收端丢事件要计数，终态事件仍需送达。
 #[tokio::test]
 async fn events_lost_to_a_slow_receiver_are_counted() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -362,6 +368,7 @@ async fn events_lost_to_a_slow_receiver_are_counted() {
     assert_eq!(progress.lagged(), handles[0].progress_lagged());
 }
 
+/// 进度 sink 与工厂 sink 并排扇出，两者都能看到同一次 run。
 #[tokio::test]
 async fn progress_fans_out_next_to_the_hooks_factory() {
     let dir = tempfile::tempdir().expect("tempdir");

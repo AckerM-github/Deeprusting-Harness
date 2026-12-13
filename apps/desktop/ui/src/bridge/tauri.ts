@@ -1,5 +1,7 @@
-/* DeepRusting — Tauri 实现：把 window.__TAURI__.core.invoke / Channel 包成 Bridge。
- * 只做调用与最小校验，不引入 @tauri-apps/api：全局对象由 index.ts 收窄后传进来。 */
+/** DeepRusting — Bridge 的 Tauri 实现：把 window.__TAURI__.core.invoke / Channel 包成 Bridge。
+ * 只做调用与最小校验，不引入 @tauri-apps/api：全局对象由 index.ts 收窄后传进来。
+ * 每个方法对应 apps/desktop/src/commands.rs 里的一条窄语义命令；这里不实现业务规则。
+ * 事件负载来自 Rust，可能不完整，所以审批/问题事件都要先收窄再交给上层。 */
 
 import type {
   ApprovalRequestPayload,
@@ -24,16 +26,21 @@ export interface TauriChannel<T> {
   onmessage: (event: T) => void;
 }
 
+/** core.Channel 的构造器类型；每个 turn 新建一个，避免多次提交共享回调。 */
 export type ChannelCtor<T> = new () => TauriChannel<T>;
 
+/** invoke 的最小签名；参数与返回值都是 JSON 可序列化的值。 */
 export type TauriInvoke = (command: string, args?: Record<string, unknown>) => Promise<unknown>;
 
+/** 草稿会话：还没落盘的本地占位，id 以 draft- 开头，Rust 侧不认识它。 */
 type DraftSession = SessionSummary & { draft: true; cwd: string };
 
+/** 只用到 listen 的事件 API 形状；返回取消监听的函数。 */
 interface TauriEventApi {
   listen(event: string, handler: (event: unknown) => void): Promise<() => void>;
 }
 
+/** 构造草稿会话；createdAt 与 Rust 侧一致用 epoch 秒。 */
 function draftSession(id?: string): DraftSession {
   return {
     id: id || "draft-" + Date.now(),
@@ -46,6 +53,7 @@ function draftSession(id?: string): DraftSession {
   };
 }
 
+/** 流式事件只校验 type 字段：真正的字段收窄留给 store 的处理函数。 */
 function isTurnEvent(value: unknown): value is TurnEvent {
   if (typeof value !== "object" || value === null) return false;
   return typeof (value as { type?: unknown }).type === "string";
@@ -62,6 +70,7 @@ function readEventApi(): TauriEventApi | null {
   return event as TauriEventApi;
 }
 
+/** 审批负载只强校验 approvalId；缺它就无法回传决定，直接丢弃。 */
 function asApprovalPayload(payload: unknown): ApprovalRequestPayload | null {
   if (typeof payload !== "object" || payload === null) return null;
   const candidate = payload as Partial<ApprovalRequestPayload>;
@@ -84,6 +93,12 @@ function asQuestionPayload(payload: unknown): QuestionAsked | null {
   };
 }
 
+/**
+ * 把 Tauri 的 invoke/Channel 包装成 Bridge。
+ * @param invoke Rust 命令调用函数（已绑定到 core）
+ * @param Channel 流式事件通道构造器
+ * @returns 与 mock 实现同接口的 Bridge，kind 为 tauri
+ */
 export function createTauriBridge(invoke: TauriInvoke, Channel: ChannelCtor<unknown>): Bridge {
   return {
     kind: "tauri",
@@ -103,14 +118,17 @@ export function createTauriBridge(invoke: TauriInvoke, Channel: ChannelCtor<unkn
       return (load as SessionLoad | null) ?? null;
     },
 
+    /* 新会话先本地占位，不落盘；首次提交 turn 时 Rust 侧才创建真实会话。 */
     newSession(): Promise<DraftSession> {
       return Promise.resolve(draftSession("draft-" + Date.now()));
     },
 
+    /* 启动时默认打开列表里的第一个（最近的）会话。 */
     pickInitialSession(sessions: SessionSummary[]): string | null {
       return sessions && sessions.length ? sessions[0].id : null;
     },
 
+    /* 每次提交都新建一个 Channel：老 turn 的流可能在 abort 后仍到达，不能串到新 turn。 */
     async turnSubmit(options: TurnSubmitOptions): Promise<TurnResult> {
       const channel = new Channel();
       channel.onmessage = (event: unknown) => {
@@ -122,6 +140,7 @@ export function createTauriBridge(invoke: TauriInvoke, Channel: ChannelCtor<unkn
         prompt: options.prompt,
         onEvent: channel,
       });
+      /* 命令的返回值只作兜底，真正的事实以流式事件与日志为准。 */
       return (result as TurnResult | null) || {};
     },
 
@@ -131,6 +150,7 @@ export function createTauriBridge(invoke: TauriInvoke, Channel: ChannelCtor<unkn
       return { aborted: !!(value && value.aborted !== false) };
     },
 
+    /* 只传 patch 里真正出现的字段：值为 undefined 的键会被 Tauri 当作显式空值传坏。 */
     async settingsSet(patch: SettingsPatch): Promise<SettingsView> {
       const args: Record<string, unknown> = {};
       if (patch.baseUrl !== undefined) args.baseUrl = patch.baseUrl;
@@ -143,11 +163,16 @@ export function createTauriBridge(invoke: TauriInvoke, Channel: ChannelCtor<unkn
       return (await invoke("settings_set", { patch: args })) as SettingsView;
     },
 
+    /* found=false 表示审批已不在待决表里（重复点击或已超时），UI 需按“已处理”收敛。 */
     async decideApproval(approvalId: string, allowed: boolean): Promise<boolean> {
       const found = await invoke("approval_decide", { approvalId, allowed: !!allowed });
       return !!found;
     },
 
+    /**
+     * 订阅 Rust 侧广播的审批请求。
+     * @returns 取消订阅函数；环境不支持事件监听时返回 noop，不抛错。
+     */
     onApprovalRequested(handler: (payload: ApprovalRequestPayload) => void): Promise<() => void> {
       const api = readEventApi();
       if (!api) return Promise.resolve(() => {});
@@ -160,6 +185,7 @@ export function createTauriBridge(invoke: TauriInvoke, Channel: ChannelCtor<unkn
         .catch(() => () => {});
     },
 
+    /* 跳过（dismissed）时显式传 answer:null，Rust 侧据此区分“没回答”和“空字符串”。 */
     async questionAnswer(payload: QuestionAnswerPayload): Promise<boolean> {
       const found = await invoke("question_answer", {
         questionId: payload.questionId,
@@ -169,6 +195,7 @@ export function createTauriBridge(invoke: TauriInvoke, Channel: ChannelCtor<unkn
       return !!found;
     },
 
+    /** 订阅 Rust 侧广播的提问事件，返回取消订阅函数。 */
     onQuestionAsked(handler: (question: QuestionAsked) => void): Promise<() => void> {
       const api = readEventApi();
       if (!api) return Promise.resolve(() => {});
@@ -224,6 +251,7 @@ export function createTauriBridge(invoke: TauriInvoke, Channel: ChannelCtor<unkn
       return (await invoke("window_control", { action })) as boolean;
     },
 
+    /* 最大化状态查询失败不致命，按“未最大化”处理即可。 */
     async windowIsMaximized(): Promise<boolean> {
       try {
         return (await invoke("window_is_maximized")) as boolean;

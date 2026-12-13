@@ -1,139 +1,138 @@
-//! Kernel failures.
+//! 内核与 bundle 组装的错误类型。
 
 use thiserror::Error;
 
-/// What can go wrong while assembling or running the kernel.
+/// 装配或运行内核时可能出现的错误。
 #[derive(Debug, Error)]
 pub enum KernelError {
-    /// A plugin listed a dependency that is not mounted.
+    /// 插件声明了某个未挂载的依赖。
     #[error("plugin {plugin} requires unknown plugin {missing}")]
     UnknownRequirement {
-        /// Plugin with the requirement.
+        /// 提出该依赖的插件。
         plugin: String,
-        /// Requirement that is not mounted.
+        /// 未被挂载的依赖 id。
         missing: String,
     },
-    /// The dependency graph has a cycle.
+    /// 依赖图存在环。
     #[error("plugin dependency cycle through {0}")]
     Cycle(String),
-    /// Two entries share an id.
+    /// 两个条目的 id 相同。
     #[error("plugin {0} is mounted twice")]
     Duplicate(String),
-    /// A plugin failed to apply.
+    /// 插件的 `apply` 失败。
     #[error("plugin {id} failed to apply: {source}")]
     Apply {
-        /// Plugin id.
+        /// 插件 id。
         id: String,
-        /// Underlying failure.
+        /// 底层错误。
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
-    /// A plugin asked for a service nobody provides.
+    /// 插件请求了一个没人提供的服务。
     #[error("service {service} is not registered")]
     MissingService {
-        /// Type name of the missing service.
+        /// 缺失服务的类型名。
         service: &'static str,
     },
-    /// A plugin configuration does not match the schema the plugin declared.
+    /// 插件配置与它声明的 schema 不符。
     #[error("plugin {plugin} has invalid config at {pointer}: {message}")]
     Config {
-        /// Plugin whose configuration is invalid.
+        /// 配置非法的插件。
         plugin: String,
-        /// JSON Pointer into the mounted configuration, for example
-        /// `/plugins/0/config/approval`.
+        /// 指向已挂载配置的 JSON Pointer，例如
+        /// `/plugins/0/config/approval`。
         pointer: String,
-        /// Human-readable reason from the schema subset validator.
+        /// schema 子集校验器给出的可读原因。
         message: String,
     },
-    /// A non-fail-fast build could not apply a single plugin.
+    /// 非 fail-fast 构建时一个插件都没能应用成功。
     #[error("no plugin was applied ({failed} failed, {skipped} skipped)")]
     NothingApplied {
-        /// Plugins whose `apply` failed.
+        /// `apply` 失败的插件数。
         failed: usize,
-        /// Plugins skipped for missing optional requirements.
+        /// 因可选依赖缺失被跳过的插件数。
         skipped: usize,
     },
-    /// An explicit ordering hint names a plugin that is not mounted.
+    /// 显式排序提示指向了未挂载的插件。
     #[error("plugin {plugin} orders against unknown plugin {target}")]
     UnknownOrderTarget {
-        /// Plugin that declared the hint.
+        /// 声明该提示的插件。
         plugin: String,
-        /// Hint target that is not mounted.
+        /// 未挂载的提示目标。
         target: String,
     },
-    /// A bundle could not be parsed or assembled.
+    /// bundle 无法解析或组装。
     #[error("bundle composition failed: {0}")]
     Bundle(#[from] BundleError),
 }
 
-/// What can go wrong while parsing or assembling a bundle.
+/// 解析或组装 bundle 时可能出现的错误。
 ///
-/// These are wrapped into `KernelError::Bundle`; the messages are English so
-/// they can surface in logs and CLI output unchanged.
+/// 这些错误会被包装进 `KernelError::Bundle`；错误信息保持英文，以便原样出现在
+/// 日志与 CLI 输出里。
 #[derive(Debug, Error)]
 pub enum BundleError {
-    /// The bundle text is not valid TOML. The TOML parser reports line and
-    /// column numbers in this message.
+    /// bundle 文本不是合法 TOML。TOML 解析器会在消息里给出行列号。
     #[error("invalid bundle TOML: {0}")]
     Toml(#[from] toml::de::Error),
-    /// One layer lists the same plugin id twice.
+    /// 同一层里重复列出了同一个插件 id。
     #[error("bundle entry {id} appears twice in one layer")]
     DuplicateId {
-        /// Id that repeats.
+        /// 重复的 id。
         id: String,
     },
-    /// A later layer changed an entry's plugin factory name.
+    /// 后续层改变了某个条目的插件工厂名。
     #[error("bundle entry {id} changed its plugin from {from} to {to}")]
     PluginChanged {
-        /// Patched entry id.
+        /// 被补丁的条目 id。
         id: String,
-        /// Factory named by the earlier layer.
+        /// 较早层指定的工厂名。
         from: String,
-        /// Factory named by the later layer.
+        /// 较晚层指定的工厂名。
         to: String,
     },
-    /// A declared id is not a valid plugin id.
+    /// 声明的 id 不是合法的插件 id。
     #[error("bundle entry id {id:?} is not a valid plugin id")]
     InvalidId {
-        /// Rejected id.
+        /// 被拒绝的 id。
         id: String,
     },
-    /// A critical entry names a factory nobody registered.
+    /// 关键条目引用了没人注册的工厂。
     #[error("bundle entry {id} uses unknown plugin factory {plugin}")]
     MissingFactory {
-        /// Entry missing a factory.
+        /// 缺少工厂的条目。
         id: String,
-        /// Factory name that is not registered.
+        /// 未注册的工厂名。
         plugin: String,
     },
-    /// A factory built a plugin whose id does not match the declared id.
+    /// 工厂构建出的插件 id 与声明不符。
     #[error(
         "plugin id mismatch: bundle entry declares {declared} but the plugin reports {actual}"
     )]
     IdMismatch {
-        /// Id declared in the bundle.
+        /// bundle 里声明的 id。
         declared: String,
-        /// Id reported by the built plugin.
+        /// 插件实际报告的 id。
         actual: String,
     },
-    /// A factory rejected its configuration.
+    /// 工厂拒绝了它的配置。
     #[error("factory for bundle entry {id} failed: {source}")]
     Factory {
-        /// Entry whose factory failed.
+        /// 工厂失败的条目。
         id: String,
-        /// Underlying factory failure, kept unchanged for the caller.
+        /// 底层工厂错误，原样交给调用方。
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
-    /// An ordering hint points at a plugin that is not part of the assembly.
+    /// 排序提示指向了不在本次组装中的插件。
     #[error("bundle entry {id} orders against unknown plugin {target}")]
     UnknownOrderTarget {
-        /// Entry that declared the hint.
+        /// 声明该提示的条目。
         id: String,
-        /// Hint target that does not exist in the assembly.
+        /// 组装中不存在的提示目标。
         target: String,
     },
 }
 
-/// Shorthand for kernel results.
+/// 内核结果简写。
 pub type Result<T> = std::result::Result<T, KernelError>;

@@ -1,9 +1,11 @@
-//! Single-writer append path for the session log.
+//! 会话日志的单写者追加路径。
 //!
-//! One session has at most one writer, enforced by a lock file created with
-//! create_new. Every event is one compact JSON line; the file is synced after
-//! each append (or batch) and a failed write is rolled back to the previous end
-//! offset, so a reader never observes a half-written event.
+//! 一个会话最多一个写者，用 create_new 创建的锁文件（写者关闭即删除）来保证；
+//! 每个事件是一行紧凑 JSON，每次追加（或批量追加）后都 sync，写失败则回滚到
+//! 写入前的文件末尾偏移，因此读侧永远看不到写了一半的事件。
+//!
+//! 本模块不负责读取校验（见 reader）与头信息语义（见 header），只保证“要么整行
+//! 落盘、要么不留痕”。
 
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
@@ -18,40 +20,43 @@ use crate::header::SessionHeader;
 use crate::paths;
 use crate::reader::read_session;
 
-/// Hard cap on a single log line (header or event), in bytes.
+/// 单行日志（header 或事件）的硬上限，单位字节。
 ///
-/// Enforced on both write and read so a log this build produces is always
-/// readable by it.
+/// 写入与读取两侧都按该值拒绝超长行，从而保证本版本写出的日志本版本一定能读。
 pub const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 
-/// The one writer allowed to append to a session log.
+/// 唯一允许向会话日志追加的写者。
 ///
-/// The writer owns the session lock for its whole lifetime and releases it when
-/// dropped.
+/// 写者在整个生命周期内持有会话锁，Drop 时释放。
 pub struct SessionWriter {
-    /// Append-mode handle to the log.
+    /// 以追加模式打开的日志句柄。
     file: File,
-    /// Id of the session, also the log's filename stem.
+    /// 会话 ID，同时也是日志文件名的主干。
     session: SessionId,
-    /// Immutable first line.
+    /// 不可变的第一行。
     header: SessionHeader,
-    /// Absolute path of the log.
+    /// 日志的绝对路径。
     path: PathBuf,
-    /// Path of the lock file, removed on drop.
+    /// 锁文件路径，Drop 时删除。
     lock_path: PathBuf,
-    /// Open lock handle. Keeping the handle alive is what holds the lock.
+    /// 打开的锁句柄；只要句柄存活，锁就归本写者所有。
     lock: Option<File>,
-    /// Sequence number of the last durable event (0 for an empty log).
+    /// 最后一个已持久化事件的 seq（空日志为 0）。
     last_seq: u64,
-    /// Timestamp of the last durable event (0 for an empty log).
+    /// 最后一个已持久化事件的 ts（空日志为 0）。
     last_ts: i64,
 }
 
 impl SessionWriter {
-    /// Create a brand-new session log and take its lock.
+    /// 创建全新会话日志并取得它的锁。
     ///
-    /// The header is written to a temporary file, flushed, synced, and renamed
-    /// onto the session file, so a reader never sees a partial header.
+    /// header 先写入临时文件、flush、sync，再 rename 到会话文件上，因此读侧不会
+    /// 看到写了一半的 header。
+    ///
+    /// # Errors
+    ///
+    /// header 校验失败、锁被其他写者持有（[SessionError::Locked]），或文件操作
+    /// 失败时返回错误；初始化失败会上删掉刚创建且已随句柄释放的锁文件。
     pub fn create(dir: &Path, header: SessionHeader) -> Result<Self> {
         paths::ensure_sessions_dir(dir)?;
         header.validate()?;
@@ -71,7 +76,14 @@ impl SessionWriter {
         }
     }
 
-    /// Reopen an existing session log for appending and take its lock.
+    /// 为追加而重新打开已有会话日志并取得它的锁。
+    ///
+    /// 打开前先完整读一遍：既要还原 last_seq/last_ts，也要在日志已损坏时拒绝
+    /// 继续追加，避免把新事件写到损坏数据之后。
+    ///
+    /// # Errors
+    ///
+    /// 日志缺失、损坏、header 与会话 ID 不匹配、锁被占用或打开失败时返回错误。
     pub fn open(dir: &Path, id: SessionId) -> Result<Self> {
         let loaded = read_session(dir, id.clone())?;
         if loaded.header.id != id {
@@ -105,27 +117,32 @@ impl SessionWriter {
         })
     }
 
-    /// Id of the session this writer appends to.
+    /// 本写者追加到的会话 ID。
     pub fn session_id(&self) -> &SessionId {
         &self.session
     }
 
-    /// The immutable header recorded as the log's first line.
+    /// 记录在日志第一行的不可变 header。
     pub fn header(&self) -> &SessionHeader {
         &self.header
     }
 
-    /// Absolute path of the session log.
+    /// 会话日志的绝对路径。
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Sequence number of the last durable event; 0 when the log is empty.
+    /// 最后一个已持久化事件的 seq；日志为空时为 0。
     pub fn last_seq(&self) -> u64 {
         self.last_seq
     }
 
-    /// Validate, write, and sync one event. Timestamps never go backwards.
+    /// 校验、写入并 sync 一个事件；时间戳永不倒退。
+    ///
+    /// # Errors
+    ///
+    /// 事件关联 ID 与类型不匹配时返回 [SessionError::Event] 且不写文件；
+    /// 写入或 sync 失败时先回滚到原末尾偏移再返回 IO 错误。
     pub fn append(&mut self, ids: EventIds, kind: EventKind) -> Result<Event> {
         let event = self.next_event(ids, kind)?;
         let line = event_line(&event)?;
@@ -145,8 +162,16 @@ impl SessionWriter {
         Ok(event)
     }
 
-    /// Validate, write, and sync several events with contiguous sequence
-    /// numbers. All items are validated before anything is written.
+    /// 校验、写入并 sync 一批事件，seq 连续分配。
+    ///
+    /// 所有条目都先校验、再序列化，最后才碰文件：任一条目非法或序列化失败都不会
+    /// 留下半批数据。整批共用一个时间戳（取当前时间与 last_ts 的较大者），因为
+    /// 同一批事件在语义上属于同一瞬间。
+    ///
+    /// # Errors
+    ///
+    /// 任一条目校验失败返回 [SessionError::Event] 且不写文件；写入或 sync 失败时
+    /// 回滚到原末尾偏移并返回 IO 错误。
     pub fn append_batch(&mut self, items: Vec<(EventIds, EventKind)>) -> Result<Vec<Event>> {
         if items.is_empty() {
             return Ok(Vec::new());
@@ -186,7 +211,7 @@ impl SessionWriter {
         Ok(events)
     }
 
-    /// Build and validate the next event without writing it.
+    /// 构造并校验下一个事件，但不写入。
     fn next_event(&self, ids: EventIds, kind: EventKind) -> Result<Event> {
         let seq = self.last_seq + 1;
         let ts = drust_core::now_ms().max(self.last_ts);
@@ -195,7 +220,10 @@ impl SessionWriter {
         Ok(event)
     }
 
-    /// Best-effort rollback to an offset after a failed write or sync.
+    /// 写入或 sync 失败后尽力回滚到给定偏移。
+    ///
+    /// 用 set_len 截断而不是重写文件；回滚本身也可能失败，此时错误被忽略，
+    /// 但调用方仍会收到最初的 IO 错误——日志已不可信，由上层决定后续处理。
     fn rollback(&mut self, offset: u64) {
         let _ = self.file.set_len(offset);
     }
@@ -203,14 +231,13 @@ impl SessionWriter {
 
 impl Drop for SessionWriter {
     fn drop(&mut self) {
-        // Close the handle before unlinking: Windows refuses to delete a file
-        // that still has an open handle.
+        // 必须先关句柄再删锁文件：Windows 不允许删除仍被打开的文件。
         self.lock = None;
         let _ = std::fs::remove_file(&self.lock_path);
     }
 }
 
-/// Persist the header atomically and open the log for appending.
+/// 原子地持久化 header，并以追加模式打开日志。
 fn initialize(
     dir: &Path,
     lock_path: &Path,
@@ -232,8 +259,7 @@ fn initialize(
     tmp.sync_all()?;
     drop(tmp);
 
-    // Rename is atomic on the same volume; the session file either has the
-    // complete header or does not exist yet.
+    // 同一卷内 rename 是原子的：会话文件要么已有完整 header，要么还不存在。
     std::fs::rename(&tmp_path, &path)?;
 
     let file = OpenOptions::new().append(true).open(&path)?;
@@ -249,7 +275,10 @@ fn initialize(
     })
 }
 
-/// Create and claim the session lock, or report it as held elsewhere.
+/// 创建并占用会话锁；锁已被占用时报告为 [SessionError::Locked]。
+///
+/// 锁文件内容写入 pid 与毫秒时间戳，只用于排查（判断锁是否属于活进程不在本层
+/// 职责内）。create_new 的原子性是互斥的唯一保证。
 fn acquire_lock(lock_path: &Path) -> Result<File> {
     let mut file = match OpenOptions::new()
         .write(true)
@@ -272,7 +301,7 @@ fn acquire_lock(lock_path: &Path) -> Result<File> {
     Ok(file)
 }
 
-/// Serialize the header as one compact line.
+/// 把 header 序列化成一行紧凑 JSON（含结尾换行）。
 fn header_line(header: &SessionHeader) -> Result<Vec<u8>> {
     let mut line = serde_json::to_vec(header)
         .map_err(|err| SessionError::Header(format!("header could not be serialized: {err}")))?;
@@ -281,7 +310,7 @@ fn header_line(header: &SessionHeader) -> Result<Vec<u8>> {
     Ok(line)
 }
 
-/// Serialize an event as one compact line.
+/// 把事件序列化成一行紧凑 JSON（含结尾换行）。
 fn event_line(event: &Event) -> Result<Vec<u8>> {
     let mut line = serde_json::to_vec(event).map_err(|err| SessionError::Event {
         seq: event.seq,
@@ -292,7 +321,7 @@ fn event_line(event: &Event) -> Result<Vec<u8>> {
     Ok(line)
 }
 
-/// Reject a line that this crate's reader would refuse.
+/// 拒绝本 crate 读侧也会拒绝的超长行。
 fn check_line_len(bytes: usize) -> Result<()> {
     if bytes > MAX_LINE_BYTES {
         return Err(SessionError::LineTooLarge {
@@ -311,9 +340,10 @@ mod tests {
     use drust_core::{RunId, StepId, TraceId, TurnId};
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    // 每个测试用独立的进程内计数器区分临时目录，避免并发跑测试时互相踩。
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
-    /// Unique directory under the system temp dir, removed on drop.
+    /// 系统临时目录下的唯一目录，Drop 时递归删除。
     struct TempDir {
         path: PathBuf,
     }
@@ -356,6 +386,7 @@ mod tests {
         EventIds::step(RunId::new(), TurnId::new(), StepId::new(), TraceId::new())
     }
 
+    // 创建 → 追加 3 条 → 重新读回：seq 连续、时间戳不倒退、header 原样保留。
     #[test]
     fn create_append_and_read_round_trip() {
         let temp = TempDir::new("roundtrip");
@@ -402,6 +433,7 @@ mod tests {
             .all(|pair| pair[0].ts <= pair[1].ts));
     }
 
+    // 关闭后重开必须从日志里恢复 last_seq，新事件接着编号而不是从 1 重来。
     #[test]
     fn open_continues_numbering_after_reopen() {
         let temp = TempDir::new("reopen");
@@ -436,6 +468,7 @@ mod tests {
         assert_eq!(loaded.events[3].seq, 4);
     }
 
+    // 同一会话的第二个写者必须拿到 Locked，且失败不破坏正在写的日志。
     #[test]
     fn second_create_on_a_live_session_is_locked() {
         let temp = TempDir::new("locked");
@@ -451,13 +484,14 @@ mod tests {
             "second create must fail with Locked"
         );
 
-        // The rejected create must not clobber the live session.
+        // 被拒绝的 create 不得破坏正在使用的会话。
         writer
             .append(step_ids(), EventKind::StepStarted(Empty {}))
             .expect("append after rejected create");
         assert_eq!(writer.last_seq(), 1);
     }
 
+    // 校验失败的事件一行都不该落盘，last_seq 保持原值。
     #[test]
     fn invalid_event_is_rejected_before_writing() {
         let temp = TempDir::new("invalid");
@@ -479,6 +513,7 @@ mod tests {
         assert!(loaded.events.is_empty());
     }
 
+    // 批量追加分配连续 seq；空批次是合法的无操作。
     #[test]
     fn append_batch_allocates_contiguous_sequences() {
         let temp = TempDir::new("batch");

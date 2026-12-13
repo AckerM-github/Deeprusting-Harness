@@ -1,12 +1,9 @@
-//! Named session projections: whole-value JSON snapshots of a folded log.
+//! 带名字的会话投影：折叠后日志的整值 JSON 快照。
 //!
-//! The session log is the only source of truth and [drust_session::fold] turns
-//! it into a [SessionView]. A [Projection] narrows that view to one named
-//! document a consumer renders -- a transcript pane, a task panel, an approval
-//! dialog -- without learning the event schema. [Registry] is the extension
-//! point: a host registers the projections it ships and consumers ask for
-//! key -> JSON, so one more state kind no longer means one more DTO field at
-//! every layer.
+//! 会话日志是唯一事实来源，[drust_session::fold] 把它变成 [SessionView]；一个
+//! [Projection] 把视图收窄成某个消费者要渲染的单个命名文档（transcript 面板、
+//! 任务面板、审批对话框等），消费者无需了解事件 schema。[Registry] 是扩展点：
+//! 宿主注册自己的投影，消费者只按 key 取 JSON；本文件不负责折叠日志与事件定义。
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -18,61 +15,60 @@ use serde_json::{Map, Value};
 mod builtin;
 mod wire;
 
-/// One named document projected from a folded session.
+/// 从折叠会话投影出的一个命名文档。
 pub trait Projection: Send + Sync {
-    /// Stable key the registry indexes this projection by.
+    /// 注册表索引该投影所用的稳定 key。
     fn key(&self) -> &'static str;
 
-    /// Wire version of the projected value.
+    /// 投影值的 wire 版本。
     ///
-    /// Consumers may gate migrations on it when the shape changes; the
-    /// registry itself does not enforce it.
+    /// 形状变化时消费者可以用它来门控迁移；注册表自身不强制校验。
     fn version(&self) -> u32 {
         1
     }
 
-    /// Project the whole document for one session.
+    /// 为一个会话投影整份文档。
     fn project(&self, view: &SessionView) -> Value;
 }
 
-/// The projections a consumer may ask for, indexed by [Projection::key].
+/// 消费者可以请求的投影集合，按 [Projection::key] 索引。
 ///
-/// Registration is last-wins: registering an existing key replaces the earlier
-/// projection, so a host can override a built-in.
+/// 注册是 last-wins：注册已存在的 key 会替换早先的投影，因此宿主可以覆盖内置
+/// 投影。
 #[derive(Default)]
 pub struct Registry {
     projections: BTreeMap<&'static str, Arc<dyn Projection>>,
 }
 
 impl Registry {
-    /// An empty registry.
+    /// 一个空注册表。
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Register the given projection, replacing any projection with its key.
+    /// 注册给定投影，替换同 key 的已有投影。
     pub fn register(&mut self, projection: impl Projection + 'static) -> &mut Self {
         let projection: Arc<dyn Projection> = Arc::new(projection);
         self.projections.insert(projection.key(), projection);
         self
     }
 
-    /// Registered keys, ascending.
+    /// 已注册的 key，升序。
     pub fn keys(&self) -> Vec<&'static str> {
         self.projections.keys().copied().collect()
     }
 
-    /// The projection registered under the given key, when one is.
+    /// 给定 key 下注册的投影（若有）。
     pub fn get(&self, key: &str) -> Option<Arc<dyn Projection>> {
         self.projections.get(key).cloned()
     }
 
-    /// Project one document; None when no projection is registered.
+    /// 投影一份文档；没有注册对应投影时返回 `None`。
     pub fn project(&self, key: &str, view: &SessionView) -> Option<Value> {
         self.get(key).map(|projection| projection.project(view))
     }
 
-    /// Every registered projection as key -> whole value, ascending by key.
+    /// 所有已注册投影的 key -> 整值，按 key 升序。
     pub fn project_all(&self, view: &SessionView) -> Map<String, Value> {
         self.projections
             .iter()
@@ -81,25 +77,25 @@ impl Registry {
     }
 }
 
-/// A registry with every projection this crate ships: approvals, deliverables,
-/// goal, planMode, questions, session, tasks, todos, transcript, and workspace.
+/// 带全部内置投影的注册表：approvals、deliverables、goal、planMode、questions、
+/// session、tasks、todos、transcript 和 workspace。
 pub fn builtin() -> Registry {
     let mut registry = Registry::new();
     builtin::register(&mut registry);
     registry
 }
 
-/// Serialize one wire struct into the value a projection returns.
+/// 把一个 wire 结构序列化成投影返回的 JSON 值。
 ///
-/// The wire structs are plain data -- no maps with non-string keys, no NaN --
-/// so serialization cannot fail; treating a failure as a panic keeps callers
-/// free of an error path that cannot happen.
+/// wire 结构都是纯数据（没有非字符串 key 的 map，也没有 NaN），序列化不可能
+/// 失败；把失败当作 panic 可以让调用方少一条不可能命中的错误分支。
 fn to_json<T: Serialize>(item: &T) -> Value {
     serde_json::to_value(item).expect("projection wire shapes are always JSON-serializable")
 }
 
 #[cfg(test)]
 mod tests {
+    //! 投影注册表与各内置投影文档形状的测试。
     use super::*;
     use drust_core::{MediaType, Message, MessageSource, Part};
     use drust_session::fold::{
@@ -110,6 +106,7 @@ mod tests {
 
     const CALL_ID: &str = "call_0123456789abcdef";
 
+    // ---- 测试夹具 ----
     fn user_message() -> Message {
         Message::user("hello", 1_700_000_000_000, MessageSource::User)
     }
@@ -234,6 +231,7 @@ mod tests {
         }
     }
 
+    // ---- 注册表基础行为 ----
     #[test]
     fn builtin_registers_the_documented_keys_in_order() {
         let registry = builtin();
@@ -290,6 +288,7 @@ mod tests {
         );
     }
 
+    // ---- transcript 投影：camelCase 与全部消息来源 ----
     #[test]
     fn transcript_projects_camel_case_parts() {
         let projected = builtin()
@@ -392,6 +391,7 @@ mod tests {
         );
     }
 
+    // ---- 各内置投影的文档形状 ----
     #[test]
     fn todos_project_the_list_and_totals() {
         let projected = builtin().project("todos", &view()).expect("todos");
@@ -523,6 +523,7 @@ mod tests {
         );
     }
 
+    // ---- 缺省/空状态与 goal、planMode、workspace ----
     #[test]
     fn an_empty_view_projects_empty_documents() {
         let all = builtin().project_all(&SessionView::default());
@@ -602,6 +603,7 @@ mod tests {
         assert_eq!(projected["additions"], json!(0));
     }
 
+    // ---- 宿主覆盖内置投影 ----
     #[test]
     fn a_host_can_override_a_builtin_by_registering_the_same_key() {
         let mut registry = builtin();

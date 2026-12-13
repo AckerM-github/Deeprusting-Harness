@@ -1,4 +1,4 @@
-//! Resuming a crashed run: the log is the only state, so recovery is a read.
+//! 恢复崩溃的 run：日志是唯一状态，因此恢复只是一次读取。
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -15,6 +15,7 @@ use drust_session::{
 };
 use drust_tools::Registry;
 
+/// 逐条吐出预设回复的 provider。
 struct Scripted {
     replies: Mutex<VecDeque<ModelReply>>,
 }
@@ -93,7 +94,9 @@ fn zero_budgets() -> Budgets {
     }
 }
 
-/// Write the prefix of a run that died after its first model call.
+/// 写一段「第一次模型调用后就死掉」的 run 前缀。
+///
+/// `assistant` 给 Some 时额外落一条 assistant 消息与紧跟其后的 checkpoint。
 fn write_crashed_prefix(writer: &mut SessionWriter, assistant: Option<Message>) -> (RunId, TurnId) {
     let ts = 1_700_000_000_000;
     let run_id = RunId::new();
@@ -175,6 +178,7 @@ fn write_crashed_prefix(writer: &mut SessionWriter, assistant: Option<Message>) 
     (run_id, turn_id)
 }
 
+/// 恢复开放的 run：不重写历史（run/turn/user 各一条），seq 无空洞，折叠后是原历史加新回复。
 #[tokio::test]
 async fn resume_continues_an_open_run_without_rewriting_history() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -212,6 +216,7 @@ async fn resume_continues_an_open_run_without_rewriting_history() {
     assert_eq!(texts, vec!["hi".to_string(), "resumed".to_string()]);
 }
 
+/// run 已结束时拒绝 resume（NothingToResume），且一个事件都不写。
 #[tokio::test]
 async fn resume_refuses_a_session_whose_run_already_finished() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -228,12 +233,13 @@ async fn resume_refuses_a_session_whose_run_already_finished() {
     assert_eq!(writer.last_seq(), before, "a refused resume writes nothing");
 }
 
+/// 恢复不重跑未应答的工具调用：不新增 tool.call/tool.result，折叠为修复消息。
 #[tokio::test]
 async fn resume_does_not_rerun_an_unanswered_tool_call() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut writer = new_session(dir.path(), 1_700_000_000_000);
 
-    // A step that called a tool and died before the result was recorded.
+    // 某步调用工具后、还没记录结果就死掉了。
     let call_id = CallId::new();
     let message = Message::assistant(
         vec![

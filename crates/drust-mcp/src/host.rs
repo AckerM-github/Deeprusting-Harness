@@ -1,9 +1,9 @@
-//! Lifecycle host for MCP servers: spawn, handshake, status and restart.
+//! MCP server 的生命周期宿主：拉起进程、握手、状态快照与重启。
 //!
-//! [`connect_all`](crate::connect_all) performs one fire-and-forget handshake
-//! pass at startup. [`McpHost`] keeps each server's process, client and tool
-//! list behind a shared handle, records failures together with the tail of the
-//! server's stderr, and can restart one server without rebuilding the host.
+//! [`connect_all`](crate::connect_all) 只在启动时做一次性握手；[`McpHost`] 则把每个
+//! server 的进程、客户端与工具表放在共享句柄后面长期持有，失败时连同 stderr 尾部
+//! 一起记录。并发约定：异步方法绝不跨 await 持有 entry 锁——先快照所需数据、释放
+//! 锁，再与 server 通信；所有变更由 `operations` 互斥锁串行化。
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -20,56 +20,56 @@ use crate::tool::McpToolAdapter;
 use crate::transport::{McpTransport, StdioTransport};
 use crate::{McpServerConfig, McpSettings};
 
-/// How long a freshly spawned server has to answer `initialize`.
+/// 新拉起的 server 必须在多长时间内应答 `initialize`。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long a handshaken server has to answer `tools/list`.
+/// 握手成功的 server 必须在多长时间内应答 `tools/list`。
 const TOOL_LIST_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long the stderr reader task gets to drain the pipe after a failure.
+/// 失败后留给 stderr 读取任务排空管道的时间。
 const STDERR_SETTLE: Duration = Duration::from_millis(100);
 
-/// What [`McpHost::start`] does when one server fails to come up.
+/// 单个 server 起不来时 [`McpHost::start`] 的行为。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpStartupPolicy {
-    /// Record and log the failure, then keep starting the remaining servers.
+    /// 记录并打日志后继续启动其余 server。
     Warn,
-    /// Record and log the failure, then stop starting the remaining servers.
+    /// 记录并打日志后停止启动其余 server。
     Fail,
 }
 
-/// Lifecycle state of one configured server.
+/// 一个已配置 server 的生命周期状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerState {
-    /// The host is spawning and handshaking the server.
+    /// host 正在拉起并握手该 server。
     Starting,
-    /// The handshake and tool listing succeeded.
+    /// 握手与列工具都已成功。
     Ready,
-    /// The server could not be brought up; the reason and stderr tail are kept.
+    /// server 无法启动；保留原因与 stderr 尾部。
     Failed {
-        /// Human-readable cause of the failure.
+        /// 可读的失败原因。
         reason: String,
-        /// Most recent stderr output of the process, up to 8 KiB.
+        /// 进程最近的 stderr 输出，最多 8 KiB。
         stderr_tail: String,
     },
 }
 
-/// Snapshot of one server, as shown by the CLI and the desktop UI.
+/// 单个 server 的快照，供 CLI 与桌面 UI 展示。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServerStatus {
-    /// Configured server name.
+    /// 配置里的 server 名。
     pub name: String,
-    /// Current lifecycle state.
+    /// 当前生命周期状态。
     pub state: ServerState,
-    /// Number of tools the last successful listing returned.
+    /// 最近一次成功列举返回的工具数。
     pub tool_count: usize,
-    /// UTC epoch seconds of the most recent start attempt.
+    /// 最近一次启动尝试的 UTC 纪元秒。
     pub started_at: i64,
-    /// UTC epoch seconds of the most recent failure, if it failed.
+    /// 最近一次失败的 UTC 纪元秒；从未失败则为 `None`。
     pub last_error_at: Option<i64>,
 }
 
-/// Everything one live server needs to stay reachable.
+/// 一个存活的 server 保持可访问所需的全部状态。
 struct Entry {
     config: McpServerConfig,
     state: ServerState,
@@ -80,6 +80,7 @@ struct Entry {
 }
 
 impl Entry {
+    /// 构造握手与列工具都成功的 entry。
     fn ready(
         config: McpServerConfig,
         client: Arc<McpClient>,
@@ -96,6 +97,7 @@ impl Entry {
         }
     }
 
+    /// 构造失败 entry；`stderr_tail` 由调用方在排空管道后提供。
     fn failed(
         config: McpServerConfig,
         reason: String,
@@ -116,6 +118,7 @@ impl Entry {
         }
     }
 
+    /// 转成对外可见的状态快照。
     fn status(&self) -> McpServerStatus {
         McpServerStatus {
             name: self.config.name.clone(),
@@ -127,10 +130,9 @@ impl Entry {
     }
 }
 
-/// Creates the transport of one server. The production implementation spawns a
-/// stdio child process; tests substitute scripted transports.
+/// 为一个 server 创建传输层。生产实现拉起 stdio 子进程，测试替换成脚本化传输。
 pub(crate) trait TransportLauncher: Send + Sync {
-    /// Try to launch a transport for `config`.
+    /// 尝试为 `config` 启动一个传输层。
     fn launch(&self, config: &McpServerConfig) -> Result<Arc<dyn McpTransport>, McpError>;
 }
 
@@ -143,45 +145,43 @@ where
     }
 }
 
-/// The real launcher: every server is a stdio child process.
+/// 真正的启动器：每个 server 都是一个 stdio 子进程。
 fn stdio_launcher() -> Arc<dyn TransportLauncher> {
     Arc::new(|config: &McpServerConfig| {
         Ok(Arc::new(StdioTransport::spawn(config)?) as Arc<dyn McpTransport>)
     })
 }
 
-/// One connect attempt: the status entry plus the error that caused it to fail.
+/// 一次连接尝试：状态 entry，以及导致失败的原始错误（成功时为 `None`）。
 struct Attempt {
     entry: Entry,
     error: Option<McpError>,
 }
 
-/// The shared host that owns every MCP server process.
+/// 拥有所有 MCP server 进程的共享宿主。
 ///
-/// The host is `Send + Sync` and cheap to share through an `Arc`. Async methods
-/// never hold the entry lock across an await: they snapshot what they need,
-/// release the lock and then talk to the server.
+/// host 是 `Send + Sync` 的，放在 `Arc` 里共享代价很低。异步方法绝不跨 await
+/// 持有 entry 锁：先快照所需数据、释放锁，再与 server 通信。
 pub struct McpHost {
     entries: RwLock<BTreeMap<String, Entry>>,
-    /// Serializes mutations so two `restart`s cannot race for one server.
+    /// 串行化变更操作，避免两次 `restart` 争抢同一个 server。
     operations: Mutex<()>,
     launcher: Arc<dyn TransportLauncher>,
 }
 
 impl McpHost {
-    /// Start every server in `settings` and return a host that owns them.
+    /// 启动 `settings` 里的所有 server，返回拥有它们的 host。
     ///
-    /// A server that fails to spawn, handshake or list tools never panics the
-    /// host: its [`ServerState::Failed`] status carries the reason and the tail
-    /// of the child's stderr. [`McpStartupPolicy::Warn`] starts every server;
-    /// [`McpStartupPolicy::Fail`] stops starting the remaining servers after the
-    /// first failure and returns the host with the failure recorded.
+    /// 启动、握手或列工具失败的 server 不会让 host panic：它的
+    /// [`ServerState::Failed`] 状态会带上原因与子进程 stderr 尾部。
+    /// [`McpStartupPolicy::Warn`] 会继续启动其余 server；
+    /// [`McpStartupPolicy::Fail`] 在首个失败后停止启动剩余 server，但同样返回
+    /// 记录了失败的 host。
     pub async fn start(settings: &McpSettings, startup: McpStartupPolicy) -> McpHost {
         Self::start_with(settings, startup, stdio_launcher()).await
     }
 
-    /// [`McpHost::start`] with an injectable launcher, so tests can script
-    /// transports.
+    /// 与 [`McpHost::start`] 相同，但可注入启动器，让测试用脚本化传输。
     pub(crate) async fn start_with(
         settings: &McpSettings,
         startup: McpStartupPolicy,
@@ -222,11 +222,15 @@ impl McpHost {
         host
     }
 
-    /// Connect one more server and keep it alive under `config.name`.
+    /// 再连接一个 server，并以 `config.name` 长期持有它。
     ///
-    /// The server is recorded as [`ServerState::Failed`] and the connect error
-    /// is returned when it does not come up. Adding a name that already exists
-    /// is rejected and leaves the existing server untouched.
+    /// 起不来时仍会在表里留下 [`ServerState::Failed`] 记录，同时返回连接错误；
+    /// 名字已存在则直接拒绝，已有的 server 不受影响。
+    ///
+    /// # Errors
+    ///
+    /// 重名时返回 [`McpError::Config`]；启动/握手/列工具失败时返回导致失败的
+    /// [`McpError`]，失败状态同时记入表里。
     pub async fn add(&self, config: McpServerConfig) -> Result<(), McpError> {
         let _guard = self.operations.lock().await;
         {
@@ -247,8 +251,12 @@ impl McpHost {
         }
     }
 
-    /// Stop `name` and forget it. Its tools disappear from the next
-    /// [`McpHost::register_tools`] pass.
+    /// 停止 `name` 并从表中忘记它；它的工具会从下一次
+    /// [`McpHost::register_tools`] 中消失。
+    ///
+    /// # Errors
+    ///
+    /// 未知名字返回 [`McpError::Config`]。
     pub async fn remove(&self, name: &str) -> Result<(), McpError> {
         let _guard = self.operations.lock().await;
         let removed = self.write_entries().remove(name);
@@ -258,20 +266,24 @@ impl McpHost {
         }
     }
 
-    /// Stop `name` and start it again from its stored configuration.
+    /// 停止 `name`，再用它保存的配置重新启动。
     ///
-    /// The old process is dropped before the replacement is spawned. A
-    /// successful restart moves the server back to [`ServerState::Ready`] with
-    /// a fresh tool count; a failed one records [`ServerState::Failed`] with the
-    /// new stderr tail and returns the connect error.
+    /// 先丢弃旧进程再拉起新进程。重启成功后 server 回到
+    /// [`ServerState::Ready`] 并刷新工具数；失败则记录新的
+    /// [`ServerState::Failed`]（含新 stderr 尾部）并返回连接错误。
+    ///
+    /// # Errors
+    ///
+    /// 未知名字返回 [`McpError::Config`]；重启时的启动/握手/列工具失败返回
+    /// 导致失败的 [`McpError`]。
     pub async fn restart(&self, name: &str) -> Result<(), McpError> {
         let _guard = self.operations.lock().await;
         let config = match self.read_entries().get(name) {
             Some(entry) => entry.config.clone(),
             None => return Err(unknown_server(name)),
         };
-        // Drop the previous process (and its client) before spawning the
-        // replacement, so a failed restart never leaves two children behind.
+        // 先丢弃旧进程（及其客户端）再拉起替代者，
+        // 这样重启失败也不会留下两个子进程。
         {
             let mut entries = self.write_entries();
             entries.remove(name);
@@ -284,18 +296,21 @@ impl McpHost {
         }
     }
 
-    /// Snapshot every server, sorted by name.
+    /// 按名字排序快照所有 server。
     pub fn status(&self) -> Vec<McpServerStatus> {
         self.read_entries().values().map(Entry::status).collect()
     }
 
-    /// Register the cached tools of every ready server as [`McpToolAdapter`]s.
+    /// 把每个就绪 server 缓存的工具注册成 [`McpToolAdapter`]。
     ///
-    /// This keeps the [`connect_all`](crate::connect_all) semantics: servers
-    /// that are not ready are skipped, tools are named
-    /// `mcp__<server>__<tool>`, and names the registry rejects are logged and
-    /// left out. The tool lists were captured at connect time, so this never
-    /// talks to a server and never fails.
+    /// 语义与 [`connect_all`](crate::connect_all) 一致：未就绪的 server 跳过，
+    /// 工具名形如 `mcp__<server>__<tool>`，注册表拒绝的名字记日志后略过。工具表
+    /// 是连接时缓存下来的，因此这里既不会与 server 通信，也不会失败。
+    ///
+    /// # Errors
+    ///
+    /// 当前实现不会返回 `Err`：被注册表拒绝的工具记日志后略过。保留 `Result`
+    /// 是为了与注册表 API 保持一致。
     pub async fn register_tools(&self, registry: &mut Registry) -> Result<Vec<String>, McpError> {
         let ready: Vec<(Arc<McpClient>, Vec<McpTool>)> = {
             let entries = self.read_entries();
@@ -328,8 +343,8 @@ impl McpHost {
         Ok(registered)
     }
 
-    /// One spawn + handshake + tools/list attempt. Never panics; failures are
-    /// carried in both the returned entry and the returned error.
+    /// 一次「spawn + 握手 + tools/list」尝试。不会 panic；失败同时体现在返回的
+    /// entry 与 error 里。
     async fn connect(&self, config: McpServerConfig) -> Attempt {
         let started_at = now_epoch_secs();
         let transport = match self.launcher.launch(&config) {
@@ -402,12 +417,14 @@ impl McpHost {
         }
     }
 
+    /// 取读锁；锁中毒时继续使用内部数据（中毒不影响数据一致性）。
     fn read_entries(&self) -> RwLockReadGuard<'_, BTreeMap<String, Entry>> {
         self.entries
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// 取写锁；锁中毒时继续使用内部数据。
     fn write_entries(&self) -> RwLockWriteGuard<'_, BTreeMap<String, Entry>> {
         self.entries
             .write()
@@ -415,7 +432,7 @@ impl McpHost {
     }
 }
 
-/// Build a failed entry, giving the stderr drain task a moment to finish first.
+/// 构造失败 entry；先等一下让 stderr 读取任务把管道里剩余内容写完。
 async fn failed_entry(
     config: McpServerConfig,
     transport: Arc<dyn McpTransport>,
@@ -427,7 +444,7 @@ async fn failed_entry(
     Entry::failed(config, reason, stderr_tail, started_at, now_epoch_secs())
 }
 
-/// UTC epoch seconds, without pulling in a date/time crate.
+/// 当前 UTC 纪元秒，不为此引入日期时间库。
 fn now_epoch_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -435,6 +452,7 @@ fn now_epoch_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// 未知 server 名的统一错误。
 fn unknown_server(name: &str) -> McpError {
     McpError::Config(format!("unknown mcp server `{name}`"))
 }
@@ -451,7 +469,7 @@ mod tests {
     use super::*;
     use crate::transport::{StderrTail, STDERR_TAIL_LIMIT};
 
-    /// An in-memory server that answers the protocol from a canned script.
+    /// 用预置剧本应答协议的内存传输层，替代真实子进程。
     struct MockTransport {
         handshake_error: Option<String>,
         tools: Vec<Value>,
@@ -459,6 +477,7 @@ mod tests {
     }
 
     impl MockTransport {
+        /// 握手成功、按 `tool_names` 列出工具的剧本。
         fn ready(tool_names: &[&str]) -> Arc<Self> {
             Arc::new(Self {
                 handshake_error: None,
@@ -476,6 +495,7 @@ mod tests {
             })
         }
 
+        /// `initialize` 被拒、stderr 带指定内容的失败剧本。
         fn failing(stderr: &str) -> Arc<Self> {
             Arc::new(Self {
                 handshake_error: Some("initialize rejected".into()),
@@ -523,7 +543,7 @@ mod tests {
         }
     }
 
-    /// A launcher that hands out `transports` in order, one per connect attempt.
+    /// 按顺序发放 `transports` 的启动器，每次连接尝试取一个。
     fn scripted_launcher(transports: Vec<Arc<MockTransport>>) -> Arc<dyn TransportLauncher> {
         let queue = Arc::new(Mutex::new(VecDeque::from(transports)));
         Arc::new(
@@ -554,6 +574,7 @@ mod tests {
         }
     }
 
+    /// 握手失败时记 Failed 状态，并保留 stderr 尾部与时间戳。
     #[tokio::test]
     async fn handshake_failure_records_failed_state_with_stderr_tail() {
         let host = McpHost::start_with(
@@ -584,6 +605,8 @@ mod tests {
         }
     }
 
+    /// restart 能把失败的 server 恢复成 Ready 并刷新工具数。
+    /// restart 能把失败的 server 恢复成 Ready 并刷新工具数。
     #[tokio::test]
     async fn restart_recovers_a_failed_server() {
         let host = McpHost::start_with(
@@ -611,6 +634,8 @@ mod tests {
         assert_eq!(status[0].last_error_at, None);
     }
 
+    /// status 按名字排序，并带上启动时间与工具数。
+    /// status 按名字排序，并带上启动时间与工具数。
     #[tokio::test]
     async fn status_is_sorted_by_name_and_reports_start_times() {
         let host = McpHost::start_with(
@@ -634,6 +659,8 @@ mod tests {
         }
     }
 
+    /// register_tools 跳过失败 server，只注册就绪 server 的工具。
+    /// register_tools 跳过失败 server，只注册就绪 server 的工具。
     #[tokio::test]
     async fn register_tools_skips_failed_servers_and_registers_ready_ones() {
         let host = McpHost::start_with(
@@ -659,6 +686,8 @@ mod tests {
         );
     }
 
+    /// restart/remove 未知 server 都返回配置错误。
+    /// restart/remove 未知 server 都返回配置错误。
     #[tokio::test]
     async fn unknown_server_restart_and_remove_report_errors() {
         let host = McpHost::start_with(
@@ -680,6 +709,8 @@ mod tests {
         );
     }
 
+    /// add 拒绝重名、remove 后状态清空。
+    /// add 拒绝重名、remove 后状态清空。
     #[tokio::test]
     async fn add_and_remove_update_status() {
         let host = McpHost::start_with(
@@ -707,6 +738,8 @@ mod tests {
         assert!(host.status().is_empty());
     }
 
+    /// Fail 策略在首个失败后停止，但仍返回 host 且失败可查。
+    /// Fail 策略在首个失败后停止启动，但仍返回 host 且失败可查。
     #[tokio::test]
     async fn fail_policy_stops_after_the_first_failure_but_returns_a_host() {
         let host = McpHost::start_with(
@@ -725,6 +758,7 @@ mod tests {
         assert!(matches!(&status[0].state, ServerState::Failed { .. }));
     }
 
+    /// StderrTail 只保留最近的字节，并正确处理非 UTF-8。
     #[test]
     fn stderr_tail_keeps_only_the_most_recent_bytes() {
         let mut tail = StderrTail::default();
@@ -743,6 +777,7 @@ mod tests {
         assert!(!lossy.text().is_empty());
     }
 
+    /// host 与状态类型必须 Send + Sync，才能跨任务共享。
     #[test]
     fn host_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
@@ -751,7 +786,7 @@ mod tests {
         assert_send_sync::<ServerState>();
     }
 
-    /// End-to-end check: the default launcher captures a real child's stderr.
+    /// 端到端检查：默认启动器能抓到真实子进程的 stderr。
     #[cfg(windows)]
     #[tokio::test]
     async fn start_captures_stderr_from_a_real_child_process() {
@@ -781,7 +816,7 @@ mod tests {
         }
     }
 
-    /// Unix counterpart of the real-child stderr check.
+    /// 真实子进程 stderr 检查的 Unix 版本。
     #[cfg(unix)]
     #[tokio::test]
     async fn start_captures_stderr_from_a_real_child_process_unix() {

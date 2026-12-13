@@ -1,7 +1,13 @@
-//! What the `drust` binary promises at the command line.
+//! `drust` 命令行契约的集成测试：每一例都真的起一次二进制。
+//!
+//! 覆盖退出码、stdout/stderr 的分工、help 里可发现的开关，以及坏输入与坏配置的
+//! 报错；模型本身的行为不在这里验证（那部分靠录制回放）。
 
 use std::process::{Command, Output};
 
+/// 用临时数据目录和清空后的 DRUST_* 环境跑一次二进制，返回完整输出。
+///
+/// 清环境是为了让结果只由参数决定，不受开发机上已有配置的影响。
 fn drust(args: &[&str], data_dir: &std::path::Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_drust"))
         .args(["--data-dir", data_dir.to_str().expect("utf8 path")])
@@ -15,14 +21,17 @@ fn drust(args: &[&str], data_dir: &std::path::Path) -> Output {
         .expect("run drust")
 }
 
+/// 把子进程的 stderr 取成文本（断言失败时直接打印它）。
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).to_string()
 }
 
+/// 把子进程的 stdout 取成文本。
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).to_string()
 }
 
+// 空数据目录下列表为空，且命令成功。
 #[test]
 fn an_empty_data_directory_lists_no_sessions() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -31,6 +40,7 @@ fn an_empty_data_directory_lists_no_sessions() {
     assert_eq!(stdout(&output).trim(), "");
 }
 
+// 顶层 --help 至少能看到 run 与 sessions。
 #[test]
 fn help_names_both_subcommands() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -41,6 +51,7 @@ fn help_names_both_subcommands() {
     assert!(help.contains("sessions"), "{help}");
 }
 
+// 三个压缩预算参数在 help 里可见；threshold=0 关闭压缩。
 #[test]
 fn compaction_budgets_are_discoverable_and_can_be_disabled() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -51,8 +62,7 @@ fn compaction_budgets_are_discoverable_and_can_be_disabled() {
     assert!(help.contains("--compact-keep-recent"), "{help}");
     assert!(help.contains("--compact-min-messages"), "{help}");
 
-    // Zero disables compaction, and the run still fails on the missing endpoint
-    // rather than on the flag.
+    // threshold=0 关闭压缩；这次 run 仍会因缺 endpoint 失败，而不是因为这个 flag。
     let output = drust(&["--compact-threshold", "0", "run", "hello"], dir.path());
     assert_eq!(output.status.code(), Some(1));
     assert!(
@@ -62,6 +72,7 @@ fn compaction_budgets_are_discoverable_and_can_be_disabled() {
     );
 }
 
+// plan / goal-rounds / price-in / price-out 出现在 --help。
 #[test]
 fn plan_goal_and_price_flags_are_discoverable() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -73,6 +84,7 @@ fn plan_goal_and_price_flags_are_discoverable() {
     }
 }
 
+// run --resume 缺 --session 属于用法错误（退出码 2）。
 #[test]
 fn resume_without_a_session_is_a_usage_error() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -81,6 +93,7 @@ fn resume_without_a_session_is_a_usage_error() {
     assert!(stderr(&output).contains("--session"), "{}", stderr(&output));
 }
 
+// resume 带新提示词时在查会话之前就被拒。
 #[test]
 fn resume_with_a_prompt_is_refused_before_any_lookup() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -102,6 +115,7 @@ fn resume_with_a_prompt_is_refused_before_any_lookup() {
     );
 }
 
+// 缺 API key 时明确报错，且不写任何会话文件。
 #[test]
 fn run_without_an_endpoint_says_what_is_missing() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -112,6 +126,7 @@ fn run_without_an_endpoint_says_what_is_missing() {
     assert!(!dir.path().join("sessions").exists(), "nothing written");
 }
 
+// 未知 provider 报错时把已知种类列出来。
 #[test]
 fn the_provider_flag_is_discoverable_and_unknown_kinds_list_the_known_ones() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -119,8 +134,7 @@ fn the_provider_flag_is_discoverable_and_unknown_kinds_list_the_known_ones() {
     assert!(help.status.success(), "{}", stderr(&help));
     assert!(stdout(&help).contains("--provider"), "{}", stdout(&help));
 
-    // Both credentials are given, so the kind is what fails -- before any
-    // session file is written.
+    // 两种凭据都给了，所以失败的是 provider 种类本身；而且在写会话文件之前就失败。
     let output = drust(
         &[
             "--provider",
@@ -143,6 +157,7 @@ fn the_provider_flag_is_discoverable_and_unknown_kinds_list_the_known_ones() {
     assert!(!dir.path().join("sessions").exists(), "nothing written");
 }
 
+// usage 读账本汇总；--mode json 与 --json 两种写法等价。
 #[test]
 fn usage_reads_the_ledger_and_can_be_asked_for_json() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -163,7 +178,7 @@ fn usage_reads_the_ledger_and_can_be_asked_for_json() {
     assert!(body.contains("runs=1"), "{body}");
     assert!(body.contains("input=100"), "{body}");
 
-    // The global mode flag reaches the subcommand, so both spellings work.
+    // --mode 是全局参数，能作用到子命令上，所以两种写法都该得到 JSON。
     let spellings: [&[&str]; 2] = [&["--mode", "json", "usage"], &["usage", "--json"]];
     for args in spellings {
         let output = drust(args, dir.path());
@@ -174,6 +189,7 @@ fn usage_reads_the_ledger_and_can_be_asked_for_json() {
     }
 }
 
+// 没有账本时输出全 0，且不创建任何目录。
 #[test]
 fn usage_on_a_data_directory_without_a_ledger_is_all_zeros() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -184,6 +200,7 @@ fn usage_on_a_data_directory_without_a_ledger_is_all_zeros() {
     assert!(!dir.path().join("usage").exists(), "nothing created");
 }
 
+// 无命中时 stdout 为空，命中统计走 stderr。
 #[test]
 fn search_says_how_many_hits_it_found() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -197,6 +214,7 @@ fn search_says_how_many_hits_it_found() {
     );
 }
 
+// 空查询直接失败并给出可读错误。
 #[test]
 fn search_refuses_an_empty_query() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -209,6 +227,7 @@ fn search_refuses_an_empty_query() {
     );
 }
 
+// presets 输出内置名字（standard、minimal）。
 #[test]
 fn presets_lists_the_built_in_names() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -219,11 +238,11 @@ fn presets_lists_the_built_in_names() {
     assert!(body.contains("minimal"), "{body}");
 }
 
+// 未知 preset 的错误信息里带上那个名字。
 #[test]
 fn an_unknown_preset_is_named_in_the_error() {
     let dir = tempfile::tempdir().expect("tempdir");
-    // The endpoint is deliberately unreachable: assembling the preset fails
-    // before any request is made, so no server is needed.
+    // endpoint 故意不可达：组装 preset 在发请求之前就失败了，因此不需要真的 server。
     let output = Command::new(env!("CARGO_BIN_EXE_drust"))
         .args(["--data-dir", dir.path().to_str().expect("utf8 path")])
         .args(["--preset", "nope", "run", "hi"])
@@ -241,6 +260,7 @@ fn an_unknown_preset_is_named_in_the_error() {
     assert!(message.contains("nope"), "{message}");
 }
 
+// 非法会话 id 报 invalid session id。
 #[test]
 fn a_malformed_session_id_is_reported_as_such() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -253,6 +273,7 @@ fn a_malformed_session_id_is_reported_as_such() {
     );
 }
 
+/// 在临时目录里写 cases.json 与 recordings.jsonl，返回两个路径字符串。
 fn write_fixture(dir: &std::path::Path, cases: &str, recordings: &str) -> (String, String) {
     let cases_path = dir.join("cases.json");
     let recordings_path = dir.join("recordings.jsonl");
@@ -264,6 +285,7 @@ fn write_fixture(dir: &std::path::Path, cases: &str, recordings: &str) -> (Strin
     )
 }
 
+// 回放一段录制并判定通过：退出码 0，stderr 报 1/1。
 #[test]
 fn eval_replays_a_recording_and_reports_success() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -283,6 +305,7 @@ fn eval_replays_a_recording_and_reports_success() {
     assert!(stderr(&output).contains("1/1 case(s) passed"), "{text}");
 }
 
+// 期望不满足时套件失败：退出码非 0，JSON 报告带 failed=1 与原因。
 #[test]
 fn a_failing_expectation_fails_the_suite() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -308,6 +331,7 @@ fn a_failing_expectation_fails_the_suite() {
     assert!(report.contains("missing text"), "{report}");
 }
 
+// 坏录制文件在开始回放之前就被拒。
 #[test]
 fn a_broken_recording_file_is_rejected_before_replay() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -324,6 +348,7 @@ fn a_broken_recording_file_is_rejected_before_replay() {
     );
 }
 
+// fork 的 --at 可见；未知与非法会话 id 分别报错。
 #[test]
 fn fork_is_discoverable_and_names_the_unknown_session() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -352,6 +377,7 @@ fn fork_is_discoverable_and_names_the_unknown_session() {
     );
 }
 
+// mcp 子命令及其 status/restart 在 help 里可见。
 #[test]
 fn mcp_is_discoverable_and_lists_both_subcommands() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -366,6 +392,7 @@ fn mcp_is_discoverable_and_lists_both_subcommands() {
     assert!(body.contains("restart"), "{body}");
 }
 
+// 没有 mcp.toml 时 status 仍成功，文本与 JSON 都给空结果。
 #[test]
 fn mcp_status_without_a_config_is_empty_but_ok() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -379,6 +406,7 @@ fn mcp_status_without_a_config_is_empty_but_ok() {
     assert!(body.contains("\"mcp_toml\": false"), "{body}");
 }
 
+// 没有配置时 restart 失败并说明找不到 mcp.toml。
 #[test]
 fn mcp_restart_without_a_config_fails() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -391,6 +419,7 @@ fn mcp_restart_without_a_config_fails() {
     );
 }
 
+// server 起不来只体现在行内状态上，命令本身仍成功。
 #[test]
 fn mcp_status_reports_a_failed_server_without_failing_the_command() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -408,6 +437,7 @@ fn mcp_status_reports_a_failed_server_without_failing_the_command() {
     assert!(body.contains("tools=0"), "{body}");
 }
 
+// mcp.toml 里非法的 startup 取值被拒绝。
 #[test]
 fn mcp_status_rejects_an_unknown_startup_policy() {
     let dir = tempfile::tempdir().expect("tempdir");

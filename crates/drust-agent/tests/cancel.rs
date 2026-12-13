@@ -1,4 +1,7 @@
-//! Cancelling a run that is still talking to the provider.
+//! 取消一次仍在与 provider 对话的 run。
+//!
+//! 断言取消在一个轮询间隔内生效、已收到的文本会落盘，而一个增量都没收到时
+//! 不写 assistant 消息。
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -15,10 +18,10 @@ use drust_session::{
 };
 use drust_tools::Registry;
 
-/// A provider that says one thing, then stalls as if the model were slow.
+/// 先说一句、然后像模型变慢一样卡住的 provider。
 struct Stalling {
     first_delta: Option<String>,
-    /// When the fake provider is allowed to finish on its own.
+    /// 允许这个假 provider 自己跑完的时长。
     stall: Duration,
     calls: Mutex<u32>,
 }
@@ -62,7 +65,7 @@ fn new_session(dir: &std::path::Path) -> SessionWriter {
     SessionWriter::create(dir, header).expect("create session")
 }
 
-/// Flip the cancel flag once the run has had time to start streaming.
+/// 等 run 有时间开始流式输出后再翻取消标志。
 fn cancel_later(handle: Arc<std::sync::atomic::AtomicBool>, after: Duration) {
     tokio::spawn(async move {
         tokio::time::sleep(after).await;
@@ -70,6 +73,7 @@ fn cancel_later(handle: Arc<std::sync::atomic::AtomicBool>, after: Duration) {
     });
 }
 
+/// 流式中途取消：已到达的文本仍落盘，finish reason 记为 aborted。
 #[tokio::test]
 async fn cancelling_mid_stream_keeps_the_text_that_arrived() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -95,7 +99,7 @@ async fn cancelling_mid_stream_keeps_the_text_that_arrived() {
         }
     ));
     assert_eq!(result.final_text, "partial answer");
-    // The stale 30s sleep must not be what ended the run.
+    // 收尾的绝不该是那个 30 秒的陈旧 sleep。
     assert!(
         elapsed < Duration::from_secs(5),
         "the run waited {elapsed:?} for the provider"
@@ -133,6 +137,7 @@ async fn cancelling_mid_stream_keeps_the_text_that_arrived() {
     );
 }
 
+/// 一个增量都没到就取消：不写 assistant 消息，fold 后只有用户消息。
 #[tokio::test]
 async fn cancelling_before_any_delta_writes_no_assistant_message() {
     let dir = tempfile::tempdir().expect("tempdir");

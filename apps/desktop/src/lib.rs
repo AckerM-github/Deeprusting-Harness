@@ -1,8 +1,7 @@
-//! DeepRusting desktop shell.
+//! DeepRusting 桌面外壳。
 //!
-//! The Rust side is deliberately thin: it owns the data directory, the settings
-//! file, and the one running turn. Everything else lives in the crates, where
-//! it is testable without a window.
+//! Rust 这一侧刻意保持轻薄：只拥有数据目录、设置文件与当前正在跑的那一个 turn；
+//! 其余逻辑都在各 crate 里，不依赖窗口即可测试。
 
 mod approval;
 mod commands;
@@ -14,6 +13,7 @@ mod state;
 use state::AppState;
 use tauri::Manager;
 
+/// 构建并运行 Tauri 应用；初始化失败时打印错误并以退出码 1 终止。
 pub fn run() {
     let state = match AppState::new() {
         Ok(state) => state,
@@ -28,15 +28,15 @@ pub fn run() {
     let app = tauri::Builder::default()
         .manage(state)
         .setup(|app| {
-            // The approver needs the window handle, which only exists here.
-            // Attaching it rebuilds the config so Ask mode has its authority.
+            // 审批器需要窗口句柄，而句柄只在这里存在。
+            // 挂上审批器会重建 config，Ask 模式才具备它的权限。
             let approver = std::sync::Arc::new(approval::TauriApprover::new(app.handle().clone()));
             app.state::<AppState>().set_approver(approver);
             // 提问器同样需要窗口句柄；挂上之后 ask_user_question 才有回答的人。
             let asker = std::sync::Arc::new(question::TauriAsker::new(app.handle().clone()));
             app.state::<AppState>().set_asker(asker);
-            // The schedule ticker starts with the window and stops on exit;
-            // schedules only fire while the app is running.
+            // 调度 ticker 随窗口启动、随退出停止；
+            // 因此计划任务只在应用运行期间触发。
             app.state::<AppState>()
                 .start_scheduler(app.handle().clone());
             Ok(())

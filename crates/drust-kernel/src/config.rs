@@ -1,13 +1,12 @@
-//! Layered plugin configuration.
+//! 插件配置的分层合并。
 //!
-//! Configuration is JSON-ish data merged with RFC 7386 semantics: objects merge
-//! recursively, scalars and arrays replace, and a null deletes the key. Layers
-//! are applied from the broadest bundle to the narrowest patch, which is how a
-//! product variant becomes a patch instead of a code branch.
+//! 配置是 JSON 风格的数据，按 RFC 7386 合并：对象递归合并，标量与数组整体
+//! 替换，`null` 删除键。层从最宽的 bundle 应用到最窄的补丁，产品变体因此
+//! 只是配置补丁，而不是代码里的 if 分支。
 
 use serde_json::Value;
 
-/// Merge `patch` into `base` in place, RFC 7386 style.
+/// 按 RFC 7386 把 `patch` 就地合并进 `base`。
 pub fn merge_patch(base: &mut Value, patch: &Value) {
     match (base, patch) {
         (Value::Object(base_map), Value::Object(patch_map)) => {
@@ -23,25 +22,25 @@ pub fn merge_patch(base: &mut Value, patch: &Value) {
     }
 }
 
-/// An ordered stack of configuration layers.
+/// 有序的配置层栈。
 #[derive(Debug, Clone, Default)]
 pub struct ConfigLayers {
     layers: Vec<Value>,
 }
 
 impl ConfigLayers {
-    /// Start with an empty stack.
+    /// 从空栈开始。
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Push a layer. Later layers win.
+    /// 压入一层配置；后压入的层优先。
     pub fn push(&mut self, layer: Value) -> &mut Self {
         self.layers.push(layer);
         self
     }
 
-    /// Merge every layer into one value.
+    /// 把所有层依次合并成一个值。
     pub fn resolve(&self) -> Value {
         let mut out = Value::Object(Default::default());
         for layer in &self.layers {
@@ -50,7 +49,7 @@ impl ConfigLayers {
         out
     }
 
-    /// Resolve, then read one plugin's section.
+    /// 先合并全部层，再取出某个插件的配置节。
     pub fn section(&self, id: &str) -> Value {
         self.resolve()
             .get(id)
@@ -61,6 +60,7 @@ impl ConfigLayers {
 
 #[cfg(test)]
 mod tests {
+    //! 配置合并的单元测试：对象递归合并、`null` 删除、数组替换与层序。
     use super::*;
     use serde_json::json;
 

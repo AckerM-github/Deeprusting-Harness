@@ -1,4 +1,7 @@
-//! Hooks factories: every child session gets its own hook sink.
+//! hooks 工厂的集成测试：每个子会话拿到自己独占的 hooks 接收端。
+//!
+//! 验证工厂被调用次数、传入的 session id，以及「工厂优先于共享接收端」的
+//! 覆盖顺序——这是 telemetry 不串会话的前提。
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -13,7 +16,7 @@ use drust_session::{FinishReason, Origin, RunStatus, SessionHeader, SessionWrite
 use drust_team::{run_all, HooksFactory, ParentInfo, SubagentHost, SubagentSpec};
 use drust_tools::Registry;
 
-/// A provider that hands out pre-written replies in order.
+/// 按顺序发放预写回复的 provider。
 struct Scripted {
     replies: Mutex<VecDeque<ModelReply>>,
 }
@@ -61,8 +64,7 @@ fn reply(text: &str) -> ModelReply {
     }
 }
 
-/// Records lifecycle callbacks, tagged with the session the hooks were made
-/// for, into one shared log.
+/// 记录生命周期回调的 hooks；每条记录打上所属会话的标记，写进共享日志。
 struct RecordingHooks {
     session: String,
     log: Arc<Mutex<Vec<String>>>,
@@ -84,8 +86,7 @@ impl RunHooks for RecordingHooks {
     }
 }
 
-/// A factory that records every session id it is asked for and returns a
-/// fresh recording sink for that session.
+/// 记录每次请求的 session id，并为该会话返回一个全新的记录型接收端。
 fn recording_factory(
     calls: Arc<Mutex<Vec<SessionId>>>,
     log: Arc<Mutex<Vec<String>>>,
@@ -135,6 +136,7 @@ fn spec(prompt: &str) -> SubagentSpec {
     }
 }
 
+/// 工厂每个子会话恰好被调一次，且传入的正是该子会话的 id。
 #[tokio::test]
 async fn factory_is_called_once_per_child_with_the_child_session_id() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -199,6 +201,7 @@ async fn factory_is_called_once_per_child_with_the_child_session_id() {
     );
 }
 
+/// 工厂与共享 sink 并存时工厂优先，共享 sink 看不到该子会话。
 #[tokio::test]
 async fn factory_takes_precedence_over_the_shared_hooks() {
     let dir = tempfile::tempdir().expect("tempdir");

@@ -1,4 +1,9 @@
-//! File tools. Every path resolves against the session cwd.
+//! 文件工具：read_file / write_file / edit_file / list_dir。
+//!
+//! 所有路径都先按会话 cwd 解析，再统一过沙箱裁决（guard），最后才动文件系统；
+//! 本模块不负责目录递归遍历，也不做二进制文件读写。
+//! 关键不变量：失败时（参数错误、沙箱拒绝、找不到、非 UTF-8）绝不写回文件；
+//! edit_file 只改命中的字节区间，未改动部分的换行风格（含 CRLF）原样保留。
 
 use serde_json::Value;
 use tokio::fs;
@@ -7,9 +12,12 @@ use tokio::io::AsyncWriteExt;
 use crate::guard::guard;
 use drust_tools::{Result, Tool, ToolContext, ToolError, ToolOutcome};
 
+// 单次读取/编辑的字节上限 16 MiB：超过就不读，避免把整个大文件塞进上下文。
 const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
+// 未给 limit 时默认返回的行数，与模型“首屏”阅读习惯对齐。
 const DEFAULT_LINES: usize = 2000;
 
+// 只接受字符串形式的 path；形状不对属于参数错误而不是文件不存在。
 fn path_arg(args: &Value) -> Result<String> {
     args.get("path")
         .and_then(Value::as_str)
@@ -17,6 +25,7 @@ fn path_arg(args: &Value) -> Result<String> {
         .ok_or_else(|| ToolError::InvalidArgs("path must be a string".into()))
 }
 
+// 截断提示附在正文末尾，模型据此决定是否继续用 offset/limit 翻页。
 fn truncation_note(lines: usize, total: usize) -> String {
     format!("\n\n[showing {lines} of {total} lines; pass offset and limit to read more]")
 }
@@ -47,7 +56,12 @@ fn numbered_lines(lines: &[&str], start: usize, end: usize) -> String {
     out
 }
 
-/// Read a UTF-8 text file, optionally a line range.
+/// 读取 UTF-8 文本文件的工具，可按 offset/limit 分页。
+///
+/// # Errors
+/// 文件不存在返回 `ToolError::NotFound`；读取失败返回 `ToolError::Io`；
+/// 沙箱拒绝返回 `ToolError::Denied`。超过读取上限、路径是目录、offset 越界
+/// 都以工具错误文本返回，不中断 turn。
 pub struct ReadFile;
 
 #[async_trait::async_trait]
@@ -76,6 +90,7 @@ impl Tool for ReadFile {
     async fn call(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome> {
         let path = ctx.resolve(&path_arg(&args)?);
         guard(ctx, &path, drust_sandbox::PathAccess::Read)?;
+        // 先看元数据：目录与超大文件都以“工具错误文本”返回，让模型读到建议。
         let metadata = fs::metadata(&path)
             .await
             .map_err(|err| ToolError::NotFound(format!("{}: {err}", path.display())))?;
@@ -127,7 +142,10 @@ impl Tool for ReadFile {
     }
 }
 
-/// Write a file, creating parent directories.
+/// 写入（创建或整体覆盖）UTF-8 文本文件的工具，会自动创建父目录。
+///
+/// # Errors
+/// 父目录创建或写入失败返回 `ToolError::Io`；沙箱拒绝返回 `ToolError::Denied`。
 pub struct WriteFile;
 
 #[async_trait::async_trait]
@@ -153,6 +171,7 @@ impl Tool for WriteFile {
     }
 
     fn parallel_safe(&self) -> bool {
+        // 覆盖写同一路径无法安全并发，串行执行才能保证“最后一次写入”含义明确。
         false
     }
 
@@ -316,7 +335,7 @@ impl Tool for EditFile {
     }
 }
 
-/// List a directory without recursing.
+/// 列出目录条目（不递归）的工具；子目录名带 `/` 后缀以区别于文件。
 pub struct ListDir;
 
 #[async_trait::async_trait]
@@ -371,17 +390,20 @@ impl Tool for ListDir {
     }
 }
 
+// 测试覆盖分页读取、写入后回读、编辑的唯一/歧义/全量替换、沙箱拦截与注册表属性。
 #[cfg(test)]
 mod tests {
     use super::*;
     use drust_tools::Registry;
 
+    // 通过完整注册表调用，顺带验证工具名与注册路径。
     fn registry() -> Registry {
         let mut registry = Registry::new();
         crate::register_builtin(&mut registry).unwrap();
         registry
     }
 
+    // 写文件会建父目录，回读内容带行号。
     #[tokio::test]
     async fn write_then_read_round_trips() {
         let dir = tempfile::tempdir().unwrap();
@@ -411,6 +433,7 @@ mod tests {
         assert!(read.content.contains("1\t"));
     }
 
+    // offset/limit 生效，并在末尾给出截断提示。
     #[tokio::test]
     async fn read_pages_with_offset_and_limit() {
         let dir = tempfile::tempdir().unwrap();
@@ -443,12 +466,11 @@ mod tests {
                 &ToolContext::new(dir.path()),
             )
             .await;
-        // Missing files fail the call, which the loop turns into a tool error
-        // message rather than aborting the turn.
+        // 文件不存在让调用失败，loop 会把它转成工具错误消息而不是中断 turn。
         assert!(matches!(out, Err(ToolError::NotFound(_))));
     }
 
-    /// A sandbox that refuses everything, to prove the guard is consulted.
+    /// 拒绝一切访问的测试沙箱：证明工具在动手前确实先问过沙箱。
     struct DenyAll;
 
     impl drust_sandbox::Sandbox for DenyAll {
@@ -485,6 +507,7 @@ mod tests {
         }
     }
 
+    // 读取在打开文件之前就被沙箱拦下。
     #[tokio::test]
     async fn a_sandbox_denial_stops_a_read_before_it_happens() {
         let dir = tempfile::tempdir().unwrap();
@@ -496,6 +519,7 @@ mod tests {
         assert!(matches!(out, Err(ToolError::Denied(_))));
     }
 
+    // 写入被拒后磁盘上不能留下任何新文件。
     #[tokio::test]
     async fn a_sandbox_denial_stops_a_write_before_it_happens() {
         let dir = tempfile::tempdir().unwrap();
@@ -511,6 +535,7 @@ mod tests {
         assert!(!dir.path().join("new.txt").exists());
     }
 
+    // 目录以 `/` 结尾，普通文件不带后缀。
     #[tokio::test]
     async fn list_dir_marks_directories() {
         let dir = tempfile::tempdir().unwrap();
@@ -529,6 +554,7 @@ mod tests {
         assert!(out.content.contains("file.txt"));
     }
 
+    // 唯一命中：替换成功，回执里带改动后的行号。
     #[tokio::test]
     async fn edit_replaces_a_unique_occurrence() {
         let dir = tempfile::tempdir().unwrap();
@@ -555,6 +581,7 @@ mod tests {
         );
     }
 
+    // 找不到原文是参数错误，并提示先 read_file 核对内容。
     #[tokio::test]
     async fn edit_reports_a_missing_old_text() {
         let dir = tempfile::tempdir().unwrap();
@@ -580,6 +607,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "alpha\n");
     }
 
+    // 多处命中给出条数、行号与上下文，且不动文件。
     #[tokio::test]
     async fn edit_reports_ambiguity_with_context() {
         let dir = tempfile::tempdir().unwrap();
@@ -610,6 +638,7 @@ mod tests {
         );
     }
 
+    // replace_all 才替换全部命中。
     #[tokio::test]
     async fn edit_replaces_all_when_asked() {
         let dir = tempfile::tempdir().unwrap();
@@ -637,6 +666,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "DUP\nx\nDUP\n");
     }
 
+    // 空 old 直接拒绝，避免把空串插进文件任意位置。
     #[tokio::test]
     async fn edit_rejects_an_empty_old_text() {
         let dir = tempfile::tempdir().unwrap();
@@ -656,6 +686,7 @@ mod tests {
         }
     }
 
+    // CRLF 文件编辑后逐字节比较，未改动行必须仍是 CRLF。
     #[tokio::test]
     async fn edit_preserves_crlf_line_endings() {
         let dir = tempfile::tempdir().unwrap();
@@ -677,6 +708,7 @@ mod tests {
         );
     }
 
+    // 编辑同样在写回前过沙箱；被拒时原文件不变。
     #[tokio::test]
     async fn a_sandbox_denial_stops_an_edit_before_it_happens() {
         let dir = tempfile::tempdir().unwrap();
@@ -694,6 +726,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "alpha\n");
     }
 
+    // 非 UTF-8 是 Io 错误，不做有损解码写入。
     #[tokio::test]
     async fn edit_rejects_a_non_utf8_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -711,11 +744,13 @@ mod tests {
         }
     }
 
+    // 同一文件的读-改-写不能并发。
     #[test]
     fn edit_file_is_not_parallel_safe() {
         assert!(!registry().parallel_safe("edit_file"));
     }
 
+    // schema 封闭对象并强制 path/old/new 三字段。
     #[test]
     fn edit_file_schema_is_closed() {
         let registry = registry();

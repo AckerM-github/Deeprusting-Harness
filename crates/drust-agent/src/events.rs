@@ -1,92 +1,90 @@
-//! The event bus: synchronous policy hooks that can veto a tool call.
+//! 事件总线：同步的策略钩子，可以一票否决工具调用。
 //!
-//! The loop asks the bus after the approval gate has let a call through and
-//! before the tool executes. A [`Verdict::Deny`] is final for that call: the
-//! tool never runs, and the loop records a failed `tool.result` plus a
-//! `hook.denied` event instead.
+//! 循环在审批放行之后、工具执行之前询问总线。一次 [`Verdict::Deny`] 对该
+//! 调用是终局：工具绝不执行，循环改为写一条失败的 `tool.result` 与一条
+//! `hook.denied` 事件。
 
 use std::sync::Arc;
 
 use drust_core::CallId;
 
-/// A tool call the loop is about to run.
+/// 循环马上要执行的一次工具调用。
 #[derive(Debug, Clone, Copy)]
 pub struct ToolCallEvent<'a> {
-    /// Tool name.
+    /// 工具名。
     pub tool: &'a str,
-    /// Call id the loop assigned to this call.
+    /// 循环为这次调用分配的 call id。
     pub call_id: &'a CallId,
-    /// Raw JSON arguments, exactly as the model emitted them.
+    /// 模型产出的原始 JSON 参数，逐字保留。
     pub arguments: &'a str,
 }
 
-/// What one handler decides about one call.
+/// 一个 handler 对一次调用的决定。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
-    /// The call may run.
+    /// 允许执行。
     Allow,
-    /// The call is vetoed; the reason is shown to the model.
+    /// 否决这次调用；原因会展示给模型。
     Deny { reason: String },
 }
 
-/// One policy hook on the bus.
+/// 总线上的一个策略钩子。
 ///
-/// Handlers are synchronous on purpose: the loop calls them from the async
-/// executor without an await point, so a veto cannot interleave with other
-/// calls in the same step.
+/// handler 刻意是同步的：循环在异步执行器里调用它们、中间没有 await 点，
+/// 因此同一 step 内否决不会与其他调用交错。
 pub trait ToolCallHandler: Send + Sync {
-    /// Stable name recorded in the `hook.denied` event.
+    /// 记录进 `hook.denied` 事件的稳定名字。
     fn name(&self) -> &str;
-    /// Decide one call.
+    /// 对一次调用做出决定。
     fn tool_call(&self, event: &ToolCallEvent<'_>) -> Verdict;
 }
 
-/// The first denial of a bus, with the hook that issued it.
+/// 总线上的第一个否决，以及发出它的钩子。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Denial {
-    /// Name of the handler that vetoed the call.
+    /// 否决这次调用的 handler 名字。
     pub hook: String,
-    /// Why the call was vetoed.
+    /// 否决原因。
     pub reason: String,
 }
 
-/// An ordered list of tool-call handlers.
+/// 有序的工具调用 handler 列表。
 ///
-/// Handlers are asked in registration order and the first [`Verdict::Deny`]
-/// wins; a bus with no handlers allows everything.
+/// 按注册顺序询问，第一个 [`Verdict::Deny`] 生效；没有任何 handler 的总线
+/// 放行一切。
 #[derive(Default)]
 pub struct EventBus {
     handlers: Vec<Arc<dyn ToolCallHandler>>,
 }
 
 impl EventBus {
-    /// An empty bus; every call is allowed.
+    /// 空总线：放行所有调用。
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Add one handler to the end of the list.
+    /// 在列表末尾追加一个 handler，返回自身以便链式构建。
     pub fn with_tool_call(mut self, handler: Arc<dyn ToolCallHandler>) -> Self {
         self.add_tool_call(handler);
         self
     }
 
-    /// Add one handler to the end of the list.
+    /// 在列表末尾追加一个 handler。
     pub fn add_tool_call(&mut self, handler: Arc<dyn ToolCallHandler>) {
         self.handlers.push(handler);
     }
 
-    /// Number of registered handlers.
+    /// 已注册的 handler 数量。
     pub fn len(&self) -> usize {
         self.handlers.len()
     }
 
-    /// True when no handler is registered.
+    /// 没有注册任何 handler 时为真。
     pub fn is_empty(&self) -> bool {
         self.handlers.is_empty()
     }
 
-    /// Ask the handlers in order and return the first denial, if any.
+    /// 按顺序询问 handler，返回第一个否决（若有）。
     pub fn veto(&self, event: &ToolCallEvent<'_>) -> Option<Denial> {
         self.handlers
             .iter()
@@ -99,7 +97,7 @@ impl EventBus {
             })
     }
 
-    /// Decide one call: the first denial becomes the verdict, otherwise allow.
+    /// 对一次调用给出最终决定：有否决就转成 `Deny`，否则 `Allow`。
     pub fn tool_call(&self, event: &ToolCallEvent<'_>) -> Verdict {
         match self.veto(event) {
             Some(denial) => Verdict::Deny {
@@ -148,6 +146,7 @@ mod tests {
         }
     }
 
+    /// 空总线放行一切，`veto` 返回 `None`。
     #[test]
     fn an_empty_bus_allows_everything() {
         let bus = EventBus::new();
@@ -162,6 +161,7 @@ mod tests {
         assert_eq!(bus.veto(&event), None);
     }
 
+    /// 第一个否决生效，后面的 handler 根本不会被询问。
     #[test]
     fn the_first_denial_wins_and_later_handlers_are_not_asked() {
         let call = CallId::new();
@@ -192,6 +192,7 @@ mod tests {
         assert_eq!(later.calls.load(Ordering::SeqCst), 0);
     }
 
+    /// handler 能拿到这次调用的工具名、call id 与原始参数。
     #[test]
     fn handlers_see_the_call_they_are_asked_about() {
         struct Seen {

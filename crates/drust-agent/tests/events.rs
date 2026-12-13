@@ -1,9 +1,8 @@
-//! What the loop does when the event bus vetoes a tool call.
+//! 事件总线否决工具调用时，循环会怎么做。
 //!
-//! A veto happens after the approval gate and before execution. The call is
-//! never handed to the executor, it is answered with a failed `tool.result`
-//! (`denied by hook: <reason>`), and one step-scoped `hook.denied` event records
-//! which hook refused it and why.
+//! 否决发生在审批门禁之后、执行之前。调用绝不交给执行器，而是用一条失败的
+//! `tool.result`（`denied by hook: <reason>`）回答，并记录一条 step 级的
+//! `hook.denied` 事件，写明是哪个 hook 拒绝、为什么。
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -88,7 +87,7 @@ fn done_reply() -> ModelReply {
     reply("done", vec![], FinishReason::Stop)
 }
 
-/// A tool that writes a file, so a veto is visible on disk too.
+/// 会写文件的工具，这样否决在磁盘上也看得见。
 struct WriteFile {
     executed: Arc<AtomicUsize>,
     path: PathBuf,
@@ -125,7 +124,7 @@ impl Tool for WriteFile {
     }
 }
 
-/// A harmless tool used to prove a selective veto does not withhold siblings.
+/// 无害工具，用来证明选择性否决不会连坐兄弟调用。
 struct Echo {
     executed: Arc<AtomicUsize>,
 }
@@ -156,7 +155,7 @@ impl Tool for Echo {
     }
 }
 
-/// An allowing bus that remembers what it was asked.
+/// 放行一切、但记住被问过什么的总线。
 struct AllowRecorder {
     seen: Mutex<Vec<(String, String, String)>>,
 }
@@ -184,7 +183,7 @@ impl ToolCallHandler for AllowRecorder {
     }
 }
 
-/// A bus that vetoes every call with a fixed reason.
+/// 用固定原因否决所有调用的总线。
 struct DenyAllCalls {
     reason: String,
 }
@@ -209,7 +208,7 @@ impl ToolCallHandler for DenyAllCalls {
     }
 }
 
-/// A bus that only vetoes `write_file` and lets everything else through.
+/// 只否决 `write_file`、其余放行的总线。
 struct DenyWrites;
 
 impl ToolCallHandler for DenyWrites {
@@ -228,7 +227,7 @@ impl ToolCallHandler for DenyWrites {
     }
 }
 
-/// Records every finished tool call so a denied call can be shown not to succeed.
+/// 记录每次结束的工具调用，好证明被否决的调用并没有成功。
 #[derive(Default)]
 struct FinishedRecorder {
     finished: Mutex<Vec<(String, bool, String)>>,
@@ -320,6 +319,7 @@ fn write_registry(executed: Arc<AtomicUsize>, path: PathBuf) -> Registry {
     tools
 }
 
+/// 放行总线不改变事件序列，且它恰好看到每次调用一次。
 #[tokio::test]
 async fn a_bus_that_allows_keeps_the_run_identical() {
     let plain_dir = tempfile::tempdir().expect("tempdir");
@@ -372,6 +372,7 @@ async fn a_bus_that_allows_keeps_the_run_identical() {
     assert_eq!(seen[0].2, announced[0].arguments);
 }
 
+/// 被否决的调用不执行、无副作用，但有配对的失败结果与 hook.denied 审计事件。
 #[tokio::test]
 async fn a_vetoed_call_is_answered_and_never_runs() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -418,7 +419,7 @@ async fn a_vetoed_call_is_answered_and_never_runs() {
     assert_eq!(denied[0].reason, "policy says no");
     assert_eq!(denied[0].call, results[0].call_id);
 
-    // The audit event trails its paired result rather than replacing it.
+    // 审计事件跟在配对结果之后，而不是替代它。
     let result_at = position_of(&loaded.events, |kind| {
         matches!(kind, EventKind::ToolResult(_))
     });
@@ -427,17 +428,17 @@ async fn a_vetoed_call_is_answered_and_never_runs() {
     });
     assert_eq!(denied_at, result_at + 1);
 
-    // A denied call is not a success: the observer sees a failed outcome.
+    // 被否决的调用不算成功：观察者看到的是失败结果。
     let finished = recorder.finished.lock().unwrap();
     assert_eq!(finished.len(), 1);
     assert_eq!(finished[0].0, "write_file");
     assert!(finished[0].1, "the finished outcome must be an error");
     assert_eq!(finished[0].2, "denied by hook: policy says no");
 
-    // Folding gives the model the denial and adds no message of its own.
+    // 折叠把否决交给模型，自己不再额外造消息。
     let view = fold(&loaded.header, &loaded.events);
     assert!(view.issues.is_empty(), "issues: {:?}", view.issues);
-    // user, the assistant call, its paired result, the assistant's final text.
+    // 用户消息、assistant 的调用、配对结果、assistant 的最终文本。
     assert_eq!(view.messages.len(), 4);
     let last = &view.messages[2];
     assert_eq!(last.id, results[0].message.id);
@@ -449,6 +450,7 @@ async fn a_vetoed_call_is_answered_and_never_runs() {
     assert_eq!(last.text(), "denied by hook: policy says no");
 }
 
+/// 空原因仍是否决，提示文本退化为 `denied by hook`。
 #[tokio::test]
 async fn an_empty_reason_is_still_a_denial() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -484,6 +486,7 @@ async fn an_empty_reason_is_still_a_denial() {
     assert_eq!(denied[0].reason, "");
 }
 
+/// 事件顺序是 requested → decided → hook.denied：否决确实发生在审批之后。
 #[tokio::test]
 async fn a_veto_happens_after_approval() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -529,6 +532,7 @@ async fn a_veto_happens_after_approval() {
     assert_eq!(results[0].error_code.as_deref(), Some("hook_denied"));
 }
 
+/// 选择性命中只扣下自己那次调用，兄弟调用照常执行。
 #[tokio::test]
 async fn a_selective_veto_only_withholds_its_own_call() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -591,6 +595,7 @@ async fn a_selective_veto_only_withholds_its_own_call() {
     assert_eq!(view.messages.len(), 5);
 }
 
+/// EventBus 满足 Send + Sync，可以跨任务共享。
 #[test]
 fn a_bus_is_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}

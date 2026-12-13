@@ -1,20 +1,16 @@
-//! Provider-neutral model interface.
+//! 与 provider 无关的模型接口。
 //!
-//! This crate owns the values that cross the model boundary: a
-//! [`ModelRequest`] going out, a [`ModelReply`] coming back, and
-//! [`LlmEvent`] deltas streamed while the reply is still being assembled. It
-//! knows nothing about HTTP or any specific vendor; transport implementations
-//! live in sibling crates such as `drust-llm-openai`.
+//! 本 crate 拥有所有跨模型边界的值：发出的 [`ModelRequest`]、返回的
+//! [`ModelReply`]，以及回复组装期间流式推送的 [`LlmEvent`] 增量。它不了解
+//! HTTP，也不了解任何具体厂商；传输实现放在同级 crate（如 `drust-llm-openai`）。
 //!
-//! The contract is deliberately small. A provider either returns the fully
-//! assembled reply once the stream ends, or fails with an [`LlmError`]. If the
-//! event receiver is dropped the provider must stop consuming the upstream
-//! response and report [`LlmError::Cancelled`].
+//! 契约刻意保持很小：provider 要么在流结束后返回完整回复，要么以 [`LlmError`]
+//! 失败。若事件接收端被 drop，provider 必须停止消费上游响应并返回
+//! [`LlmError::Cancelled`]。
 //!
-//! Provider selection is configuration, not code: a [`ProviderSpec`] names the
-//! registry kind, model, endpoint and credential, and a
-//! [`ProviderRegistry`] maps that kind to a [`ProviderFactory`] that builds the
-//! transport.
+//! provider 的选择是配置而不是代码：[`ProviderSpec`] 给出注册表 kind、模型、
+//! 端点与凭据，[`ProviderRegistry`] 把 kind 映射到负责构建传输层的
+//! [`ProviderFactory`]。
 
 pub mod error;
 pub mod provider;

@@ -1,13 +1,13 @@
-//! DeepSeek provider.
+//! DeepSeek provider。
 //!
-//! DeepSeek speaks the OpenAI chat-completions protocol, so this crate is a thin
-//! adapter: it reuses the transport in drust-llm-openai and only adds the
-//! deepseek registry kind, its default endpoint, and the credential lookup.
-//! Switching from another OpenAI-compatible vendor to DeepSeek therefore changes
-//! configuration, not code.
+//! DeepSeek 说 OpenAI chat-completions 协议，因此本 crate 只是一个薄适配层：复用
+//! `drust-llm-openai` 的传输，只补上 deepseek 的注册类型、默认端点和凭据查找。
+//! 从其他 OpenAI 兼容厂商切到 DeepSeek 只改配置，不改代码。
 
 pub mod factory;
 pub mod provider;
 
+/// 注册表工厂。
 pub use factory::DeepSeekFactory;
+/// 以 deepseek 名字上报的 provider。
 pub use provider::DeepSeekProvider;

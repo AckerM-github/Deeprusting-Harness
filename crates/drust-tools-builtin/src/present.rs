@@ -1,20 +1,23 @@
-//! `present`: hand finished files to the user.
+//! `present`：把做好的文件交给用户。
 //!
-//! The tool never touches the filesystem. A path only has to be a non-empty
-//! string; whether it exists is for the user (or a later read) to judge. The
-//! list travels to the session log as a `deliverable.presented` effect.
+//! 工具完全不碰文件系统：path 只需是非空字符串，文件是否真实存在交给用户
+//! （或后续读取）判断。文件清单以 `deliverable.presented` 副作用进入会话日志。
+//! 关键不变量：单次最多 MAX_FILES 个文件；省略 description 时不写该键。
 
 use serde_json::{json, Map, Value};
 
 use drust_tools::{Result, Tool, ToolContext, ToolError, ToolOutcome};
 
-/// Most files one call may present.
+/// 单次调用最多能交付的文件数；与 schema 的 `maxItems` 保持一致。
 const MAX_FILES: usize = 8;
 
+// 统一的参数错误构造：保持文案一致。
 fn invalid(message: impl Into<String>) -> ToolError {
     ToolError::InvalidArgs(message.into())
 }
 
+// 把 files 参数规整成只含 path/description 的对象数组；
+// description 缺省时不留空字符串，事件 schema 会拒绝多余键。
 fn parse_files(args: &Value) -> Result<Vec<Value>> {
     let items = args
         .get("files")
@@ -59,7 +62,11 @@ fn parse_files(args: &Value) -> Result<Vec<Value>> {
     Ok(files)
 }
 
-/// Hand files to the user as deliverables.
+/// 把文件作为交付物交给用户的工具。
+///
+/// # Errors
+/// files 缺省、不是数组、超过上限、条目形状不对或 path 为空时返回
+/// `ToolError::InvalidArgs`；工具本身不产生 IO 错误。
 pub struct Present;
 
 #[async_trait::async_trait]
@@ -111,17 +118,20 @@ impl Tool for Present {
     }
 }
 
+// 测试覆盖交付副作用、8 个文件的上限、空路径校验与 schema 断言。
 #[cfg(test)]
 mod tests {
     use super::*;
     use drust_tools::{Registry, ToolEffect};
 
+    // 通过完整注册表调用，顺带验证工具名与注册路径。
     fn registry() -> Registry {
         let mut registry = Registry::new();
         crate::register_builtin(&mut registry).unwrap();
         registry
     }
 
+    // 正常交付：回执计数正确，副作用里带完整清单。
     #[tokio::test]
     async fn presents_files_and_a_deliverable_effect() {
         let dir = tempfile::tempdir().unwrap();
@@ -149,11 +159,12 @@ mod tests {
                 ]})
             )]
         );
-        // An omitted description must stay absent (the event schema has
-        // deny_unknown_fields and treats the key as optional).
+        // 省略的 description 必须保持不存在：事件 schema 用 deny_unknown_fields，
+        // 只把 description 当作可选字段。
         assert!(out.effects[0].data["files"][1].get("description").is_none());
     }
 
+    // 上限本身可接受：8 个文件正好通过。
     #[tokio::test]
     async fn accepts_eight_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -172,6 +183,7 @@ mod tests {
         assert_eq!(out.content, "已交付 8 个文件");
     }
 
+    // 超过上限 1 个即拒绝。
     #[tokio::test]
     async fn rejects_more_than_eight_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -188,6 +200,7 @@ mod tests {
         assert!(matches!(out, Err(ToolError::InvalidArgs(_))));
     }
 
+    // 空串与纯空白路径都算无效，不能交付“看不见的文件”。
     #[tokio::test]
     async fn rejects_an_empty_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -206,6 +219,7 @@ mod tests {
         }
     }
 
+    // schema 的 maxItems 与 required 必须与常量一致。
     #[test]
     fn schema_caps_the_file_list() {
         let schema = Present.schema();

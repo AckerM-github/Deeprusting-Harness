@@ -1,14 +1,9 @@
-//! Replay recorded model replies from a fixture file, without any network.
+//! 从夹具文件回放录制的模型回复，完全不联网。
 //!
-//! A fixture is JSONL: one JSON object per model call, in the exact order the
-//! agent will ask for them. Each line looks like this:
-//!
-//! {"request_hash":"<sha256>","text":"hello","reasoning":"","tool_calls":[],"finish_reason":"stop","usage":{"input_tokens":12,"output_tokens":3}}
-//!
-//! Lines whose request_hash is null or absent are replayed purely by position;
-//! when it is present and non-empty it is checked against request_digest of the
-//! incoming request, which catches a fixture that drifts away from the prompt or
-//! transcript it was recorded against.
+//! 夹具是 JSONL：一次模型调用一行 JSON 对象，顺序与 agent 的请求顺序完全一致。每行含
+//! `request_hash`/`text`/`reasoning`/`tool_calls`/`finish_reason`/`usage` 字段。
+//! 若某行的 `request_hash` 为 null 或缺失，就纯按位置回放；若存在且非空，则与
+//! `request_digest` 计算出的请求指纹比对，可发现夹具已经偏离它录制时的 prompt 或对话。
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -24,39 +19,39 @@ use drust_session::FinishReason;
 
 use crate::error::EvalError;
 
-/// Model id the evaluation harness sends to the agent loop.
+/// 评测 harness 发给 agent loop 的模型 id。
 pub const REPLAY_MODEL: &str = "eval-replay";
 
-/// One tool call inside a recorded reply.
+/// 录制回复中的一次工具调用。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordedToolCall {
-    /// Tool-call id echoed back into the model-facing transcript.
+    /// 回显进模型可见对话的工具调用 id。
     pub id: String,
-    /// Tool name to invoke.
+    /// 要调用的工具名。
     pub name: String,
-    /// Raw JSON arguments as the tool receives them.
+    /// 工具收到的原始 JSON 参数串。
     pub arguments: String,
 }
 
-/// One recorded model call: the payload half of a fixture line.
+/// 一次录制的模型调用：夹具行的载荷部分。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recording {
-    /// Optional sha256 of the request this recording answers.
+    /// 可选：本录制所回答请求的 sha256。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_hash: Option<String>,
-    /// Assistant text.
+    /// 助手文本。
     #[serde(default)]
     pub text: String,
-    /// Assistant reasoning, when the model exposed it.
+    /// 助手推理文本（模型暴露时才有）。
     #[serde(default)]
     pub reasoning: String,
-    /// Tool calls the model asked for.
+    /// 模型请求的工具调用。
     #[serde(default)]
     pub tool_calls: Vec<RecordedToolCall>,
-    /// Finish reason as a snake_case string ("stop", "tool_calls", ...).
+    /// 结束原因，snake_case 字符串（"stop"、"tool_calls" 等）。
     #[serde(default = "default_finish_reason")]
     pub finish_reason: String,
-    /// Token accounting, when recorded.
+    /// token 账目（录制时才有）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
 }
@@ -75,7 +70,7 @@ impl Default for Recording {
 }
 
 impl Recording {
-    /// Record a reply the provider just produced, ready to be serialized.
+    /// 把 provider 刚产出的回复录下来，可直接序列化。
     pub fn from_reply(reply: ModelReply) -> Self {
         Self {
             request_hash: None,
@@ -95,9 +90,11 @@ impl Recording {
         }
     }
 
-    /// Turn the recording back into a provider reply.
+    /// 把录制还原成 provider 回复。
     ///
-    /// Fails when finish_reason is not one of the known snake_case values.
+    /// # Errors
+    ///
+    /// `finish_reason` 不是已知的 snake_case 值时返回错误字符串。
     pub fn to_reply(&self) -> Result<ModelReply, String> {
         Ok(ModelReply {
             text: self.text.clone(),
@@ -117,10 +114,12 @@ impl Recording {
     }
 }
 
+// 缺省结束原因是 stop，与多数 provider 的正常收尾一致。
 fn default_finish_reason() -> String {
     "stop".to_string()
 }
 
+// 只接受日志里会出现的 snake_case 值，未知值报错以便夹具维护者发现写错。
 fn parse_finish_reason(value: &str) -> Result<FinishReason, String> {
     match value {
         "stop" => Ok(FinishReason::Stop),
@@ -146,12 +145,10 @@ fn finish_reason_name(reason: FinishReason) -> &'static str {
     }
 }
 
-/// sha256 fingerprint of everything in a request that should influence the
-/// reply.
+/// 对请求中所有应当影响回复的内容求 sha256 指纹。
 ///
-/// Deliberately excludes message ids, timestamps, and tool-call ids: a replay
-/// transcript is reconstructed with fresh identifiers, so including them would
-/// make every recorded hash useless. Role names and message order are included.
+/// 刻意排除消息 id、时间戳和工具调用 id：回放对话会用新 id 重建，纳入它们会让每个
+/// 录制哈希失效。角色名与消息顺序纳入计算。
 pub fn request_digest(request: &ModelRequest) -> String {
     let mut hasher = Sha256::new();
     feed(&mut hasher, request.model.as_bytes());
@@ -217,22 +214,22 @@ pub fn request_digest(request: &ModelRequest) -> String {
     hex::encode(hasher.finalize())
 }
 
+// 长度前缀避免“ab|c”与“a|bc”这类拼接歧义。
 fn feed(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update((bytes.len() as u64).to_le_bytes());
     hasher.update(bytes);
 }
 
+// 接收端被丢弃等价于运行时取消，统一映射成 LlmError::Cancelled。
 async fn send_event(tx: &mpsc::Sender<LlmEvent>, event: LlmEvent) -> Result<(), LlmError> {
     tx.send(event).await.map_err(|_| LlmError::Cancelled)
 }
 
-/// An LlmProvider that answers from a recorded fixture instead of the network.
+/// 从录制夹具而不是网络作答的 `LlmProvider`。
 ///
-/// Calls are served strictly in fixture order. Every request consumes one
-/// recording; asking for more calls than the fixture holds returns
-/// LlmError::Protocol rather than pretending the model went quiet. When the
-/// next recording carries a request_hash it must match request_digest of the
-/// request, otherwise the provider refuses with LlmError::Protocol.
+/// 严格按夹具顺序作答。每个请求消费一条录制；请求次数超过夹具条数时返回
+/// `LlmError::Protocol`，而不是假装模型沉默。若下一条录制带 `request_hash`，它必须与
+/// 请求的 `request_digest` 一致，否则 provider 以 `LlmError::Protocol` 拒绝。
 #[derive(Debug)]
 pub struct ReplayProvider {
     name: String,
@@ -241,7 +238,7 @@ pub struct ReplayProvider {
 }
 
 impl ReplayProvider {
-    /// Build a provider from already-parsed recordings.
+    /// 从已解析的录制构造 provider。
     pub fn from_recordings(recordings: Vec<Recording>) -> Self {
         Self {
             name: "replay".to_string(),
@@ -250,21 +247,24 @@ impl ReplayProvider {
         }
     }
 
-    /// Load a provider from a JSONL fixture file.
+    /// 从 JSONL 夹具文件加载 provider。
     ///
-    /// Blank lines are ignored. Any other unparsable line is reported with its
-    /// 1-based line number.
+    /// # Errors
+    ///
+    /// 文件读不出来或某行解析失败时返回 [`EvalError`]；空行被忽略，其他无法解析的行
+    /// 带上 1-based 行号报错。
     pub fn from_jsonl(path: impl AsRef<Path>) -> Result<Self, EvalError> {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path)?;
         Self::parse_jsonl(path, &text)
     }
 
-    /// Load a provider from an in-memory JSONL fixture.
+    /// 从内存中的 JSONL 夹具加载 provider。
     pub fn from_jsonl_str(text: &str) -> Result<Self, EvalError> {
         Self::parse_jsonl(Path::new("<memory>"), text)
     }
 
+    // 逐行解析；空白行跳过，其余行解析失败时带上文件名与行号。
     fn parse_jsonl(path: &Path, text: &str) -> Result<Self, EvalError> {
         let mut recordings = Vec::new();
         for (index, raw_line) in text.lines().enumerate() {
@@ -283,28 +283,28 @@ impl ReplayProvider {
         Ok(Self::from_recordings(recordings))
     }
 
-    /// Override the provider name reported to the agent loop.
+    /// 覆盖报告给 agent loop 的 provider 名字。
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
         self
     }
 
-    /// The fixture the provider replays.
+    /// provider 回放所用的夹具。
     pub fn recordings(&self) -> &[Recording] {
         &self.recordings
     }
 
-    /// How many recordings have already been consumed.
+    /// 已经被消费掉的录制条数。
     pub fn consumed(&self) -> usize {
         self.cursor.lock().map_or(0, |cursor| *cursor)
     }
 
-    /// How many recordings are still available.
+    /// 仍然可用的录制条数。
     pub fn remaining(&self) -> usize {
         self.recordings.len().saturating_sub(self.consumed())
     }
 
-    /// Rewind to the first recording so the same fixture can serve another run.
+    /// 回到第一条录制，让同一夹具可以再服务一次运行。
     pub fn reset(&self) {
         if let Ok(mut cursor) = self.cursor.lock() {
             *cursor = 0;
@@ -415,6 +415,7 @@ mod tests {
         events
     }
 
+    // 按顺序回放：文本、推理、工具调用、usage 与 Done 事件齐全，超出夹具则报错。
     #[tokio::test]
     async fn jsonl_fixture_replays_calls_in_order() {
         let jsonl = r#"{"text":"first","finish_reason":"stop","usage":{"input_tokens":3,"output_tokens":2}}
@@ -478,6 +479,7 @@ mod tests {
         }
     }
 
+    // request_hash 存在时必须与当前请求指纹一致，否则拒绝回放。
     #[tokio::test]
     async fn recorded_request_hash_is_checked_when_present() {
         let prompt_request = request("hello");
@@ -508,6 +510,7 @@ mod tests {
         }
     }
 
+    // 指纹忽略 id/时间戳/工具调用 id，但受文本、温度等影响。
     #[test]
     fn request_digest_ignores_ids_and_timestamps() {
         let first = request("hello");
@@ -533,6 +536,7 @@ mod tests {
         assert_ne!(request_digest(&first), request_digest(&with_temperature));
     }
 
+    // 坏行报 1-based 行号。
     #[test]
     fn malformed_fixture_line_reports_its_number() {
         match ReplayProvider::from_jsonl_str("{\"text\":\"ok\"}\nnot json\n") {
@@ -545,6 +549,7 @@ mod tests {
         }
     }
 
+    // ModelReply 与 Recording 之间的往返不丢字段。
     #[test]
     fn recording_round_trips_a_model_reply() {
         let reply = ModelReply {
@@ -570,6 +575,7 @@ mod tests {
         assert!(restored.usage.is_some());
     }
 
+    // 未知结束原因被拒绝，而不是默默当成 stop。
     #[test]
     fn unknown_finish_reason_is_rejected() {
         let recording = Recording {

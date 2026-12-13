@@ -1,23 +1,22 @@
-//! Optional automatic session naming.
+//! 可选的会话自动命名。
 //!
-//! After a new run has already written its terminal events, the loop can ask
-//! the model for one short title and append a `session.title` event. The step
-//! is best effort by construction: any failure only skips the event, so naming
-//! a session can never fail or alter the turn that triggered it.
+//! 新 run 已经写完终态事件之后，循环可以再向模型要一个短标题、追加一条
+//! `session.title` 事件。这一步从设计上就是 best-effort：任何失败只跳过事件，
+//! 给会话起名既不会让 run 失败，也不会改动触发它的那个 turn。
 
-/// Limits and sampling options for the one model call that names a session.
+/// 给会话命名的那一次模型调用的限制与采样选项。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TitlePolicy {
-    /// Maximum number of characters kept in the final title.
+    /// 最终标题保留的最大字符数。
     pub max_chars: usize,
-    /// Maximum number of characters of the first user message sent as input.
+    /// 作为输入发送的首条用户消息最多截取多少字符。
     pub max_input_chars: usize,
-    /// Completion token cap for the titling call.
+    /// 起标题调用的 completion token 上限。
     pub max_tokens: u32,
 }
 
 impl Default for TitlePolicy {
-    /// Defaults: 30-character titles, 2000 input characters, 64 output tokens.
+    /// 默认值：标题 30 字符、输入 2000 字符、输出 64 token。
     fn default() -> Self {
         Self {
             max_chars: 30,
@@ -27,7 +26,7 @@ impl Default for TitlePolicy {
     }
 }
 
-/// Pairs of opening and closing marks stripped from a title.
+/// 从标题里剥掉的开闭标点对。
 const PAIRED_MARKS: [(&str, &str); 7] = [
     ("\"", "\""),
     ("'", "'"),
@@ -38,13 +37,11 @@ const PAIRED_MARKS: [(&str, &str); 7] = [
     ("《", "》"),
 ];
 
-/// Turn raw model output into one clean title.
+/// 把模型的原始输出清洗成一个标题。
 ///
-/// Only the first line is considered. Surrounding whitespace and paired
-/// quotes or backticks are stripped, internal whitespace runs collapse to a
-/// single space, and a trailing full stop or exclamation mark is dropped. The
-/// result is truncated by characters, not bytes, to `max_chars`; a truncation
-/// ends in an ellipsis. Returns `None` when nothing usable is left.
+/// 只考虑第一行。先剥掉首尾空白与成对的引号/反引号，内部连续空白压成一个
+/// 空格，再去掉结尾的句号或感叹号。结果按字符（不是字节）截到 `max_chars`，
+/// 截断时以省略号结尾。没有可用内容时返回 `None`。
 pub fn normalize_title(raw: &str, max_chars: usize) -> Option<String> {
     if max_chars == 0 {
         return None;
@@ -66,7 +63,7 @@ pub fn normalize_title(raw: &str, max_chars: usize) -> Option<String> {
     Some(truncated)
 }
 
-/// Strip surrounding whitespace and any number of paired marks.
+/// 剥掉首尾空白以及任意层成对标记。
 fn strip_paired_marks(raw: &str) -> String {
     let mut text = raw.trim();
     loop {
@@ -86,7 +83,7 @@ fn strip_paired_marks(raw: &str) -> String {
     }
 }
 
-/// Collapse every run of whitespace into one space, without edges.
+/// 把每一段连续空白压成一个空格，且首尾不留空格。
 fn collapse_whitespace(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut pending_space = false;
@@ -104,7 +101,7 @@ fn collapse_whitespace(raw: &str) -> String {
     out
 }
 
-/// Drop trailing full stops and exclamation marks, then any trailing space.
+/// 去掉结尾的句号与感叹号，再清掉尾随空格。
 fn strip_trailing_punctuation(raw: &str) -> String {
     raw.trim_end_matches(['.', '。', '!', '！'])
         .trim_end()
@@ -115,6 +112,7 @@ fn strip_trailing_punctuation(raw: &str) -> String {
 mod tests {
     use super::*;
 
+    /// 普通句子原样保留，连续空白与换行只留第一行。
     #[test]
     fn a_plain_sentence_is_kept() {
         assert_eq!(
@@ -127,6 +125,7 @@ mod tests {
         );
     }
 
+    /// 成对引号与反引号被剥掉，未登记的点对保持原样。
     #[test]
     fn paired_quotes_and_backticks_are_stripped() {
         assert_eq!(
@@ -147,6 +146,7 @@ mod tests {
         );
     }
 
+    /// 结尾句号/感叹号去掉，问号保留。
     #[test]
     fn trailing_punctuation_is_dropped() {
         assert_eq!(normalize_title("Done!", 30).as_deref(), Some("Done"));
@@ -154,6 +154,7 @@ mod tests {
         assert_eq!(normalize_title("Ready?", 30).as_deref(), Some("Ready?"));
     }
 
+    /// 超长标题按字符截断并以省略号结尾。
     #[test]
     fn long_titles_are_truncated_by_characters() {
         let title = normalize_title("修复构建流水线并补充集成测试", 6).expect("a title");
@@ -161,6 +162,7 @@ mod tests {
         assert_eq!(title, "修复构建流…");
     }
 
+    /// 空输入、纯空白、空引号与零上限都得不到标题。
     #[test]
     fn blank_input_has_no_title() {
         assert_eq!(normalize_title("", 30), None);
@@ -169,6 +171,7 @@ mod tests {
         assert_eq!(normalize_title("anything", 0), None);
     }
 
+    /// 只用第一行；首行为空时没有标题。
     #[test]
     fn only_the_first_line_is_used() {
         assert_eq!(

@@ -1,14 +1,22 @@
+/** agent 提问弹窗：模型通过 bridge 的 questionAsked 事件向用户要一个答案。
+ * 交互约束：选项点一下就提交；允许自由输入时 Enter 提交、Shift+Enter 换行；
+ * Esc / 背景点击 / 关闭按钮都按“跳过”处理，不会伪造一个答案回给 Rust。
+ * 同一时刻只展示一个问题（App 侧 questionRef 单问题覆盖）。
+ */
 import { useEffect, useRef, useState } from "react";
 import type { QuestionAsked } from "../types";
 
+/** 提问弹窗入参；request 为 null 时关闭。 */
 export interface QuestionDialogProps {
+  /** 当前问题（标题、选项、是否允许自定义输入）。 */
   request: QuestionAsked | null;
+  /** 提交回答；会 trim，空串不提交。 */
   onSubmit(answer: string): void;
+  /** 跳过/关闭：给 Rust 回“未回答”，让 agent 自己决定下一步。 */
   onDismiss(): void;
 }
 
-/* agent 的提问：选项点一下就提交，允许自由输入时 Enter 提交、Shift+Enter 换行。
- * Esc / 背景点击 / 关闭按钮都按「跳过」处理，不会伪造一个答案。 */
+/** 提问弹窗；本地只保存自由输入草稿，选项直接回抛。 */
 export function QuestionDialog({ request, onSubmit, onDismiss }: QuestionDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -33,6 +41,7 @@ export function QuestionDialog({ request, onSubmit, onDismiss }: QuestionDialogP
   const trimmed = text.trim();
   const canSubmit = trimmed.length > 0;
 
+  /* 选项和自由输入走同一条提交路径，顺序与行为一致。 */
   const submit = () => {
     if (!canSubmit) return;
     onSubmit(trimmed);

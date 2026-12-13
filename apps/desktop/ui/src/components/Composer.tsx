@@ -1,22 +1,35 @@
+/** 底部输入区：文本域 + token 估算 + 停止/发送按钮，只负责展示与把事件回抛给 App。
+ * 高度自增在这里（useLayoutEffect 直接写 style.height），输入状态始终由 App 持有。
+ */
 import { useLayoutEffect } from "react";
 import type { KeyboardEvent, RefObject } from "react";
 
+/** 输入区入参；value/onChange 受控，发送与按键语义由 App 决定。 */
 export interface ComposerProps {
+  /** 当前草稿文本。 */
   value: string;
+  /** 草稿变化回调（每次按键都触发）。 */
   onChange(value: string): void;
+  /** 点击发送/回车时的回调；是否允许发送由 App 判断。 */
   onSend(): void;
+  /** 中止本轮的回调；仅 running 时按钮可见。 */
   onStop(): void;
+  /** 本轮是否在跑：决定停止按钮显隐。 */
   running: boolean;
+  /** 右上角 token 估算文案（App 用 estimateTokens 计算后传入）。 */
   tokenLabel: string;
+  /** 指向 textarea，App 需要在切会话/发送后聚焦或清空。 */
   inputRef: RefObject<HTMLTextAreaElement | null>;
+  /** 键盘语义（Enter 发送、Shift+Enter 换行、Esc 中止）由 App 统一处理。 */
   onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>): void;
 }
 
-/* 输入区：只有 .composer 本身，任务面板和错误条是独立组件。 */
+/** 输入区；任务面板和错误条是独立组件，不在这里渲染。 */
 export function Composer(props: ComposerProps) {
   const { value, onChange, onSend, onStop, running, tokenLabel, inputRef, onKeyDown } = props;
 
-  /* 旧 autoGrow()：先归零再按 scrollHeight 夹到 36-336px，高度是动态数值。 */
+  /* 旧 autoGrow()：先归零再按 scrollHeight 夹到 36-336px，高度是动态数值。
+   * 必须先设 auto，否则 scrollHeight 受上一次高度影响，删行后输入框不会回缩。 */
   useLayoutEffect(() => {
     const input = inputRef.current;
     if (!input) return;

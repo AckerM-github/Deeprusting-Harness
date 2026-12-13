@@ -1,4 +1,9 @@
-//! Everything a headless run needs that is not a prompt.
+//! headless 一次运行所需的全部配置：除了提示词以外的输入。
+//!
+//! 这里只保存声明，不执行任何动作；`HeadlessConfig::runtime_config` 把它翻译成
+//! drust-runtime 的 [`RuntimeConfig`]，真正创建会话、工具、沙箱、遥测的动作全在
+//! runtime 装配阶段。headless 与 runtime 的依赖方向是单向的，本文件不反向引用
+//! runtime 的私有类型。
 
 use std::path::{Path, PathBuf};
 
@@ -12,61 +17,58 @@ use drust_runtime::ProviderSpec;
 
 use crate::error::{HeadlessError, Result};
 
-/// How a tool call that declares `requires_approval` is treated.
+/// 声明了 `requires_approval` 的工具调用怎么处理。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ApprovalMode {
-    /// Run the tool without asking.
+    /// 直接执行，不询问。
     #[default]
     Allow,
-    /// Refuse the call and record a failed tool result.
+    /// 拒绝调用，并记一条失败的 tool result（配对不变量不能破）。
     Deny,
-    /// Ask the embedder's approver. Without one the call is refused, so a
-    /// missing UI fails closed instead of running the command silently.
+    /// 询问 embedder 提供的 approver；没有 approver 时按拒绝处理——缺 UI 必须
+    /// fail closed，绝不能静默执行命令。
     Ask,
 }
 
-/// How long an `Ask` approval waits for a human before it is treated as
-/// unavailable.
+/// `Ask` 等待人工答复的超时；超时按「无人可问」处理。
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Runtime configuration for one process.
+/// 一个进程的运行时配置；字段都是声明，装配时才落地。
 #[derive(Clone)]
 pub struct HeadlessConfig {
-    /// Root data directory.
+    /// 数据根目录；sessions / traces / usage 都在它下面。
     pub data_dir: PathBuf,
-    /// Provider registry kind, such as deepseek or anthropic.
+    /// provider 注册表里的 kind，例如 deepseek 或 anthropic。
     ///
-    /// This is the only field that selects a wire format; everything else in
-    /// the configuration is provider-neutral. See
-    /// drust_runtime::default_provider_registry for the registered kinds.
+    /// 这是唯一决定 wire 协议的字段，其余配置都与 provider 无关；已注册的 kind
+    /// 见 `drust_runtime::default_provider_registry`。
     pub provider: String,
-    /// Model id sent to the provider.
+    /// 发给 provider 的模型 id。
     pub model: String,
-    /// Endpoint override; each provider kind has its own default.
+    /// 覆盖 provider 的默认端点；每个 kind 有自己的默认值。
     pub base_url: Option<String>,
-    /// Bearer token.
+    /// Bearer token；只用于构造 provider，不写进日志或 trace。
     pub api_key: Option<String>,
-    /// System prompt.
+    /// 系统提示；`None` 时由 prompt 插件渲染默认人格。
     pub system: Option<String>,
-    /// Budget caps.
+    /// 预算上限。
     pub limits: BudgetLimits,
-    /// Output mode.
+    /// 输出模式（text / json / quiet）。
     pub mode: OutputMode,
-    /// Compaction policy; none keeps the loop default.
+    /// 压缩策略；`None` 沿用 loop 的默认行为。
     pub compaction: Option<CompactionPolicy>,
-    /// Whether a new session gets an automatic title.
+    /// 新会话是否自动起标题。
     ///
-    /// Enabling this adds one model call after the first run of each session:
-    /// it produces one short title and writes a `session.title` event. It is
-    /// off by default so ordinary CLI commands do not pay for a request.
+    /// 打开后每个会话的首轮结束会多一次模型调用：生成一句短标题并写一条
+    /// `session.title` 事件。默认关闭，免得普通 CLI 命令额外付一次请求钱。
     pub auto_title: bool,
-    /// How tools that want confirmation are treated.
+    /// 需要确认的工具如何处理。
     pub approval: ApprovalMode,
-    /// Whether the delegation tools are registered.
+    /// 是否注册委派（子 agent / team）工具。
     pub subagents: bool,
-    /// Whether delegation is asynchronous: `spawn_agent` / `wait_agent` /
-    /// `list_agents` / `send_message` / `interrupt_agent` instead of the
-    /// blocking `subagent` tool (needs `subagents`).
+    /// 委派是否走异步工具：`spawn_agent` / `wait_agent` / `list_agents` /
+    /// `send_message` / `interrupt_agent`，用来替代阻塞式 `subagent` 工具
+    /// （需要同时打开 `subagents`）。
     pub async_agents: bool,
     /// 每个新轮次以计划模式（只读）开始，直到模型调用 `exit_plan_mode`。
     pub plan_mode: bool,
@@ -76,22 +78,22 @@ pub struct HeadlessConfig {
     pub price_input: Option<f64>,
     /// 每百万输出 token 的美元单价；`None` 用内置价目表。
     pub price_output: Option<f64>,
-    /// Whether `<data_dir>/mcp.toml` is loaded and its servers connected.
+    /// 是否读取 `<data_dir>/mcp.toml` 并连接其中的 MCP server。
     pub mcp: bool,
-    /// Preset to assemble the tool set from; none uses the built-in registry.
+    /// 用哪个 preset 组装工具集；`None` 用内置注册表。
     pub preset: Option<String>,
-    /// Who answers `ApprovalMode::Ask`. `None` means nobody, which refuses.
+    /// 谁来回答 `ApprovalMode::Ask`；`None` 表示无人可问，即拒绝。
     pub approver: Option<Arc<dyn Approver>>,
-    /// Who answers `ask_user_question`. `None` means nobody, so the tool
-    /// fails closed with `question_unavailable`.
+    /// 谁来回答 `ask_user_question`；`None` 表示无人可问，工具以
+    /// `question_unavailable` fail closed。
     pub asker: Option<Arc<dyn drust_agent::QuestionAsker>>,
     /// Whether每一轮前后对工作区做一次 git 快照，并把改动写成
     /// `workspace.changed` 事件（非 git 目录自动跳过）。
     pub workspace_diff: bool,
-    /// OS-level confinement for every tool call.
+    /// 每次工具调用使用的 OS 级隔离。
     ///
-    /// `danger-full-access` (the default) runs exactly as before; the other
-    /// modes route commands through the platform sandbox and vet every path.
+    /// `danger-full-access`（默认）行为与过去完全一致；其它模式把命令交给平台
+    /// 沙箱执行，并逐条校验路径。
     pub sandbox: SandboxMode,
 }
 
@@ -125,8 +127,7 @@ impl std::fmt::Debug for HeadlessConfig {
 }
 
 impl HeadlessConfig {
-    /// Build a configuration from the environment, with defaults for a local
-    /// OpenAI-compatible server.
+    /// 从环境变量构造配置；默认值面向本机的 OpenAI 兼容 server。
     pub fn from_env() -> Result<Self> {
         Ok(Self {
             data_dir: crate::paths::data_dir()?,
@@ -155,22 +156,21 @@ impl HeadlessConfig {
         })
     }
 
-    /// Session directory for this configuration.
+    /// 本配置的会话目录。
     pub fn sessions_dir(&self) -> PathBuf {
         crate::paths::sessions_dir(&self.data_dir)
     }
 
-    /// Path a new or existing session log would live at.
+    /// 新会话或已有会话日志的落盘路径。
     pub fn session_path(&self, id: &drust_core::SessionId) -> PathBuf {
         self.sessions_dir().join(format!("{id}.jsonl"))
     }
 
-    /// Build the declarative provider selection for this configuration.
+    /// 为本配置构造声明式的 provider 选择。
     ///
-    /// The kind comes from --provider / DRUST_PROVIDER; the registry decides
-    /// which wire format that means. A local server usually has no key, so an
-    /// empty key becomes a placeholder only when a base URL was given
-    /// explicitly. Whether the kind is actually known is checked by check().
+    /// kind 来自 --provider / DRUST_PROVIDER，具体走哪种 wire 由注册表决定。本机
+    /// server 通常没有 key，所以只有显式给了 base URL 时，空 key 才替换成占位符；
+    /// kind 是否真的已注册由 `check` 负责校验。
     pub fn provider(&self) -> ProviderSpec {
         let mut spec = ProviderSpec::new(self.provider.trim(), self.model.clone());
         if let Some(url) = &self.base_url {
@@ -187,22 +187,22 @@ impl HeadlessConfig {
         spec
     }
 
-    /// The model used when the caller did not pick one.
+    /// 调用方未指定模型时使用的模型。
     pub fn default_model(&self) -> &str {
         &self.model
     }
 
-    /// Resolve the data directory, creating the session directory.
+    /// 解析数据目录并确保会话目录存在。
     pub fn prepare(&self) -> Result<PathBuf> {
         crate::paths::ensure_sessions_dir(&self.data_dir)
     }
 
-    /// Path to the data directory, for messages.
+    /// 数据目录路径，供提示信息展示。
     pub fn root(&self) -> &Path {
         &self.data_dir
     }
 
-    /// The approval policy this configuration asks for.
+    /// 本配置要求的审批策略。
     pub fn approval_policy(&self) -> drust_agent::ApprovalPolicy {
         match self.approval {
             ApprovalMode::Allow => drust_agent::ApprovalPolicy::Allow,
@@ -214,7 +214,7 @@ impl HeadlessConfig {
         }
     }
 
-    /// Who answers questions, when the embedder provides a UI for them.
+    /// 有 UI 时由 embedder 提供的问题回答通道。
     pub fn question_asker(&self) -> Option<Arc<dyn drust_agent::QuestionAsker>> {
         self.asker.clone()
     }
@@ -236,11 +236,10 @@ impl HeadlessConfig {
         )
     }
 
-    /// Same as [`Self::runtime_config`], with the session origin spelled out.
+    /// 与 [`Self::runtime_config`] 相同，但会话来源由调用方显式指定。
     ///
-    /// Scheduled turns open a fresh session whose header must say
-    /// `origin = schedule`, so the caller picks the origin instead of inheriting
-    /// the headless default.
+    /// 定时任务打开的会话 header 必须写 `origin = schedule`，所以来源不能继承
+    /// headless 的默认值。
     pub fn runtime_config_with_origin(
         &self,
         provider: ProviderSpec,
@@ -286,11 +285,10 @@ impl HeadlessConfig {
         }
     }
 
-    /// Reject a configuration with no reachable provider settings.
+    /// 拒绝没有可用 provider 配置的输入。
     ///
-    /// The kind is validated against the built-in registry here, before any
-    /// session file is created, so a typo like --provider openai fails fast
-    /// with the list of known kinds instead of after a partial turn.
+    /// 在任何会话文件创建之前先对内置注册表校验 kind：像 --provider openai 这种
+    /// 拼写错误会立刻失败并列出已知 kind，而不是跑到半轮才报错。
     pub fn check(&self) -> Result<()> {
         if self.base_url.is_none() && self.api_key.as_deref().unwrap_or("").is_empty() {
             return Err(HeadlessError::Provider(

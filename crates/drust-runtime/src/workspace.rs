@@ -1,9 +1,8 @@
-//! Turn-scoped workspace snapshots (B9).
+//! 轮级工作区快照：每轮开始前与结束后各取一次 `git status` / `git diff` 快照，
+//! 只有状态或增删行数变化的路径才合并成一条 `workspace.changed` 事件。
 //!
-//! The watcher takes a `git status` / `git diff` snapshot before a turn and
-//! again after it; only paths whose status or line counts changed become one
-//! `workspace.changed` event. A root that is not a git work tree (or a machine
-//! without git) degrades to no events at all, never to a failed turn.
+//! 根目录不是 git 工作树（或机器上没有 git）时退化为「不产生事件」，绝不会把
+//! 一轮变成失败。快照只由本模块推进，事件写入统一走 [`SessionWriter`]。
 
 use std::path::PathBuf;
 
@@ -12,21 +11,21 @@ use drust_session::{
 };
 use drust_workspace::{Snapshot, WorkspaceTracker};
 
-/// Records what the next turn changes in the working tree.
+/// 记录下一轮在工作树里改了什么；对比基准是上一次快照。
 pub struct WorkspaceWatch {
     tracker: WorkspaceTracker,
     before: Option<Snapshot>,
 }
 
 impl WorkspaceWatch {
-    /// Start watching `root`; the first snapshot is taken eagerly.
+    /// 开始观察 `root`；构造时立即取第一张快照作为基准。
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let tracker = WorkspaceTracker::new(root);
         let before = tracker.snapshot();
         Self { tracker, before }
     }
 
-    /// A watcher that never records anything, for callers that disabled it.
+    /// 永不记录任何东西的观察者，供显式关闭该功能的调用方使用。
     pub fn disabled() -> Self {
         Self {
             tracker: WorkspaceTracker::new(PathBuf::from(".")),
@@ -34,17 +33,21 @@ impl WorkspaceWatch {
         }
     }
 
-    /// Whether the root is a git work tree, i.e. whether recording can do anything.
+    /// 根目录是否是 git 工作树，也就是记录是否可能产生事件。
     pub fn is_enabled(&self) -> bool {
         self.before.is_some()
     }
 
-    /// Append one `workspace.changed` event when the tree moved since the last call.
+    /// 工作树相对上次快照有变化时追加一条 `workspace.changed` 事件。
     ///
-    /// Returns how many files changed. The snapshot is always advanced, so a turn
-    /// that changed nothing leaves no event and the next turn compares against the
-    /// tree as it is now.
+    /// 返回变化的文件数。无论有没有变化都会推进快照：没改动的一轮不留事件，
+    /// 下一轮比较的是此刻的树。
+    ///
+    /// # Errors
+    ///
+    /// 事件写入失败时透传 [`SessionError`]。
     pub fn record(&mut self, writer: &mut SessionWriter) -> Result<usize, SessionError> {
+        // 非 git 工作树没有快照，直接当作「没有变化」；这不是错误。
         let Some(now) = self.tracker.snapshot() else {
             return Ok(0);
         };

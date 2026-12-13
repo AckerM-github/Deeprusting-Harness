@@ -1,7 +1,7 @@
-//! Desktop settings: provider endpoint and model, kept next to the data.
+//! 桌面端设置：provider 端点、模型等，与数据放在一起。
 //!
-//! The file is small and human-editable; the UI only ever writes fields the
-//! user touched, so a hand-edit in one field survives a change in another.
+//! 文件很小且可手改；UI 只写用户真正改过的字段，所以在某个字段上的手工编辑不会被
+//! 另一字段的修改覆盖。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,30 +9,30 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use drust_headless::HeadlessConfig;
 use serde::{Deserialize, Serialize};
 
-/// Stored name for the read-only sandbox level.
+/// 只读沙箱级别的存储名。
 pub const SANDBOX_READ_ONLY: &str = "read-only";
-/// Stored name for the workspace-write sandbox level.
+/// workspace-write 沙箱级别的存储名。
 pub const SANDBOX_WORKSPACE_WRITE: &str = "workspace-write";
-/// Stored name for the unrestricted sandbox level.
+/// 不受限沙箱级别的存储名。
 pub const SANDBOX_DANGER_FULL_ACCESS: &str = "danger-full-access";
 
-/// The sandbox level a stored settings value names.
+/// 存储值所命名的沙箱级别。
 ///
-/// Kept as an explicit parse step rather than a serde enum: a hand-edited file
-/// with a bad value must not make the whole settings file unreadable.
+/// 这里是显式解析而不是 serde enum：手改过的文件里出现坏值，不能让整个设置文件
+/// 变得不可读。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxLevel {
-    /// Read anywhere, write nowhere.
+    /// 任何位置可读、不可写。
     ReadOnly,
-    /// Read anywhere, write below the process working directory.
+    /// 任何位置可读，只能写进程工作目录之下。
     WorkspaceWrite,
-    /// No confinement at all.
+    /// 完全不设限。
     DangerFullAccess,
 }
 
 impl SandboxLevel {
-    /// Parse a stored value. An unknown value falls back to `workspace-write`
-    /// and is reported once; empty counts as unset and silently defaults.
+    /// 解析存储值。未知值回退到 `workspace-write` 并只告警一次；空值视为未设置，
+    /// 静默走默认。
     pub fn parse(value: &str) -> Self {
         match value.trim() {
             SANDBOX_READ_ONLY => Self::ReadOnly,
@@ -45,7 +45,7 @@ impl SandboxLevel {
         }
     }
 
-    /// The canonical stored value.
+    /// 规范化后的存储值。
     pub fn name(self) -> &'static str {
         match self {
             Self::ReadOnly => SANDBOX_READ_ONLY,
@@ -55,8 +55,7 @@ impl SandboxLevel {
     }
 }
 
-/// Report a bad stored sandbox value once, so a repeated `settings_get` does
-/// not spam the console.
+/// 只报告一次坏掉的沙箱设置值，避免重复 `settings_get` 刷屏。
 fn warn_unknown_sandbox(value: &str) {
     static WARNED: AtomicBool = AtomicBool::new(false);
     if !WARNED.swap(true, Ordering::Relaxed) {
@@ -67,7 +66,7 @@ fn warn_unknown_sandbox(value: &str) {
     }
 }
 
-/// One stored field, for the trimmed lookups.
+/// 用于裁剪查询的单个存储字段。
 #[derive(Debug, Clone, Copy)]
 enum Field {
     BaseUrl,
@@ -75,25 +74,25 @@ enum Field {
     ApiKey,
 }
 
-/// What the settings dialog can change.
+/// 设置对话框能改的内容。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
-    /// OpenAI-compatible base URL.
+    /// 兼容 OpenAI 的 base URL。
     pub base_url: Option<String>,
-    /// Model id.
+    /// 模型 id。
     pub model: Option<String>,
-    /// Bearer token.
+    /// Bearer token。
     pub api_key: Option<String>,
-    /// System prompt for new turns.
+    /// 新 turn 使用的系统提示。
     pub system: Option<String>,
-    /// Whether shell-ish tool calls need a confirmation in the window.
+    /// 类 shell 的工具调用是否需要在窗口里确认。
     pub ask_shell: bool,
-    /// Sandbox level for tool file and command access, as a stored name.
+    /// 工具读写文件与执行命令的沙箱级别，以存储名表示。
     pub sandbox: String,
-    /// Whether subagents can be spawned asynchronously.
+    /// 子 agent 是否允许异步派生。
     pub async_agents: bool,
-    /// Whether new turns start in plan mode (read-only until the model exits).
+    /// 新 turn 是否以 plan 模式启动（只读，直到模型退出该模式）。
     pub plan_mode: bool,
 }
 
@@ -104,25 +103,25 @@ impl Default for Settings {
             model: None,
             api_key: None,
             system: None,
-            // Confirm before executing a command unless the user turns it off.
+            // 执行命令前默认先确认，除非用户关掉。
             ask_shell: true,
-            // Confine writes to the workspace unless the user opts out.
+            // 默认把写限制在工作区内，除非用户主动放开。
             sandbox: SANDBOX_WORKSPACE_WRITE.to_string(),
-            // The window keeps the process alive, so async delegation works.
+            // 窗口保持进程存活，因此异步派生子 agent 可用。
             async_agents: true,
-            // Start in normal (read-write) mode unless the user opts in.
+            // 默认从普通（可读写）模式开始，除非用户主动开启 plan 模式。
             plan_mode: false,
         }
     }
 }
 
 impl Settings {
-    /// Where the file lives.
+    /// 设置文件所在位置。
     pub fn path(data_dir: &Path) -> PathBuf {
         data_dir.join("settings.json")
     }
 
-    /// Read the file, tolerating a missing or corrupt one.
+    /// 读取文件；文件缺失或损坏都可容忍。
     pub fn load(data_dir: &Path) -> Self {
         let path = Self::path(data_dir);
         let Ok(text) = std::fs::read_to_string(&path) else {
@@ -140,7 +139,7 @@ impl Settings {
         }
     }
 
-    /// Write the file atomically, creating the data directory first.
+    /// 先建数据目录，再原子地写入文件。
     pub fn save(&self, data_dir: &Path) -> Result<(), String> {
         std::fs::create_dir_all(data_dir).map_err(|err| err.to_string())?;
         let path = Self::path(data_dir);
@@ -150,11 +149,10 @@ impl Settings {
         std::fs::rename(&tmp, &path).map_err(|err| err.to_string())
     }
 
-    /// The message the window receives; the key itself never leaves the process.
+    /// 发给窗口的设置视图；key 本身永远不出进程。
     ///
-    /// These are the values a turn would actually use, which is what the window
-    /// must show. A field supplied by the environment rather than the file is
-    /// flagged so the dialog can say where it came from.
+    /// 这里给出的是某个 turn 实际会用的值，也正是窗口应当展示的内容。由环境变量
+    /// 而非文件提供的字段会被标记出来，好让对话框说明来源。
     pub fn view(&self, data_dir: &Path, config: Option<&HeadlessConfig>) -> SettingsView {
         let base_url = config
             .and_then(|config| config.base_url.clone())
@@ -167,9 +165,8 @@ impl Settings {
             .or_else(|| self.clean(Field::ApiKey));
         SettingsView {
             data_dir: data_dir.display().to_string(),
-            /* A value is "from the environment" only when the file does not set
-             * it and the process environment does; otherwise the built-in
-             * default model would look like an environment override too. */
+            /* 只有文件未设置、而进程环境提供了值时，才算“来自环境”；否则内置的
+             * 默认模型也会看起来像环境覆盖。 */
             base_url_from_env: self.clean(Field::BaseUrl).is_none()
                 && env_value("DRUST_BASE_URL").is_some(),
             model_from_env: self.clean(Field::Model).is_none()
@@ -185,7 +182,7 @@ impl Settings {
         }
     }
 
-    /// One stored field, trimmed; empty counts as unset.
+    /// 读取单个存储字段并裁剪；空值视为未设置。
     fn clean(&self, field: Field) -> Option<String> {
         let value = match field {
             Field::BaseUrl => self.base_url.as_deref(),
@@ -200,13 +197,13 @@ impl Settings {
         }
     }
 
-    /// The effective sandbox level; a bad stored value falls back to default.
+    /// 生效的沙箱级别；存储值坏掉时回退到默认。
     pub fn sandbox_level(&self) -> SandboxLevel {
         SandboxLevel::parse(&self.sandbox)
     }
 }
 
-/// A non-empty environment variable, trimmed.
+/// 取一个非空的环境变量并裁剪。
 pub(crate) fn env_value(name: &str) -> Option<String> {
     let raw = std::env::var(name).ok()?;
     let text = raw.trim();
@@ -217,31 +214,31 @@ pub(crate) fn env_value(name: &str) -> Option<String> {
     }
 }
 
-/// Settings as the window sees them.
+/// 窗口看到的设置。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsView {
-    /// Data directory in use.
+    /// 正在使用的数据目录。
     pub data_dir: String,
-    /// Base URL, when configured.
+    /// 已配置的 base URL。
     pub base_url: Option<String>,
-    /// Model, when configured.
+    /// 已配置的模型。
     pub model: Option<String>,
-    /// Whether the base URL comes from the environment, not the file.
+    /// base URL 是否来自环境而非文件。
     pub base_url_from_env: bool,
-    /// Whether the model comes from the environment, not the file.
+    /// 模型是否来自环境而非文件。
     pub model_from_env: bool,
-    /// System prompt, when configured.
+    /// 已配置的系统提示。
     pub system: Option<String>,
-    /// Whether a key is available. The key itself is never sent to the window.
+    /// 是否有可用的 key。key 本身从不发给窗口。
     pub api_key_set: bool,
-    /// Whether tool calls must be confirmed in the window first.
+    /// 工具调用是否必须先经窗口确认。
     pub ask_shell: bool,
-    /// Effective sandbox level: `read-only`, `workspace-write` or
-    /// `danger-full-access`.
+    /// 生效的沙箱级别：`read-only`、`workspace-write` 或
+    /// `danger-full-access`。
     pub sandbox: String,
-    /// Whether asynchronous delegation is enabled.
+    /// 是否启用异步委托。
     pub async_agents: bool,
-    /// Whether new turns start in plan mode.
+    /// 新 turn 是否以 plan 模式启动。
     pub plan_mode: bool,
 }

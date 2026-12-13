@@ -1,4 +1,9 @@
-//! The shared tool host service.
+//! 共享的工具宿主服务。
+//!
+//! `ToolHost` 是一个 kernel 服务，内部持有一张可共享的工具表。
+//! 每个工具插件在 `apply` 时 `require::<ToolHost>()` 并加锁注册。
+//! 不负责审批、日志或工具执行，只做注册点的汇合。
+//! 关键不变量：克隆宿主共享同一张表；锁被 poison 时恢复内层数据而不是 panic。
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -8,41 +13,38 @@ use serde_json::Value;
 
 use crate::PresetError;
 
-/// Id of the internal plugin that provides [`ToolHost`].
+/// 提供 [ToolHost] 的内部插件 id。
 pub(crate) const HOST_PLUGIN_ID: &str = "preset-host";
 
-/// A kernel service holding the tool registry tool plugins register into.
+/// 持有工具表的 kernel 服务，工具插件都往这里注册。
 ///
-/// The kernel hands services out by type, so a tool plugin fetches this with
-/// `ctx.require::<ToolHost>()` and locks it before registering its tools.
-/// Cloning a host shares the same registry.
+/// kernel 按类型分发服务，所以工具插件用 `ctx.require::<ToolHost>()` 取到它，
+/// 加锁后再注册自己的工具。克隆出的宿主共享同一张工具表。
 #[derive(Clone, Debug)]
 pub struct ToolHost(Arc<Mutex<Registry>>);
 
 impl ToolHost {
-    /// Wrap a registry in a fresh host.
+    /// 用一张现成的工具表包出一个宿主。
     pub fn new(registry: Registry) -> Self {
         Self(Arc::new(Mutex::new(registry)))
     }
 
-    /// Lock the shared registry.
+    /// 锁定共享工具表。
     ///
-    /// A poisoned lock is recovered instead of panicking: a panic while
-    /// registering one plugin must not make every other tool unreachable.
-    /// Tools registered before the panic remain in the registry.
+    /// 锁被 poison 时恢复内层数据而不是 panic：某个插件注册途中 panic，
+    /// 不应让其余工具全部不可达。panic 之前已注册的工具会保留。
     pub fn registry(&self) -> MutexGuard<'_, Registry> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Take the registry out of this host.
+    /// 把工具表从宿主里取出来。
     ///
-    /// When other hosts still share the registry the value is cloned, so the
-    /// call succeeds either way; the caller always owns the returned registry.
+    /// 若还有其他宿主共享这张表，就克隆一份返回；两条路径都成功，
+    /// 调用方总能拿到归自己所有的表。
     ///
     /// # Errors
     ///
-    /// Returns [`PresetError::Poisoned`] when the mutex was poisoned by a
-    /// panic that happened while it was locked.
+    /// 仅当独占拿到 mutex 且它已被 poison 时返回 [PresetError::Poisoned]。
     pub fn into_registry(self) -> Result<Registry, PresetError> {
         match Arc::try_unwrap(self.0) {
             Ok(mutex) => mutex.into_inner().map_err(|_| PresetError::Poisoned),
@@ -54,11 +56,10 @@ impl ToolHost {
     }
 }
 
-/// Internal plugin that installs an empty [`ToolHost`] service.
+/// 安装一个空 [ToolHost] 服务的内部插件。
 ///
-/// It is mounted before every preset row so the tool plugins can require the
-/// service from the very first [`Plugin::apply`] call. It contributes no tools
-/// of its own and is hidden from [`crate::Preset::ids`].
+/// 它先于所有预设行挂载，保证工具插件在第一次 [Plugin::apply] 时就能取到该服务。
+/// 它不贡献任何工具，且对 [crate::Preset::ids] 隐藏。
 pub(crate) struct HostPlugin;
 
 impl Plugin for HostPlugin {

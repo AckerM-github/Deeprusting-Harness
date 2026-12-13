@@ -1,4 +1,6 @@
-//! Restricted token construction.
+//! 受限令牌的构造。
+//!
+//! 受限令牌决定子进程能继承哪些权限；本模块只负责建令牌，具体启动在 `process`。
 
 use std::ffi::c_void;
 use std::ptr;
@@ -19,28 +21,32 @@ use crate::win::util::win32_error;
 
 use drust_sandbox::SandboxError;
 
-/// Write-related mask granted by every workspace ACL entry (mirrors the Python runner).
+/// 每条工作区 ACL 条目授予的写相关权限位（与 Python runner 保持一致）。
 pub(crate) const GRANT_MASK: u32 = 1_114_454;
 
-/// Full access granted through the token default DACL.
+/// 通过令牌默认 DACL 授予的完全访问。
 const FILE_ALL_ACCESS: u32 = 2_032_127;
 
-/// Handle to a restricted token derived from the current process token.
+/// 从当前进程令牌派生的受限令牌句柄。
 pub(crate) struct RestrictedToken {
     handle: OwnedHandle,
 }
 
 impl RestrictedToken {
+    /// 借用底层 handle。
     pub(crate) fn raw(&self) -> HANDLE {
         self.handle.raw()
     }
 }
 
-/// Create a `WRITE_RESTRICTED` token derived from the current process token.
+/// 从当前进程令牌创建一个 `WRITE_RESTRICTED` 受限令牌。
 ///
-/// The restricting SIDs are the logon SID, `Everyone`, and the optional
-/// synthetic workspace SID. `default_dacl_sid` receives full access through the
-/// token default DACL so objects the child creates stay usable.
+/// 限制 SID 是登录 SID、`Everyone`，以及可选的合成工作区 SID。`default_dacl_sid`
+/// 通过令牌默认 DACL 拿到完全访问，使子进程创建的对象仍然可用。
+///
+/// # Errors
+///
+/// 打开令牌、创建受限令牌或改写默认 DACL 失败时返回 [`SandboxError::Io`]。
 pub(crate) fn restricted(
     workspace_sid: Option<&Sid>,
     default_dacl_sid: &Sid,
@@ -90,8 +96,9 @@ pub(crate) fn restricted(
     Ok(RestrictedToken { handle })
 }
 
-/// Add `sid` to the token default DACL with full file access.
+/// 把 `sid` 以完全文件访问权限加入令牌默认 DACL。
 fn grant_default_dacl(token: HANDLE, sid: &Sid) -> Result<(), SandboxError> {
+    // 先查所需字节数（第一次调用预期失败并写入 needed）。
     let mut needed = 0u32;
     let ok =
         unsafe { GetTokenInformation(token, TokenDefaultDacl, ptr::null_mut(), 0, &mut needed) };
@@ -121,14 +128,17 @@ fn grant_default_dacl(token: HANDLE, sid: &Sid) -> Result<(), SandboxError> {
         )));
     }
 
+    // 旧 DACL 指针指向 buffer 内部，必须在释放 buffer 前使用完。
     let old_dacl = unsafe {
         let info = &*(buffer.as_ptr() as *const TOKEN_DEFAULT_DACL);
         info.DefaultDacl
     };
+    // 在旧 DACL 基础上追加一条 ACE，保留已有条目。
     let entry = explicit_access(sid, GRANT_ACCESS, FILE_ALL_ACCESS, 0);
     let mut new_dacl: *mut ACL = ptr::null_mut();
     let status = unsafe { SetEntriesInAclW(1, &entry, old_dacl, &mut new_dacl) };
 
+    // 内存由 LocalFree 释放；Vec 不能再释放一次，所以手动 forget。
     unsafe {
         LocalFree(buffer.as_mut_ptr() as HLOCAL);
     }

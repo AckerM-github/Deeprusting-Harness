@@ -1,4 +1,7 @@
-//! Team tool tests: fan-out, bounded concurrency, cancellation, inheritance.
+//! `team` 工具的集成测试：扇出、并发上限、取消、沙箱与审批继承。
+//!
+//! 用脚本化 provider 验证每个任务各起一个子会话、效果顺序满足 fold 的期望，
+//! 并确认取消父 turn 能及时停掉正在跑的子代理。
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16,7 +19,7 @@ use drust_session::{read_session, EventKind, FinishReason, Origin, SessionHeader
 use drust_team::{ParentInfo, SubagentHost};
 use drust_tools::{Registry, Result as ToolResult, Tool, ToolContext, ToolOutcome};
 
-/// A provider that hands out pre-written replies in order.
+/// 按顺序发放预写回复的 provider。
 struct Scripted {
     replies: Mutex<VecDeque<ModelReply>>,
 }
@@ -51,7 +54,7 @@ impl LlmProvider for Scripted {
     }
 }
 
-/// A provider that sleeps, tracking how many streams overlap.
+/// 会睡眠的 provider，并记录同时进行的 stream 峰值，用于验证并发上限。
 struct Slow {
     delay: Duration,
     current: AtomicUsize,
@@ -153,7 +156,7 @@ fn host(
     ))
 }
 
-/// A tool that reports whether the child loop handed it a sandbox.
+/// 报告子循环是否给了它沙箱的工具。
 struct Probe;
 
 #[async_trait]
@@ -180,7 +183,7 @@ impl Tool for Probe {
     }
 }
 
-/// A tool that always asks for approval.
+/// 总是要求审批的工具。
 struct Gated;
 
 #[async_trait]
@@ -218,6 +221,7 @@ fn child_tool_result(dir: &std::path::Path, id: &SessionId) -> ToolResultData {
         .expect("child log has a tool result")
 }
 
+/// 每个任务各起一个子会话，并产出六条顺序正确的效果。
 #[tokio::test]
 async fn team_tool_runs_every_task_in_its_own_session() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -252,7 +256,7 @@ async fn team_tool_runs_every_task_in_its_own_session() {
     assert!(outcome.content.contains("first"));
     assert!(outcome.content.contains("second"));
 
-    // Six effects, in the order the fold needs: state, handoff, result.
+    // 六个效果，顺序需满足 fold 的期望：state、handoff、result。
     let kinds: Vec<&str> = outcome.effects.iter().map(|e| e.kind.as_str()).collect();
     assert_eq!(
         kinds,
@@ -269,7 +273,7 @@ async fn team_tool_runs_every_task_in_its_own_session() {
     assert_eq!(handoff.data["from"], json!(parent.session_id.as_str()));
     assert_eq!(handoff.data["to"], outcome.effects[0].data["task_id"]);
 
-    // Parent plus two children, all real logs.
+    // 父会话加两个子会话，都是真实落盘的日志。
     let files: Vec<_> = std::fs::read_dir(dir.path())
         .expect("read dir")
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -278,6 +282,7 @@ async fn team_tool_runs_every_task_in_its_own_session() {
     assert_eq!(files.len(), 3);
 }
 
+/// max_concurrency 生效：峰值并发受限，总耗时按批次增长。
 #[tokio::test]
 async fn team_tool_is_bounded_by_max_concurrency() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -313,6 +318,7 @@ async fn team_tool_is_bounded_by_max_concurrency() {
     );
 }
 
+/// 取消父 turn 会及时停掉正在运行的子代理。
 #[tokio::test]
 async fn cancelling_the_parent_stops_running_children() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -343,6 +349,7 @@ async fn cancelling_the_parent_stops_running_children() {
     assert!(outcome.content.contains("cancelled"), "{}", outcome.content);
 }
 
+/// 子代理继承父会话的沙箱。
 #[tokio::test]
 async fn children_inherit_the_parent_sandbox() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -377,6 +384,7 @@ async fn children_inherit_the_parent_sandbox() {
     assert_eq!(result.message.text(), "sandboxed");
 }
 
+/// 子代理继承父会话的审批策略（Deny 时被拒并记 approval_rejected）。
 #[tokio::test]
 async fn children_inherit_the_parent_approval_policy() {
     let dir = tempfile::tempdir().expect("tempdir");

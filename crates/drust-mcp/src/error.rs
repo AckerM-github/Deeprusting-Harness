@@ -1,39 +1,43 @@
-//! MCP failures.
+//! MCP 桥接的失败类型。
+//!
+//! 错误按「进程/传输/协议/业务」分层：spawn 与 Closed 属于传输层，Protocol 与
+//! Rpc 属于 JSON-RPC 语义层，Config 属于配置解析。上层可据此决定是跳过该
+//! server 还是让整体装配失败。
 
 use thiserror::Error;
 
-/// Everything an MCP client can fail with.
+/// MCP 客户端可能返回的全部错误。
 #[derive(Debug, Error)]
 pub enum McpError {
-    /// The server process could not be launched.
+    /// server 进程无法启动。
     #[error("failed to spawn {command}: {message}")]
     Spawn {
-        /// Command that failed to start.
+        /// 启动失败的命令。
         command: String,
-        /// Operating-system error text.
+        /// 操作系统给出的错误文本。
         message: String,
     },
-    /// A request did not receive a response in time.
+    /// 请求在时限内没有收到响应。
     #[error("timed out waiting for the mcp server")]
     Timeout,
-    /// The server process exited or closed its stdout.
+    /// server 进程退出或关闭了 stdout。
     #[error("mcp server closed the transport")]
     Closed,
-    /// A message on the wire was not valid JSON, or one could not be encoded.
+    /// 线上消息不是合法 JSON，或无法编码。
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
-    /// A message did not match the JSON-RPC or MCP contract.
+    /// 消息不符合 JSON-RPC 或 MCP 的约定。
     #[error("protocol error: {0}")]
     Protocol(String),
-    /// The server answered with a JSON-RPC error object.
+    /// server 用 JSON-RPC 错误对象作答。
     #[error("rpc error {code}: {message}")]
     Rpc {
-        /// JSON-RPC error code.
+        /// JSON-RPC 错误码。
         code: i64,
-        /// Human-readable error message.
+        /// 可读的错误消息。
         message: String,
     },
-    /// The configuration could not be read or is invalid.
+    /// 配置无法读取或内容非法。
     #[error("config error: {0}")]
     Config(String),
 }

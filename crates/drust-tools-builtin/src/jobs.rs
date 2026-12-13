@@ -1,8 +1,9 @@
-//! The jobs tool: start a command in the background, then read or stop it.
+//! jobs 工具：后台启动命令，之后再读输出或停止它。
 //!
-//! Jobs are process-global: one table serves every session in this process,
-//! keyed by a random id. Output is captured into a bounded buffer (head kept,
-//! tail preferred) so a chatty command cannot grow memory without bound.
+//! job 表是进程级全局的：本进程内所有会话共用一张表，用随机 id 索引；
+//! 输出被截进有界缓冲区（超限时丢最旧的头部、保留最新的尾部），
+//! 因此再能刷输出的命令也不会让内存无界增长。
+//! 本模块不负责 shell 的启动细节（见 shell 模块），也不做跨进程持久化。
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,11 +14,14 @@ use tokio::io::AsyncReadExt;
 
 use drust_tools::{Result, Tool, ToolContext, ToolError, ToolOutcome};
 
+// 每个 job 保留的输出字节上限；超出后从头部丢弃，优先保住最新输出。
 const OUTPUT_LIMIT: usize = 256 * 1024;
+// 默认不等待：一次 output 调用立刻返回当前快照。
 const DEFAULT_WAIT_MS: u64 = 0;
+// 单次 output 的最长等待 60 秒，避免把 turn 挂死。
 const MAX_WAIT_MS: u64 = 60_000;
 
-/// One background command.
+/// 一个后台命令及其共享句柄；读输出任务与 kill 任务通过 Arc 共享这些状态。
 struct Job {
     id: String,
     command: String,
@@ -27,6 +31,7 @@ struct Job {
     status: Arc<Mutex<JobStatus>>,
 }
 
+/// job 的生命周期状态；终态一旦写入就不再回到 Running。
 #[derive(Clone, PartialEq, Eq)]
 enum JobStatus {
     Running,
@@ -35,6 +40,7 @@ enum JobStatus {
 }
 
 impl JobStatus {
+    // 回显用稳定字符串（running/exited(code)/killed），测试与会话历史都依赖它。
     fn name(&self) -> String {
         match self {
             Self::Running => "running".to_string(),
@@ -45,12 +51,13 @@ impl JobStatus {
     }
 }
 
+// 进程级单例：OnceLock 保证只初始化一次，Mutex 串行化对 job 表的增删查。
 fn table() -> &'static Mutex<BTreeMap<String, Job>> {
     static JOBS: OnceLock<Mutex<BTreeMap<String, Job>>> = OnceLock::new();
     JOBS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-/// Start, list, read or stop a background command.
+/// 后台命令管理工具：start / list / output / kill。
 pub struct Jobs;
 
 #[async_trait::async_trait]
@@ -84,10 +91,12 @@ impl Tool for Jobs {
     }
 
     fn parallel_safe(&self) -> bool {
+        // 会改动全局 job 表，并发调用无法保证 start 与 kill 的先后语义。
         false
     }
 
     fn requires_approval(&self, args: &Value) -> bool {
+        // 只有 start 会真正执行命令，因此仅它需要审批；查询类动作不打扰用户。
         args.get("action").and_then(Value::as_str) == Some("start")
     }
 
@@ -109,6 +118,7 @@ impl Tool for Jobs {
 }
 
 impl Jobs {
+    // 启动子进程并 spawn 一个收集任务；返回的 id 是之后 output/kill 的唯一凭据。
     async fn start(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutcome> {
         let command = args
             .get("command")
@@ -137,6 +147,8 @@ impl Jobs {
             .map_err(|_| ToolError::Io("job table is poisoned".into()))?
             .insert(id.clone(), job);
 
+        // stdout/stderr 汇入同一个缓冲区，且用 select 与 kill 信号竞争：
+        // 被 kill 时直接终止子进程并置 Killed，不再等读任务自然结束。
         tokio::spawn(async move {
             let out = Arc::clone(&output);
             let err = Arc::clone(&output);
@@ -219,6 +231,8 @@ impl Jobs {
             .join("\n")
     }
 
+    // 轮询等待：每 100ms 取一次快照，直到 job 离开 running 或到达 deadline。
+    // 用轮询而不是通知，是为了不把 job 的完成信号暴露给工具层。
     async fn output(&self, args: &Value) -> Result<ToolOutcome> {
         let id = job_id(args)?;
         let wait_ms = args
@@ -270,6 +284,7 @@ impl Jobs {
             Arc::clone(&job.cancel)
         };
         cancel.store(true, Ordering::SeqCst);
+        // 最多等 3 秒（30 × 100ms）让收集任务收尾；超时也算已发 kill 请求。
         for _ in 0..30 {
             let status = {
                 let jobs = table()
@@ -291,6 +306,7 @@ impl Jobs {
     }
 }
 
+// 统一的 job_id 参数读取：缺失或非字符串都报参数错误。
 fn job_id(args: &Value) -> Result<String> {
     args.get("job_id")
         .and_then(Value::as_str)
@@ -298,6 +314,8 @@ fn job_id(args: &Value) -> Result<String> {
         .ok_or_else(|| ToolError::InvalidArgs("job_id must be a string".into()))
 }
 
+// 有界追加：先按 UTF-8 有损解码，再按字符边界裁掉超限的头部片段，
+// 保证缓冲区始终是合法字符串且不超过 OUTPUT_LIMIT。
 fn push(buffer: &Arc<Mutex<String>>, bytes: &[u8]) {
     if let Ok(mut text) = buffer.lock() {
         text.push_str(&String::from_utf8_lossy(bytes));
@@ -311,6 +329,7 @@ fn push(buffer: &Arc<Mutex<String>>, bytes: &[u8]) {
     }
 }
 
+// 按字符（不是字节）截断，避免把多字节字符切成半个。
 fn shorten(text: &str, max: usize) -> String {
     let mut out: String = text.chars().take(max).collect();
     if text.chars().count() > max {
@@ -319,7 +338,7 @@ fn shorten(text: &str, max: usize) -> String {
     out
 }
 
-/// A cheap id suffix without pulling in a uuid dependency.
+/// 便宜的唯一 id 后缀：用时间纳秒 + 进程 id 做哈希，避免为生成 id 引入 uuid 依赖。
 fn uuid_ish() -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -331,14 +350,17 @@ fn uuid_ish() -> String {
     std::process::id().hash(&mut hasher);
     format!("{:016x}", hasher.finish())
 }
+// 测试覆盖 start→output 回读、list、kill、未知 job 与缺参校验。
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // 统一用临时目录作为会话 cwd，测试不碰真实工作区。
     fn ctx() -> ToolContext {
         ToolContext::new(std::env::temp_dir())
     }
 
+    // 跨平台的 echo 命令：Windows 用 PowerShell，其它平台用 sh。
     fn echo(value: &str) -> String {
         if cfg!(windows) {
             format!("Write-Output '{value}'")
@@ -347,6 +369,7 @@ mod tests {
         }
     }
 
+    // 跨平台的休眠命令，用于构造需要被 kill 的长任务。
     fn sleep_ms(ms: u64) -> String {
         if cfg!(windows) {
             format!("Start-Sleep -Milliseconds {ms}; Write-Output slept")
@@ -355,6 +378,7 @@ mod tests {
         }
     }
 
+    // 启动→等待→回读：输出内容与退出码都要出现在回执里。
     #[tokio::test]
     async fn a_started_job_reports_its_output_and_exit_code() {
         let tool = Jobs;
@@ -390,6 +414,7 @@ mod tests {
         );
     }
 
+    // list 能看到已启动的 job 及其命令。
     #[tokio::test]
     async fn list_shows_the_job_and_its_state() {
         let tool = Jobs;
@@ -423,6 +448,7 @@ mod tests {
         assert!(listed.content.contains("listed-job"), "{}", listed.content);
     }
 
+    // kill 长任务后状态应变为 killed。
     #[tokio::test]
     async fn killing_a_long_job_stops_it() {
         let tool = Jobs;
@@ -449,6 +475,7 @@ mod tests {
         assert!(killed.content.contains("killed"), "{}", killed.content);
     }
 
+    // 未知 job_id 映射为 NotFound。
     #[tokio::test]
     async fn an_unknown_job_is_not_found() {
         let tool = Jobs;
@@ -459,6 +486,7 @@ mod tests {
         assert!(matches!(err, ToolError::NotFound(_)), "{err:?}");
     }
 
+    // start 缺 command 是参数错误。
     #[tokio::test]
     async fn starting_without_a_command_is_invalid() {
         let tool = Jobs;

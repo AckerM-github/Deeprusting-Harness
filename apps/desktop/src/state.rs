@@ -1,5 +1,7 @@
-//! Process-wide state: the settings, the provider configuration, and the one
-//! running turn.
+//! 进程级状态：设置、provider 配置，以及当前唯一在跑的那个 turn。
+//!
+//! 由 Tauri 托管、所有命令共享；锁只保护短小的读写，不跨 await 持有。
+//! 这里只保存内存态并组装配置，业务逻辑仍在各 crate 中。
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +15,7 @@ use crate::question::{Reply, TauriAsker};
 use crate::schedule::ScheduleHost;
 use crate::settings::{SandboxLevel, Settings};
 
-/// Everything a command needs, held for the life of the window.
+/// 命令所需的一切，在整个窗口生命周期内持有。
 pub struct AppState {
     data_dir: PathBuf,
     settings: Mutex<Settings>,
@@ -26,7 +28,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Resolve the data directory and load the settings file.
+    /// 解析数据目录并读取设置文件。
     pub fn new() -> Result<Self, String> {
         let data_dir = drust_headless::data_dir().map_err(|err| err.to_string())?;
         let settings = Settings::load(&data_dir);
@@ -43,27 +45,27 @@ impl AppState {
         })
     }
 
-    /// Root data directory.
+    /// 数据根目录。
     pub fn data_dir(&self) -> &PathBuf {
         &self.data_dir
     }
 
-    /// The schedule table and its ticker.
+    /// 计划任务表及其 ticker。
     pub fn schedules(&self) -> &ScheduleHost {
         &self.schedules
     }
 
-    /// Start the schedule ticker for this window.
+    /// 为当前窗口启动计划任务 ticker。
     pub fn start_scheduler(&self, app: tauri::AppHandle) {
         self.schedules.start(app);
     }
 
-    /// Stop the schedule ticker on window exit.
+    /// 窗口退出时停掉计划任务 ticker。
     pub fn stop_scheduler(&self) {
         self.schedules.stop();
     }
 
-    /// The current settings.
+    /// 当前设置。
     pub fn settings(&self) -> Settings {
         self.settings
             .lock()
@@ -71,19 +73,19 @@ impl AppState {
             .unwrap_or_default()
     }
 
-    /// The settings the window should show: the values a turn would use.
+    /// 窗口应展示的设置：某个 turn 实际会用的值。
     pub fn settings_view(&self) -> crate::settings::SettingsView {
         let settings = self.settings();
         let config = self.config();
         settings.view(&self.data_dir, config.as_ref())
     }
 
-    /// A copy of the provider configuration for one turn.
+    /// 为一次 turn 复制一份 provider 配置。
     pub fn config(&self) -> Option<HeadlessConfig> {
         self.config.lock().ok().map(|config| config.clone())
     }
 
-    /// Replace the settings, persist them, and rebuild the configuration.
+    /// 替换设置、持久化，并重建配置。
     pub fn update_settings(&self, settings: Settings) -> Result<(), String> {
         settings.save(&self.data_dir)?;
         let config = build_config(&self.data_dir, &settings, self.approver(), self.asker())?;
@@ -96,11 +98,10 @@ impl AppState {
         Ok(())
     }
 
-    /// Attach the window approver and rebuild the configuration around it.
+    /// 挂上窗口审批器，并围绕它重建配置。
     ///
-    /// Called once from the Tauri setup hook: the handle only exists after the
-    /// builder starts, and the window must not be able to hold a config whose
-    /// approval mode expects an approver it does not have.
+    /// 只在 Tauri setup 钩子里调用一次：句柄要等 builder 启动后才存在，而窗口不能持有
+    /// 一份“审批模式期望审批器、实际却没有”的配置。
     pub fn set_approver(&self, approver: Arc<TauriApprover>) {
         let attached: Arc<dyn Approver> = approver.clone();
         if let Ok(mut slot) = self.approver.lock() {
@@ -117,7 +118,7 @@ impl AppState {
         }
     }
 
-    /// The window approver, when one is attached.
+    /// 来自窗口的审批器（挂上之后才有）。
     fn approver(&self) -> Option<Arc<dyn Approver>> {
         self.approver.lock().ok().and_then(|slot| {
             slot.as_ref()
@@ -152,7 +153,7 @@ impl AppState {
         })
     }
 
-    /// Resolve one pending confirmation. Returns whether the id was waiting.
+    /// 结束一个待处理的确认请求，返回该 id 是否仍在等待。
     pub fn decide_approval(&self, approval_id: &str, allowed: bool) -> bool {
         let approver = self
             .approver
@@ -178,29 +179,29 @@ impl AppState {
         }
     }
 
-    /// Claim the single running-turn slot.
+    /// 占用唯一运行中 turn 的槽位。
     pub fn begin_turn(&self) -> bool {
         !self.running.swap(true, Ordering::SeqCst)
     }
 
-    /// Release the running-turn slot.
+    /// 释放运行中 turn 的槽位。
     pub fn end_turn(&self) {
         self.running.store(false, Ordering::SeqCst);
     }
 
-    /// Whether a turn is in flight.
+    /// 是否有 turn 正在运行。
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
     }
 
-    /// Point the stop button at a turn that is about to start.
+    /// 把停止按钮指向一个即将开始的 turn。
     pub fn set_cancel(&self, token: CancelToken) {
         if let Ok(mut slot) = self.cancel.lock() {
             *slot = token;
         }
     }
 
-    /// Ask the running turn to stop. Returns whether one was attached.
+    /// 请求正在运行的 turn 停止，返回是否附着过 turn。
     pub fn abort(&self) -> bool {
         self.cancel
             .lock()
@@ -209,6 +210,7 @@ impl AppState {
     }
 }
 
+// 由设置、环境变量与已挂上的审批/提问器，拼出这一 turn 使用的 HeadlessConfig。
 fn build_config(
     data_dir: &std::path::Path,
     settings: &Settings,
@@ -217,8 +219,7 @@ fn build_config(
 ) -> Result<HeadlessConfig, String> {
     Ok(HeadlessConfig {
         data_dir: data_dir.to_path_buf(),
-        // The window has no provider picker yet; the env var is the escape
-        // hatch, and the default keeps the deepseek wire that always worked.
+        // 窗口目前没有 provider 选择器：环境变量是逃生口，默认沿用一直可用的 deepseek wire。
         provider: crate::settings::env_value("DRUST_PROVIDER")
             .unwrap_or_else(|| "deepseek".to_string()),
         model: settings
@@ -236,57 +237,48 @@ fn build_config(
             .or_else(|| crate::settings::env_value("DRUST_API_KEY")),
         system: settings.system.clone(),
         limits: Default::default(),
-        // The window draws progress; stdout must stay clean.
+        // 窗口负责画进度；stdout 必须保持干净。
         mode: OutputMode::Quiet,
-        // Long sessions compact on the loop default threshold instead of growing
-        // until the provider rejects the prompt.
+        // 长会话按 loop 的默认阈值压缩，而不是一直增长到 provider 拒绝 prompt。
         compaction: Some(CompactionPolicy::default()),
-        // Naming a session costs one small model call after its first run, and
-        // it is what puts a title in the sidebar instead of a derived first line.
+        // 给会话命名会在其首次运行后花一次小模型调用，而这正是侧边栏显示标题、
+        // 而不是派生首行的原因。
         auto_title: true,
-        // With the window's confirmation dialog attached, tools that ask for
-        // approval are gated on it. Without one (never in the running app, but
-        // possible during tests) the headless default stays Allow.
+        // 挂上窗口的确认对话框后，需要审批的工具都以它为准。没有对话框时（运行中的应用
+        // 不会出现，但测试里可能）headless 默认保持 Allow。
         approval: if settings.ask_shell {
             drust_headless::ApprovalMode::Ask
         } else {
             drust_headless::ApprovalMode::Allow
         },
         subagents: true,
-        // The window keeps a process alive across turns, so async delegation is
-        // actually usable here: spawn in one turn, wait/list in the next. The
-        // setting lets the user turn that off when it is not wanted.
+        // 窗口让进程跨 turn 存活，所以异步委托在这里真正可用：一个 turn 派生、
+        // 下一个 turn wait/list。用户不想要时可以用设置关掉。
         async_agents: settings.async_agents,
         mcp: true,
         preset: None,
         approver: if settings.ask_shell { approver } else { None },
         asker,
-        // The sandbox level comes from the settings; `workspace-write` anchors
-        // at the process working directory so a prompt-injected command cannot
-        // reach the rest of the disk.
+        // 沙箱级别来自设置；`workspace-write` 锚定在进程工作目录，因此被注入的命令
+        // 碰不到磁盘的其余部分。
         sandbox: sandbox_mode(settings)?,
-        // Plan mode is a per-session flag on the loop; the window lets the
-        // user start new sessions in it from the settings dialog.
+        // plan 模式是 loop 上的按会话标志；窗口允许用户从设置对话框以该模式开新会话。
         plan_mode: settings.plan_mode,
-        // One round per turn: goal-driven continuation is a CLI affordance, the
-        // window keeps turns explicit (the user can send a follow-up).
+        // 每个 turn 只跑一轮：goal 驱动的续跑是 CLI 的能力，窗口保持 turn 显式
+        // （用户可自行再发一条）。
         goal_rounds: 1,
-        // Prices come from the built-in table; the window has no per-model price
-        // editor yet, and an unknown model simply records the run as unpriced.
+        // 价格取内置表；窗口还没有按模型编辑价格的界面，未知模型直接把运行记为未定价。
         price_input: None,
         price_output: None,
-        // The window is the place where a diff card is worth showing, so it
-        // keeps the per-turn workspace snapshot on.
+        // 窗口正是值得展示 diff 卡片的地方，所以保留按 turn 的工作区快照。
         workspace_diff: true,
     })
 }
 
-/// Map the stored sandbox level to the runtime mode.
+/// 把存储的沙箱级别映射为运行时模式。
 ///
-/// `workspace-write` needs a root, resolved once here; the other two levels map
-/// straight through. A working directory that cannot be resolved is an error
-/// rather than a silent fallback, so the window never runs less confined than
-/// the settings say.
+/// `workspace-write` 需要一个根目录，在这里解析一次；另外两级直接映射。工作目录解析
+/// 失败时报错而不是静默回退，这样窗口运行的受限程度永远不会低于设置所声明。
 fn sandbox_mode(settings: &Settings) -> Result<drust_headless::SandboxMode, String> {
     Ok(match settings.sandbox_level() {
         SandboxLevel::ReadOnly => drust_headless::SandboxMode::ReadOnly,

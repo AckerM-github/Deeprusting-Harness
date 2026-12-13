@@ -1,10 +1,8 @@
-//! Pure incremental parser for the Anthropic Messages SSE stream.
+//! Anthropic Messages SSE 流的纯增量解析器。
 //!
-//! The stream is event-typed: message_start, then one content_block_start and a
-//! series of content_block_delta per block, then message_delta with the stop
-//! reason and output token count, then message_stop. SseState is deliberately
-//! I/O-free: response bytes go in, LlmEvents come out, and the assembled
-//! ModelReply is available once the stream ends.
+//! 流是按事件类型组织的：message_start → 每个块一条 content_block_start 加若干
+//! content_block_delta → message_delta（含 stop_reason 与输出 token 数）→ message_stop。
+//! `SseState` 刻意不做 IO：响应字节进，`LlmEvent` 出，流结束时可以取走装配好的 `ModelReply`。
 
 use std::collections::BTreeMap;
 
@@ -12,7 +10,7 @@ use drust_llm::{LlmError, LlmEvent, ModelReply, ToolCall, Usage};
 use drust_session::FinishReason;
 use serde_json::Value;
 
-/// Accumulated state of one tool_use block while its input JSON streams in.
+/// 一个 tool_use 块的输入 JSON 流式到达期间的累积状态。
 #[derive(Debug, Default)]
 struct PartialToolCall {
     id: Option<String>,
@@ -20,12 +18,13 @@ struct PartialToolCall {
     arguments: String,
 }
 
-/// Incremental SSE parser and reply assembler for one Messages API call.
+/// 一次 Messages API 调用的增量 SSE 解析器与回复装配器。
 #[derive(Debug, Default)]
 pub struct SseState {
     buffer: Vec<u8>,
     text: String,
     reasoning: String,
+    // 按 content block index 排序，输出顺序确定而不依赖到达顺序。
     tool_calls: BTreeMap<usize, PartialToolCall>,
     finish_reason: Option<FinishReason>,
     input_tokens: u64,
@@ -36,27 +35,27 @@ pub struct SseState {
 }
 
 impl SseState {
-    /// A fresh parser.
+    /// 全新的解析器。
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Assistant text assembled so far.
+    /// 目前已装配的助手文本。
     pub fn text(&self) -> &str {
         &self.text
     }
 
-    /// Reasoning text assembled so far.
+    /// 目前已装配的推理文本。
     pub fn reasoning(&self) -> &str {
         &self.reasoning
     }
 
-    /// Finish reason assembled so far; Stop until an event reports otherwise.
+    /// 目前已装配的结束原因；事件未报告前默认为 Stop。
     pub fn finish_reason(&self) -> FinishReason {
         self.finish_reason.unwrap_or(FinishReason::Stop)
     }
 
-    /// Token usage reported so far, once message_delta carried output tokens.
+    /// 目前已报告的 token 用量；只有 message_delta 带来输出 token 后才有值。
     pub fn usage(&self) -> Option<Usage> {
         self.saw_usage.then_some(Usage {
             input_tokens: self.input_tokens,
@@ -64,17 +63,20 @@ impl SseState {
         })
     }
 
-    /// True once message_stop arrived.
+    /// 收到 message_stop 后为 true。
     pub fn is_done(&self) -> bool {
         self.done
     }
 
-    /// Take the first protocol or decode error the parser hit, if any.
+    /// 取出解析器遇到的第一个协议或解码错误（若有）。
     pub fn take_error(&mut self) -> Option<LlmError> {
         self.error.take()
     }
 
-    /// Feed raw response bytes; return every event completed by this chunk.
+    /// 喂入原始响应字节，返回本块凑齐的所有事件。
+    ///
+    /// 事件分帧跨调用缓冲，因此一个 SSE 帧可以被任意切分到多个网络块里。
+    /// 出错或收到 message_stop 后不再解析剩余字节。
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<LlmEvent> {
         let mut events = Vec::new();
         if self.done || self.error.is_some() {
@@ -92,14 +94,14 @@ impl SseState {
         events
     }
 
-    /// Consume the parser into the assembled tool calls, finish reason, and usage.
+    /// 消费解析器，取出装配好的工具调用、结束原因与用量。
     pub fn finish(mut self) -> (Vec<ToolCall>, FinishReason, Option<Usage>) {
         let finish_reason = self.finish_reason();
         let tool_calls = self.take_tool_calls();
         (tool_calls, finish_reason, self.usage())
     }
 
-    /// Consume the parser into a full ModelReply.
+    /// 消费解析器，产出完整的 ModelReply。
     pub fn into_reply(mut self) -> ModelReply {
         let finish_reason = self.finish_reason();
         let tool_calls = self.take_tool_calls();
@@ -112,7 +114,7 @@ impl SseState {
         }
     }
 
-    /// Drain the partial calls into their finished form, ordered by block index.
+    /// 把部分调用排空成最终形式，按 content block index 排序。
     fn take_tool_calls(&mut self) -> Vec<ToolCall> {
         std::mem::take(&mut self.tool_calls)
             .into_values()
@@ -124,7 +126,7 @@ impl SseState {
             .collect()
     }
 
-    /// Parse one complete SSE frame (its data lines) and dispatch it.
+    /// 解析一个完整的 SSE 帧（只取 data 行）并分发。
     fn handle_event(&mut self, bytes: &[u8], events: &mut Vec<LlmEvent>) {
         let raw = String::from_utf8_lossy(bytes);
         let mut data = String::new();
@@ -157,9 +159,10 @@ impl SseState {
         }
     }
 
-    /// Fold one decoded stream event into the accumulated state.
+    /// 把一个解码后的流事件折叠进累积状态。
     fn handle_chunk(&mut self, chunk: &Value, events: &mut Vec<LlmEvent>) {
         match chunk.get("type").and_then(Value::as_str) {
+            // message_start 只携带输入 token 数，输出 token 数在 message_delta 才完整。
             Some("message_start") => {
                 if let Some(usage) = chunk.pointer("/message/usage") {
                     self.input_tokens = usage
@@ -176,6 +179,7 @@ impl SseState {
                 let reason = self.finish_reason();
                 events.push(LlmEvent::Done(reason));
             }
+            // 流内错误事件：保留第一个错误，后续错误不覆盖。
             Some("error") => {
                 let error_type = chunk
                     .pointer("/error/type")
@@ -195,7 +199,7 @@ impl SseState {
         }
     }
 
-    /// content_block_start: announce a tool_use block, ignore text and thinking.
+    /// content_block_start：宣告 tool_use 块；text/thinking 块的 start 无需处理。
     fn handle_block_start(&mut self, chunk: &Value, events: &mut Vec<LlmEvent>) {
         let index = index_of(chunk);
         let Some(block) = chunk.get("content_block") else {
@@ -231,7 +235,7 @@ impl SseState {
         }
     }
 
-    /// content_block_delta: text, thinking, or a fragment of tool_use input.
+    /// content_block_delta：文本、thinking，或 tool_use 输入 JSON 的片段。
     fn handle_block_delta(&mut self, chunk: &Value, events: &mut Vec<LlmEvent>) {
         let index = index_of(chunk);
         let Some(delta) = chunk.get("delta") else {
@@ -269,12 +273,12 @@ impl SseState {
                     }
                 }
             }
-            // signature_delta and unknown delta kinds carry no model-visible text.
+            // signature_delta 与未知 delta 类型不携带可见文本，直接忽略。
             Some(_) | None => {}
         }
     }
 
-    /// message_delta: stop reason and the output token count.
+    /// message_delta：结束原因与输出 token 数。
     fn handle_message_delta(&mut self, chunk: &Value, events: &mut Vec<LlmEvent>) {
         if let Some(reason) = chunk.pointer("/delta/stop_reason").and_then(Value::as_str) {
             self.finish_reason = Some(map_stop_reason(reason));
@@ -294,7 +298,7 @@ impl SseState {
     }
 }
 
-/// The block index of a content-block event, defaulting to the first block.
+/// content-block 事件的块下标；缺失时默认第 0 块。
 fn index_of(chunk: &Value) -> usize {
     chunk
         .get("index")
@@ -303,10 +307,9 @@ fn index_of(chunk: &Value) -> usize {
         .unwrap_or(0)
 }
 
-/// Find the earliest blank-line frame separator.
+/// 找到最早的 SSE 分帧空行。
 ///
-/// Returns (event_end, frame_end): the event bytes end just before the blank
-/// line. Incomplete separators at the tail stay buffered.
+/// 返回 `(event_end, frame_end)`：事件字节在空行之前结束。尾部不完整的分隔符继续缓冲。
 fn find_separator(buffer: &[u8]) -> Option<(usize, usize)> {
     let mut index = 0;
     while index < buffer.len() {
@@ -326,7 +329,9 @@ fn find_separator(buffer: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-/// Map the API stop_reason string onto the native enum.
+/// 把 API 的 `stop_reason` 字符串映射成原生枚举。
+///
+/// 未知值保守地归为 Stop：结束原因只影响展示，不应让整轮失败。
 fn map_stop_reason(reason: &str) -> FinishReason {
     match reason {
         "end_turn" | "stop_sequence" | "pause_turn" => FinishReason::Stop,
@@ -342,6 +347,7 @@ mod tests {
     use super::*;
     use drust_llm::LlmEvent;
 
+    // 文本增量按序流式发出，结束时拼成完整回复。
     #[test]
     fn text_deltas_are_streamed_and_assembled() {
         const STREAM: &str = concat!(
@@ -384,6 +390,7 @@ mod tests {
         assert!(reply.tool_calls.is_empty());
     }
 
+    // 流式 tool_use 输入片段拼回完整 JSON，只宣告一次。
     #[test]
     fn streamed_tool_input_json_fragments_are_reassembled() {
         const STREAM: &str = concat!(
@@ -437,6 +444,7 @@ mod tests {
         assert_eq!(reply.tool_calls[0].arguments, "{\"city\":\"Paris\"}");
     }
 
+    // stop_reason 与 usage 正确映射：max_tokens → Length。
     #[test]
     fn stop_reason_and_usage_are_mapped() {
         const STREAM: &str = concat!(
@@ -475,6 +483,7 @@ mod tests {
         assert_eq!(reply.text, "short");
     }
 
+    // 流内 error 事件转成协议错误，不让调用方拿到半截回复。
     #[test]
     fn a_stream_error_event_sets_a_protocol_error() {
         const STREAM: &str = concat!(
@@ -490,6 +499,7 @@ mod tests {
         assert!(error.to_string().contains("try later"));
     }
 
+    // 逐字节喂入也能正确分帧。
     #[test]
     fn frames_split_across_byte_boundaries_are_tolerated() {
         const STREAM: &str = concat!(

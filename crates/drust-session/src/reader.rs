@@ -1,9 +1,10 @@
-//! Log replay: read a session back into its header and events.
+//! 日志重放：把会话读回成 header 与事件列表。
 //!
-//! The log is append-only, so reading it is a straight scan. The checks here
-//! are the reader's half of the durability contract: a BOM, a short line, a
-//! broken sequence, or a backwards timestamp all mean the file is not a log
-//! this build wrote, and is reported instead of silently accepted.
+//! 日志只追加，所以读取就是一次顺序扫描。这里的检查是持久化契约中读侧的一半：
+//! 出现 BOM、空行、seq 不连续或 ts 倒退，都说明这份文件不是本版本写出的日志，
+//! 因此报错而不是静默接受。
+//!
+//! 本模块不做修复、不跳行、不截断；容错属于上层策略，日志层只如实拒绝。
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -17,20 +18,26 @@ use crate::header::SessionHeader;
 use crate::paths;
 use crate::writer::MAX_LINE_BYTES;
 
-/// UTF-8 byte order mark; native logs never start with one.
+/// UTF-8 BOM；本 crate 写出的日志不会以它开头。
 const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 
-/// A whole session read back from disk.
+/// 从磁盘读回的完整会话。
 pub struct LoadedSession {
-    /// Line 1.
+    /// 第 1 行。
     pub header: SessionHeader,
-    /// Lines 2..n, in order.
+    /// 第 2 行起的事件，按顺序。
     pub events: Vec<Event>,
-    /// Path the session was read from.
+    /// 读取来源路径。
     pub path: PathBuf,
 }
 
-/// Read and verify a whole session log.
+/// 读取并校验整份会话日志。
+///
+/// # Errors
+///
+/// 文件缺失或不可读（IO）、空文件（[SessionError::Empty]）、带 BOM、某行超长、
+/// 某行不是合法 JSON（[SessionError::Corrupt]，带 1-based 行号）、事件校验失败、
+/// seq 不连续或 ts 倒退（[SessionError::Event]）时返回错误。
 pub fn read_session(dir: &Path, id: SessionId) -> Result<LoadedSession> {
     let path = paths::session_file(dir, &id);
     let bytes = std::fs::read(&path)?;
@@ -42,8 +49,8 @@ pub fn read_session(dir: &Path, id: SessionId) -> Result<LoadedSession> {
     }
 
     let mut lines: Vec<&[u8]> = bytes.split(|byte| *byte == b'\n').collect();
-    // A single trailing newline terminates the last line; it is not an empty
-    // line of its own. Any other empty element is a corrupt blank line.
+    // 只有一个结尾换行时它属于最后一行的终止符，不算独立空行；其余空元素都是
+    // 真实空行，即日志损坏（后续反序列化会失败并报出行号）。
     if lines.last().is_some_and(|line| line.is_empty()) {
         lines.pop();
     }
@@ -87,7 +94,13 @@ pub fn read_session(dir: &Path, id: SessionId) -> Result<LoadedSession> {
     })
 }
 
-/// Read and validate only the header line.
+/// 只读取并校验 header 行。
+///
+/// 用于在不装载整份日志的前提下探测会话元信息，因此只读第一行、不扫描后续事件。
+///
+/// # Errors
+///
+/// 文件缺失或不可读、空文件、带 BOM、行超长或 header 校验失败时返回错误。
 pub fn read_header(path: &Path) -> Result<SessionHeader> {
     let file = File::open(path)?;
     let mut reader = BufReader::new(file);
@@ -105,7 +118,7 @@ pub fn read_header(path: &Path) -> Result<SessionHeader> {
     parse_header(&first, path)
 }
 
-/// Parse and validate the header line.
+/// 解析并校验 header 行。
 fn parse_header(bytes: &[u8], path: &Path) -> Result<SessionHeader> {
     check_line_len(bytes)?;
     let header: SessionHeader = serde_json::from_slice(bytes).map_err(|err| {
@@ -118,7 +131,7 @@ fn parse_header(bytes: &[u8], path: &Path) -> Result<SessionHeader> {
     Ok(header)
 }
 
-/// Reject a line the writer would never have produced.
+/// 拒绝写侧根本不会产出的超长行。
 fn check_line_len(line: &[u8]) -> Result<()> {
     if line.len() > MAX_LINE_BYTES {
         return Err(SessionError::LineTooLarge {
@@ -129,7 +142,10 @@ fn check_line_len(line: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// The error for a file that starts with a BOM.
+/// 文件以 BOM 开头时使用的错误。
+///
+/// 带 BOM 几乎一定是被别的编辑器或工具改写过的文件，直接拒绝以免把 BOM 当成
+/// JSON 的第一个字节。
 fn bom_error(path: &Path) -> SessionError {
     SessionError::Header(format!(
         "session log {} starts with a UTF-8 BOM",
@@ -147,9 +163,10 @@ mod tests {
     use drust_core::{RunId, StepId, TraceId, TurnId};
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    // 每个测试用独立的进程内计数器区分临时目录，避免并发跑测试时互相踩。
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
-    /// Unique directory under the system temp dir, removed on drop.
+    /// 系统临时目录下的唯一目录，Drop 时递归删除。
     struct TempDir {
         path: PathBuf,
     }
@@ -192,6 +209,7 @@ mod tests {
         EventIds::step(RunId::new(), TurnId::new(), StepId::new(), TraceId::new())
     }
 
+    // 中间行坏掉时错误必须给出行号（header 算第 1 行），方便人工定位。
     #[test]
     fn corrupt_middle_line_reports_the_right_line_number() {
         let temp = TempDir::new("corrupt");
@@ -226,6 +244,7 @@ mod tests {
         );
     }
 
+    // 0 字节文件既没有 header 也没有事件，两条读取入口都要报 Empty。
     #[test]
     fn empty_file_is_rejected() {
         let temp = TempDir::new("empty");
@@ -251,6 +270,7 @@ mod tests {
         assert!(matches!(err, SessionError::Empty(_)));
     }
 
+    // 只读 header 应与完整读取得到同一份 header。
     #[test]
     fn read_header_returns_line_one() {
         let temp = TempDir::new("header");
@@ -264,6 +284,7 @@ mod tests {
         assert_eq!(read_header(&path).expect("read header"), header);
     }
 
+    // 带 UTF-8 BOM 的日志在两条读取入口上都要被拒绝。
     #[test]
     fn bom_is_rejected() {
         let temp = TempDir::new("bom");
@@ -287,6 +308,7 @@ mod tests {
         assert!(matches!(read_header(&path), Err(SessionError::Header(_))));
     }
 
+    // seq 出现空洞说明有事件丢失或日志被改写，即便后续事件本身合法也不能接受。
     #[test]
     fn a_sequence_gap_is_rejected() {
         let temp = TempDir::new("seq-gap");
@@ -320,6 +342,7 @@ mod tests {
         );
     }
 
+    // 超长行必须在 JSON 解析前就被拒，否则垃圾载荷会先吃掉一次解析尝试。
     #[test]
     fn an_oversized_line_is_rejected_before_parsing() {
         let temp = TempDir::new("oversized");
@@ -335,8 +358,7 @@ mod tests {
                 .expect("append first event");
         }
 
-        // A line the writer would have refused anyway, with garbage payload:
-        // the length check must fire before JSON parsing.
+        // 写侧本来就不会写出这种行，且载荷是垃圾：长度检查必须先于 JSON 解析。
         let mut bytes = std::fs::read(&path).expect("read log");
         bytes.extend(std::iter::repeat_n(b'x', MAX_LINE_BYTES + 1));
         bytes.push(b'\n');

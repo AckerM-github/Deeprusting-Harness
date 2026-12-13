@@ -1,25 +1,24 @@
-//! Fingerprint a fixture set so a suite can prove the recordings were not
-//! silently edited between runs.
+//! 给夹具集合打指纹，让套件能证明录制在各次运行之间没有被悄悄改过。
+//!
+//! 指纹覆盖文件名与字节内容，空集合也有稳定哈希。
 
 use std::fs;
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-/// sha256 over every fixture file, as lowercase hex.
+/// 对每个夹具文件求 sha256，以小写十六进制返回。
 ///
-/// Each entry contributes its file name and its exact bytes, both
-/// length-prefixed, and the entries are sorted before hashing: the order of
-/// the paths argument does not matter, but renaming, adding, removing, or
-/// editing a fixture does. Names are hashed in lossy UTF-8 form, which is
-/// stable for the ASCII fixture names the harness uses.
+/// 每个条目贡献文件名与精确字节，两者都带长度前缀，条目在哈希前排序：paths 的顺序
+/// 无关，但改名、增删、编辑夹具都会改变结果。文件名按有损 UTF-8 参与哈希，对 harness
+/// 使用的 ASCII 夹具名是稳定的。
 ///
-/// Panics when a fixture cannot be read: a suite pointing at a missing file is
-/// misconfigured, and silently hashing around it would hide exactly the drift
-/// this function exists to catch.
+/// # Panics
 ///
-/// The empty slice hashes the empty set and returns a fixed 64-character value,
-/// which makes "no fixtures" a stable checkpoint rather than an accident.
+/// 夹具读不出来时 panic：指向缺失文件的套件是配置错误，静默绕过只会掩盖本函数存在
+/// 的意义——捕获漂移。
+///
+/// 空切片哈希空集，返回固定的 64 字符值，使“没有夹具”成为稳定的检查点而非意外。
 pub fn manifest_hash(paths: &[&Path]) -> String {
     let mut entries: Vec<(String, Vec<u8>)> = paths
         .iter()
@@ -44,6 +43,7 @@ pub fn manifest_hash(paths: &[&Path]) -> String {
     hex::encode(hasher.finalize())
 }
 
+// 取文件名；没有文件名时退回整条路径。
 fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -61,6 +61,7 @@ mod tests {
         fs::write(path, contents).expect("write fixture");
     }
 
+    // 同一集合哈希稳定，与传入顺序无关；增删文件会改变结果。
     #[test]
     fn hash_is_stable_and_ignores_argument_order() {
         let temp = TempDir::create("manifest-stable").expect("temp dir");
@@ -80,6 +81,7 @@ mod tests {
         assert_ne!(manifest_hash(&[]), forward);
     }
 
+    // 任何字节改动都会被检测到，哪怕长度不变。
     #[test]
     fn editing_a_fixture_changes_the_hash() {
         let temp = TempDir::create("manifest-edit").expect("temp dir");
@@ -91,7 +93,7 @@ mod tests {
         let after = manifest_hash(&[&fixture]);
         assert_ne!(before, after);
 
-        // Same byte length, different content, must still be detected.
+        // 字节长度相同、内容不同，也必须被检测出来。
         write(&fixture, "{\"text\":\"hullo\"}\n");
         let same_length = manifest_hash(&[&fixture]);
         assert_ne!(before, same_length);
@@ -102,6 +104,7 @@ mod tests {
         );
     }
 
+    // 改名也会改变哈希：文件名参与指纹。
     #[test]
     fn renaming_a_fixture_changes_the_hash() {
         let temp = TempDir::create("manifest-rename").expect("temp dir");

@@ -1,8 +1,9 @@
-//! The projections this crate ships.
+//! 本 crate 内置的投影（projection）。
 //!
-//! Each one narrows the folded session to one document a surface renders: the
-//! transcript pane, the task panel, the approval dialog, the deliverable list,
-//! and the session header line.
+//! 每个投影把折叠后的会话收窄成一个界面文档：消息记录、待办、任务面板、审批
+//! 对话框、交付物列表、会话标题行等。投影只读 [`SessionView`]，不负责折叠日志、
+//! 不定义 wire 消息格式（见 `wire`），也不做注册与查找（由 `Registry` 负责）；
+//! 输出字段名由各自 `Serialize` 结构决定，改名会破坏前端契约。
 
 use drust_session::SessionView;
 use serde::Serialize;
@@ -11,7 +12,7 @@ use serde_json::Value;
 use crate::wire::WireMessage;
 use crate::{to_json, Projection, Registry};
 
-/// Registers every built-in projection on `registry`.
+/// 把所有内置投影注册到 `registry` 上。
 pub(crate) fn register(registry: &mut Registry) {
     registry
         .register(Transcript)
@@ -26,7 +27,7 @@ pub(crate) fn register(registry: &mut Registry) {
         .register(Questions);
 }
 
-/// The rendered message transcript.
+/// 渲染后的消息记录。
 pub(crate) struct Transcript;
 
 impl Projection for Transcript {
@@ -46,7 +47,7 @@ impl Projection for Transcript {
     }
 }
 
-/// The task list written by the model.
+/// 模型写下的待办清单。
 pub(crate) struct Todos;
 
 impl Projection for Todos {
@@ -91,7 +92,7 @@ impl Projection for Todos {
     }
 }
 
-/// The task panel: task states and their handoffs.
+/// 任务面板：任务状态及其交接（handoff）。
 pub(crate) struct Tasks;
 
 impl Projection for Tasks {
@@ -154,7 +155,7 @@ impl Projection for Tasks {
     }
 }
 
-/// The approvals that still block the run.
+/// 仍在阻塞运行的审批。
 pub(crate) struct Approvals;
 
 impl Projection for Approvals {
@@ -192,7 +193,7 @@ impl Projection for Approvals {
     }
 }
 
-/// The files the model presented.
+/// 模型展示过的文件。
 pub(crate) struct Deliverables;
 
 impl Projection for Deliverables {
@@ -226,7 +227,7 @@ impl Projection for Deliverables {
     }
 }
 
-/// The session's identity line.
+/// 会话的身份行。
 pub(crate) struct Session;
 
 impl Projection for Session {
@@ -254,7 +255,7 @@ impl Projection for Session {
         })
     }
 }
-/// The standing goal, if the log ever recorded one.
+/// 常驻目标（如果日志记录过）。
 pub(crate) struct Goal;
 
 impl Projection for Goal {
@@ -286,7 +287,7 @@ impl Projection for Goal {
     }
 }
 
-/// Whether the session is in plan mode.
+/// 会话是否处于计划模式。
 pub(crate) struct PlanMode;
 
 impl Projection for PlanMode {
@@ -310,10 +311,10 @@ impl Projection for PlanMode {
     }
 }
 
-/// The questions still waiting for an answer.
+/// 仍在等待回答的提问。
 pub(crate) struct Questions;
 
-/// The working-tree diff the last turn left behind.
+/// 上一轮留下的工作区 diff。
 pub(crate) struct Workspace;
 
 impl Projection for Workspace {

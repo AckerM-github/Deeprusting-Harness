@@ -1,11 +1,14 @@
-/* 定时任务面板：SglyBot 的单色卡面，只用 tokens 里的变量，不引额外依赖。 */
+/* 定时任务面板：单色卡面，只用 tokens 里的变量，不引额外依赖。
+ * 设置弹窗里的一块区域：列表 + 新建表单，主题切换靠变量自动跟随。 */
 
+/* 面板外壳：顶部发丝线把它与上一节分开 */
 .panel {
   margin-top: 16px;
   padding-top: 14px;
   border-top: 1px solid var(--dr-hairline);
 }
 
+/* 面板头：标题与状态行左右对齐 */
 .head {
   display: flex;
   align-items: baseline;
@@ -26,6 +29,7 @@
   overflow-wrap: anywhere;
 }
 
+/* 任务列表：一行一张浅色卡片 */
 .list {
   display: flex;
   flex-direction: column;
@@ -35,6 +39,7 @@
   list-style: none;
 }
 
+/* 列表行：两列网格（内容 / 操作），prompt 横跨整行 */
 .row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -85,6 +90,7 @@
   background: var(--dr-hover);
 }
 
+/* 新建表单：标签 + 输入 + 底部按钮 */
 .form {
   display: flex;
   flex-direction: column;
@@ -100,6 +106,7 @@
   color: var(--dr-muted-fg);
 }
 
+/* 文本域 / 输入框：边框与底色跟随主题 */
 .textarea,
 .input {
   width: 100%;
@@ -120,12 +127,14 @@
   border-color: var(--dr-accent);
 }
 
+/* 两列并排的短输入（如时间、间隔） */
 .inputs {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 8px;
 }
 
+/* 表单底部：主按钮 + 行内说明 */
 .foot {
   display: flex;
   align-items: flex-start;
@@ -155,6 +164,7 @@
   color: var(--dr-faint);
 }
 
+/* 窄窗口：两列都塌成一列 */
 @media (max-width: 720px) {
   .inputs {
     grid-template-columns: minmax(0, 1fr);

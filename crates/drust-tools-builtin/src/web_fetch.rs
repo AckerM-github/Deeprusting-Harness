@@ -1,10 +1,10 @@
-//! `web_fetch`: read a web page as text.
+//! `web_fetch`：把网页读成文本。
 //!
-//! The tool sends a single GET request and returns a compact JSON document with
-//! the final URL, the status, the content type, the extracted text, and a
-//! truncation flag. Only `http` and `https` URLs are accepted; anything else is
-//! refused before a connection is attempted. A request is not routed through the
-//! workspace sandbox: the machine firewall is the only boundary.
+//! 工具只发一次 GET，返回一个紧凑 JSON：最终 URL、状态码、Content-Type、
+//! 抽取出的文本与截断标记。只接受 `http`/`https`，其它协议在尝试连接前就拒绝。
+//! 请求不经过工作区沙箱：机器防火墙是唯一边界。
+//! 关键不变量：失败也是结构化 JSON（带 error 字段），而非 Err；
+//! 响应体与返回文本都有硬上限，命中任一项即 truncated=true。
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -15,32 +15,32 @@ use serde_json::{json, Value};
 
 use drust_tools::{Result, Tool, ToolContext, ToolError, ToolOutcome};
 
-/// Maximum time a whole request may take, redirects and body included.
+/// 单次请求的总超时 30 秒，含重定向与读取 body 的时间。
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// Maximum number of redirects followed before the request fails.
+/// 最多跟随 5 次重定向，超过即失败。
 const MAX_REDIRECTS: usize = 5;
-/// Hard cap on bytes read from a response body; the excess is discarded.
+/// 从响应体读取的字节硬上限（512 KiB），超出部分直接丢弃。
 const MAX_BODY_BYTES: usize = 512 * 1024;
-/// A declared `Content-Length` above this is refused before the body arrives.
+/// 声明的 `Content-Length` 超过该值（16 MiB）时，在 body 到达前就拒绝。
 ///
-/// The body cap alone would still start downloading a declared multi-gigabyte
-/// response, so an absurd declaration is reported as `too_large` instead.
+/// 只靠读取上限仍会开始下载一个声称几 GB 的响应，所以对荒谬声明直接报 `too_large`。
 const MAX_DECLARED_BYTES: u64 = 16 * 1024 * 1024;
-/// Default number of text characters returned to the model.
+/// 返回给模型的默认文本字符数（20000）。
 const DEFAULT_MAX_CHARS: usize = 20_000;
-/// User agent sent with every request.
+/// 每个请求携带的 User-Agent，版本号来自 crate 元数据。
 const USER_AGENT: &str = concat!("DeepRusting/", env!("CARGO_PKG_VERSION"));
-/// Tags whose contents are never visible text.
+/// 内容永远不算可见文本的标签名（小写比较），整体丢弃而不是只去标签。
 const HIDDEN_ELEMENTS: [&str; 6] = ["script", "style", "nav", "header", "footer", "aside"];
 
+// 统一的参数错误构造：保持文案一致。
 fn invalid(message: impl Into<String>) -> ToolError {
     ToolError::InvalidArgs(message.into())
 }
 
-/// The shared HTTP client, built once.
+/// 进程内共享的 HTTP 客户端，只构建一次。
 ///
-/// Building the client is fallible (TLS provider, resolver), so the failure is
-/// kept as a readable string and returned to the model instead of panicking.
+/// 构建可能失败（TLS provider、resolver），失败信息保存成可读字符串返回给模型，
+/// 而不是 panic；之后每次调用都复用同一个客户端。
 fn client() -> std::result::Result<&'static Client, String> {
     static CLIENT: OnceLock<std::result::Result<Client, String>> = OnceLock::new();
     CLIENT
@@ -49,8 +49,7 @@ fn client() -> std::result::Result<&'static Client, String> {
                 .timeout(REQUEST_TIMEOUT)
                 .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
                 .user_agent(USER_AGENT)
-                // A small idle pool keeps sequential calls cheap without holding
-                // many keep-alive connections open.
+                // 小的空闲连接池让连续调用便宜，又不会长期攥着一堆 keep-alive 连接。
                 .pool_max_idle_per_host(2)
                 .build()
                 .map_err(|err| err.to_string())
@@ -59,6 +58,7 @@ fn client() -> std::result::Result<&'static Client, String> {
         .map_err(Clone::clone)
 }
 
+// url 只做形状校验；协议与主机交给后面的 Url 解析，便于给出更精确的错误码。
 fn parse_url(args: &Value) -> Result<String> {
     let raw = args
         .get("url")
@@ -72,6 +72,7 @@ fn parse_url(args: &Value) -> Result<String> {
     Ok(raw.to_string())
 }
 
+// max_chars 可选；0 视为非法，超出 usize 的取值饱和为 usize::MAX。
 fn parse_max_chars(args: &Value) -> Result<usize> {
     let Some(value) = args.get("max_chars") else {
         return Ok(DEFAULT_MAX_CHARS);
@@ -85,6 +86,7 @@ fn parse_max_chars(args: &Value) -> Result<usize> {
     Ok(usize::try_from(chars).unwrap_or(usize::MAX))
 }
 
+// 失败也返回结构化 JSON（url/error/message），模型可以稳定地按字段判断。
 fn error_result(url: &str, code: &str, message: impl Into<String>) -> ToolOutcome {
     ToolOutcome::error(
         json!({
@@ -96,6 +98,7 @@ fn error_result(url: &str, code: &str, message: impl Into<String>) -> ToolOutcom
     )
 }
 
+// HTTP 非 2xx 单独一种错误形状：额外带上 status 与 content_type。
 fn http_error_result(
     url: &str,
     status: u16,
@@ -114,6 +117,7 @@ fn http_error_result(
     )
 }
 
+// 把 reqwest 错误细分成 timeout / 连接失败 / 重定向过多，便于模型区分重试策略。
 fn request_error(url: &str, err: &reqwest::Error) -> ToolOutcome {
     if err.is_timeout() {
         return error_result(
@@ -135,6 +139,7 @@ fn request_error(url: &str, err: &reqwest::Error) -> ToolOutcome {
     error_result(url, "http_error", message)
 }
 
+// 缺失或非 ASCII 时退化为空串，后续按非 HTML 处理。
 fn content_type_of(response: &reqwest::Response) -> String {
     response
         .headers()
@@ -144,6 +149,7 @@ fn content_type_of(response: &reqwest::Response) -> String {
         .to_string()
 }
 
+// 只看 MIME 主类型，忽略 `charset` 等参数。
 fn is_html(content_type: &str) -> bool {
     content_type
         .split(';')
@@ -151,6 +157,7 @@ fn is_html(content_type: &str) -> bool {
         .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/html"))
 }
 
+// 按字符（char_indices）裁剪，绝不切开 UTF-8 多字节字符。
 fn clip_text(text: &str, max_chars: usize) -> (String, bool) {
     match text.char_indices().nth(max_chars) {
         Some((index, _)) => (text[..index].to_string(), true),
@@ -158,11 +165,10 @@ fn clip_text(text: &str, max_chars: usize) -> (String, bool) {
     }
 }
 
-/// Reduce HTML to readable text.
+/// 把 HTML 降级成可读文本。
 ///
-/// This is a deliberate approximation, not a parser: hidden elements are
-/// dropped whole, tags become spaces, the common entities are decoded, and
-/// whitespace is collapsed. Anything more would need an HTML parser dependency.
+/// 这是有意的近似而不是解析器：隐藏元素整体丢弃、标签变成空格、常见实体解码、
+/// 空白折叠；再精确就需要引入 HTML 解析依赖，超出本工具职责。
 fn extract_text(html: &str) -> String {
     let visible = remove_hidden_elements(html);
     let stripped = strip_tags(&visible);
@@ -170,10 +176,10 @@ fn extract_text(html: &str) -> String {
     normalize_whitespace(&decoded)
 }
 
-/// Drop comments and the contents of hidden elements.
+/// 删除注释与隐藏元素的内容。
 ///
-/// The scan works on an ASCII-lowercased copy so byte offsets stay valid in the
-/// original string for every byte (ASCII lowercasing never changes the length).
+/// 扫描在 ASCII 小写副本上进行，因此字节偏移对原串同样有效
+/// （ASCII 小写不改变长度），切片始终落在字符边界上。
 fn remove_hidden_elements(html: &str) -> String {
     let lower = html.to_ascii_lowercase();
     let bytes = lower.as_bytes();
@@ -192,6 +198,7 @@ fn remove_hidden_elements(html: &str) -> String {
                     copied = start + 4 + end + 3;
                     pos = copied;
                 }
+                // 找不到闭合标签说明页面被截断，保守地丢弃到文末。
                 None => {
                     copied = bytes.len();
                     pos = bytes.len();
@@ -229,8 +236,8 @@ fn remove_hidden_elements(html: &str) -> String {
     out
 }
 
-/// The lowercased tag name starting at the `<` at `start`, plus the index just
-/// after it. `None` when the `<` does not begin a plausible tag.
+/// 从 `start` 处的 `<` 解析出（已小写的）标签名及其结束下标；
+/// `<` 不像标签开头（如 `a < b`）时返回 None。
 fn tag_name(lower: &str, start: usize) -> Option<(String, usize)> {
     let bytes = lower.as_bytes();
     let mut index = start + 1;
@@ -251,12 +258,14 @@ fn tag_name(lower: &str, start: usize) -> Option<(String, usize)> {
     Some((lower[name_start..index].to_string(), index))
 }
 
-/// The index just past the `>` closing the tag whose name ends at `from`.
+/// 返回结束当前标签的 `>` 之后的下标；没有 `>` 时返回 None。
 fn tag_end(lower: &str, from: usize) -> Option<usize> {
     lower[from..].find('>').map(|end| from + end + 1)
 }
 
-/// The index just past the closing tag for `name`, if one exists.
+/// 若存在，返回 `name` 对应闭合标签之后的下标。
+///
+/// 必须校验标签名边界：`</scripts` 不能被当作 `</script`。
 fn find_closing(lower: &str, from: usize, name: &str) -> Option<usize> {
     let pattern = format!("</{name}");
     let mut search = from;
@@ -275,7 +284,7 @@ fn find_closing(lower: &str, from: usize, name: &str) -> Option<usize> {
     None
 }
 
-/// Replace every tag with a space, keeping the text between tags.
+/// 把每个标签替换成一个空格，保留标签之间的文本。
 fn strip_tags(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
@@ -294,10 +303,10 @@ fn strip_tags(html: &str) -> String {
     out
 }
 
-/// Decode the small set of entities the tool promises to understand.
+/// 只解码工具承诺理解的一小撮实体。
 ///
-/// `&amp;` is decoded last so an encoded entity such as `&amp;lt;` comes out as
-/// the literal text `&lt;` instead of being decoded twice.
+/// `&amp;` 最后解码，因此 `&amp;lt;` 这类编码实体得到的是字面量 `&lt;`，
+/// 而不会被解码两次。
 fn decode_entities(text: &str) -> String {
     let mut decoded = text.to_string();
     for (entity, replacement) in [
@@ -314,11 +323,12 @@ fn decode_entities(text: &str) -> String {
     decoded.replace("&amp;", "&")
 }
 
+// 折叠所有空白为单个空格：HTML 排版用的空白对阅读理解没有意义。
 fn normalize_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Fetch a URL and return its text.
+/// 抓取 URL 并返回其文本的工具。
 pub struct WebFetch;
 
 #[async_trait::async_trait]
@@ -368,6 +378,7 @@ impl Tool for WebFetch {
         match url.scheme() {
             "http" | "https" => {}
             other => {
+                // 不支持的协议在建立连接之前就拒绝，避免 file:// 读到本地文件。
                 return Ok(error_result(
                     &raw_url,
                     "unsupported_scheme",
@@ -415,6 +426,7 @@ impl Tool for WebFetch {
             .content_length()
             .filter(|length| *length > MAX_DECLARED_BYTES)
         {
+            // 先按声明长度快速拒绝，避免为超大文件真的开始下载。
             return Ok(error_result(
                 &final_url,
                 "too_large",
@@ -426,6 +438,7 @@ impl Tool for WebFetch {
 
         let mut body = Vec::new();
         let mut truncated = false;
+        // 边读边计数：超过 MAX_BODY_BYTES 就截断并标记 truncated，不再继续读。
         loop {
             match response.chunk().await {
                 Ok(Some(chunk)) => {
@@ -443,6 +456,7 @@ impl Tool for WebFetch {
         }
 
         let raw_text = String::from_utf8_lossy(&body);
+        // HTML 走降级抽取，其余（text/plain、JSON 等）原样返回。
         let text = if is_html(&content_type) {
             extract_text(&raw_text)
         } else {
@@ -464,6 +478,7 @@ impl Tool for WebFetch {
     }
 }
 
+// 测试用回环 TCP 服务器覆盖文本抽取、重定向、错误分类、大小上限与请求形状。
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -476,16 +491,16 @@ mod tests {
 
     use super::*;
 
+    // 通过完整注册表调用，顺带验证工具名与注册路径。
     fn registry() -> Registry {
         let mut registry = Registry::new();
         crate::register_builtin(&mut registry).unwrap();
         registry
     }
 
-    /// Start a loopback HTTP server for the duration of one test.
+    /// 在一个测试的生命周期内启动回环 HTTP 服务器。
     ///
-    /// `handler` receives the raw request text and returns the raw response
-    /// bytes, which keeps the test in control of status lines and headers.
+    /// `handler` 收到原始请求文本、返回原始响应字节，让测试完全掌控状态行与响应头。
     async fn serve(
         handler: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static,
     ) -> (String, JoinHandle<()>) {
@@ -522,6 +537,7 @@ mod tests {
         (format!("http://{addr}"), task)
     }
 
+    // 拼一个带 Content-Length 与 Connection: close 的最小 HTTP 响应。
     fn response(status: &str, content_type: &str, body: &str) -> Vec<u8> {
         let head = format!(
             "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -532,6 +548,7 @@ mod tests {
         bytes
     }
 
+    // 拼一个 302 重定向响应。
     fn redirect(location: &str) -> Vec<u8> {
         format!(
             "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -539,10 +556,12 @@ mod tests {
         .into_bytes()
     }
 
+    // 从请求行取路径，供 handler 按路径分流。
     fn path_of(request: &str) -> String {
         request.split_whitespace().nth(1).unwrap_or("/").to_string()
     }
 
+    // 用临时 cwd 调用一次 web_fetch，返回原始结果。
     async fn fetch(args: Value) -> ToolOutcome {
         let dir = tempfile::tempdir().unwrap();
         registry()
@@ -551,10 +570,12 @@ mod tests {
             .unwrap()
     }
 
+    // 把工具结果的 JSON 正文解析回来，便于按字段断言。
     fn payload(outcome: &ToolOutcome) -> Value {
         serde_json::from_str(&outcome.content).unwrap()
     }
 
+    // HTML 的可见文本被保留，隐藏元素（脚本/样式/导航/页眉页脚）被丢弃。
     #[tokio::test]
     async fn fetches_html_and_extracts_visible_text() {
         let body = "<html><head><title>T</title><script>var leak = LEAK;</script><style>.hidden{}</style></head><body><header>TOP-HEADER</header><nav>SIDE-NAV</nav><main><h1>Hello &amp; welcome</h1><p>DeepRusting &mdash; fetch works.</p></main><footer>BOTTOM-FOOTER</footer><aside>ASIDE-NOTE</aside></body></html>";
@@ -588,6 +609,7 @@ mod tests {
         }
     }
 
+    // 跟随重定向，返回的 url 是最终地址。
     #[tokio::test]
     async fn follows_redirects_to_the_final_url() {
         let (base, _server) = serve(|request| match path_of(request).as_str() {
@@ -608,6 +630,7 @@ mod tests {
             .contains("final destination"));
     }
 
+    // 非 2xx 状态码映射为 http_error，并带上状态码。
     #[tokio::test]
     async fn http_error_status_is_reported() {
         let (base, _server) =
@@ -620,6 +643,7 @@ mod tests {
         assert!(value["message"].as_str().unwrap().contains("404"));
     }
 
+    // 响应体超过 512 KiB 时截断并置 truncated。
     #[tokio::test]
     async fn oversized_response_body_is_truncated() {
         let body = "a".repeat(600 * 1024);
@@ -631,6 +655,7 @@ mod tests {
         assert_eq!(value["text"].as_str().unwrap().len(), MAX_BODY_BYTES);
     }
 
+    // 声明长度超过 16 MiB 时直接 refused，不下载 body。
     #[tokio::test]
     async fn declared_oversized_body_is_refused() {
         let (base, _server) = serve(|_request| {
@@ -644,6 +669,7 @@ mod tests {
         assert_eq!(payload(&outcome)["error"], json!("too_large"));
     }
 
+    // 非 http/https 协议在连接前被拒绝。
     #[tokio::test]
     async fn unsupported_schemes_are_refused() {
         for url in ["file:///C:/Windows/win.ini", "ftp://example.com/file"] {
@@ -655,6 +681,7 @@ mod tests {
         }
     }
 
+    // 参数形状错误：坏 URL 走 JSON 错误，缺 url 与坏 max_chars 走 InvalidArgs。
     #[tokio::test]
     async fn malformed_arguments_are_invalid_args_errors() {
         let outcome = fetch(json!({ "url": "not a url" })).await;
@@ -679,6 +706,7 @@ mod tests {
         assert!(matches!(error, ToolError::InvalidArgs(_)), "got {error:?}");
     }
 
+    // 连接失败给出可读的 http_error 消息。
     #[tokio::test]
     async fn connection_failures_are_readable_errors() {
         let outcome = fetch(json!({ "url": "http://127.0.0.1:1/" })).await;
@@ -689,6 +717,7 @@ mod tests {
         assert!(message.contains("127.0.0.1"), "{message}");
     }
 
+    // max_chars 超限裁剪文本并置 truncated。
     #[tokio::test]
     async fn max_chars_clips_the_text() {
         let (base, _server) =
@@ -700,6 +729,7 @@ mod tests {
         assert_eq!(value["truncated"], json!(true));
     }
 
+    // schema 声明 url 必填、对象封闭、max_chars 有下限与默认值。
     #[test]
     fn schema_describes_the_arguments() {
         let registry = registry();
@@ -723,6 +753,7 @@ mod tests {
         );
     }
 
+    // 只发 GET，并带上项目自己的 User-Agent。
     #[tokio::test]
     async fn sends_only_get_with_the_project_user_agent() {
         let (base, _server) = serve(|request| response("200 OK", "text/plain", request)).await;

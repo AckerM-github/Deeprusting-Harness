@@ -1,5 +1,4 @@
-//! What the loop does with `ask_user_question`: it asks, records both halves,
-//! and never executes the tool.
+//! 循环如何处理 `ask_user_question`：去问、把问答两半都记进日志，且绝不执行该工具。
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -17,6 +16,7 @@ use drust_session::{
 };
 use drust_tools::{Registry, Tool, ToolContext, ToolError, ToolOutcome};
 
+/// 逐条吐出预设回复的 provider。
 struct Scripted {
     replies: Mutex<VecDeque<ModelReply>>,
 }
@@ -69,7 +69,7 @@ fn done_reply() -> ModelReply {
     reply("done", vec![], FinishReason::Stop)
 }
 
-/// Stands in for the real tool: the loop must answer for it, never call it.
+/// 顶替真实工具：循环必须替它作答，绝不调用它。
 struct AskTool;
 
 #[async_trait]
@@ -95,6 +95,7 @@ impl Tool for AskTool {
     }
 }
 
+/// 总是返回同一个答案的 asker。
 struct Fixed(QuestionAnswer);
 
 #[async_trait]
@@ -140,6 +141,7 @@ fn results(events: &[Event]) -> Vec<&ToolResultData> {
         .collect()
 }
 
+/// 跑一轮「问一次 → 再收尾」，返回临时目录、会话写入器与结果。
 async fn run_once(
     asker: Option<QuestionAnswer>,
     arguments: &str,
@@ -157,6 +159,7 @@ async fn run_once(
     (dir, writer, result)
 }
 
+/// 已回答的问题：事件顺序为 tool.call → question.requested → question.answered → tool.result，答案即工具结果。
 #[tokio::test]
 async fn an_answered_question_lands_as_its_tool_result() {
     let (_dir, writer, result) = run_once(
@@ -197,6 +200,7 @@ async fn an_answered_question_lands_as_its_tool_result() {
     assert!(view.state.pending_questions.is_empty());
 }
 
+/// 用户关闭提问：结果带错误码 question_dismissed，折叠后没有遗留待答问题。
 #[tokio::test]
 async fn a_dismissed_question_is_a_failed_result() {
     let (_dir, writer, result) = run_once(
@@ -221,6 +225,7 @@ async fn a_dismissed_question_is_a_failed_result() {
     assert!(view.state.pending_questions.is_empty());
 }
 
+/// 没有 asker 时提问失败关闭（question_unavailable），但仍记录 question.answered。
 #[tokio::test]
 async fn without_an_asker_the_question_fails_closed() {
     let (_dir, writer, _) = run_once(None, r#"{"question":"anyone there?"}"#).await;
@@ -231,10 +236,11 @@ async fn without_an_asker_the_question_fails_closed() {
         results[0].error_code.as_deref(),
         Some("question_unavailable")
     );
-    // The question was still recorded, so the log shows what the model wanted.
+    // 问题仍然被记录，日志因此能看出模型想问什么。
     assert!(names(&loaded.events).contains(&"question.answered"));
 }
 
+/// 空问题在发问之前就被拒：无 question.* 事件，结果错误码为 invalid_arguments。
 #[tokio::test]
 async fn an_empty_question_is_rejected_before_asking() {
     let (_dir, writer, result) = run_once(

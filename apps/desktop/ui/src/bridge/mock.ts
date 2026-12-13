@@ -1,6 +1,8 @@
-/* DeepRusting — Mock 实现（web/js/bridge.js createMockBridge 的移植）。
- * 内存会话 + timer 驱动的流式事件：file:// 预览用，不读写磁盘。
- * ?mock=chat 打开内置示例会话，否则打开空会话展示 hero。 */
+/** DeepRusting — Bridge 的 Mock 实现：纯内存会话 + timer 驱动的假流式事件。
+ * 用途是浏览器/file:// 预览与 e2e，不读写磁盘、不发网络请求。
+ * 与 Tauri 实现同接口；行为上故意保留缺口（审批无法真正放行、窗口操作无效），
+ * 预览就能看到这些分支的真实表现。URL 带 ?mock=chat 时默认打开内置示例会话。
+ */
 
 import type {
   Bridge,
@@ -21,9 +23,11 @@ import type {
   WireMessage,
 } from "../types";
 
+/** 内存会话；hidden 的子会话（agent team 成员）不列进侧栏，但可以 sessionLoad。 */
 type MockSession = SessionSummary & { cwd: string; hidden?: boolean };
 type DraftSession = SessionSummary & { draft: true; cwd: string };
 
+/** 假回复里那次工具调用的形态。 */
 interface MockReplyTool {
   name: string;
   arguments: string;
@@ -32,6 +36,7 @@ interface MockReplyTool {
   durationMs: number;
 }
 
+/** 一次假回复的脚本：思考、开场、一次工具调用、收尾。 */
 interface MockReply {
   reasoning: string;
   intro: string;
@@ -39,6 +44,7 @@ interface MockReply {
   outro: string;
 }
 
+/** Mock 的全部持久数据；键是 sessionId。 */
 interface MockStore {
   sessions: MockSession[];
   messages: Record<string, WireMessage[]>;
@@ -46,11 +52,13 @@ interface MockStore {
   projections: Record<string, Record<string, unknown>>;
 }
 
+/** 流式脚本的一步；delay 是执行后到下一步的等待毫秒。 */
 interface MockStep {
   fn: () => void;
   delay?: number;
 }
 
+/** 正在跑的一轮；cancel 会立刻收尾并发 turn_finished。 */
 interface MockActive {
   cancel: () => void;
 }
@@ -59,10 +67,12 @@ interface MockActive {
 const BT3 = String.fromCharCode(96, 96, 96);
 const BT1 = String.fromCharCode(96);
 
+/** 行内代码；用 BT1 拼出来保持和旧页面一致。 */
 function q(text: string): string {
   return BT1 + text + BT1;
 }
 
+/** 代码围栏；body 传数组时按行拼接。 */
 function fence(lang: string, body: string | string[]): string {
   const text = Array.isArray(body) ? body.join("\n") : body;
   return BT3 + lang + "\n" + text + "\n" + BT3;
@@ -98,6 +108,7 @@ function mockNextAt(everySecs: number | null, at: string | null, base: number): 
   return base + (everySecs && everySecs > 0 ? everySecs : 3600);
 }
 
+/** 搜索片段：命中处前后各留 40 字，超出部分用省略号。 */
 function mockSnippet(text: string, query: string): string {
   const source = String(text || "");
   const needle = String(query || "");
@@ -113,6 +124,7 @@ function mockDay(offsetDays: number): string {
   return date.toISOString().slice(0, 10);
 }
 
+/** 把文本切成 size 个字符一片，模拟流式 delta。 */
 function chunks(text: string, size: number): string[] {
   const chars = Array.from(String(text));
   const step = size || 4;
@@ -123,6 +135,7 @@ function chunks(text: string, size: number): string[] {
   return out;
 }
 
+/** 构造内置演示数据：一个空会话、一个多轮技术对话、三个 agent team 子会话。 */
 function buildMockStore(): MockStore {
   const base = mockNowSeconds();
   const sessions: MockSession[] = [];
@@ -396,6 +409,7 @@ function buildMockStore(): MockStore {
   };
 }
 
+/** 按用户输入拼一段看起来合理的假回复；只取前 24 字做引用，避免脚本太长。 */
 function buildReply(prompt: string): MockReply {
   const trimmed = String(prompt || "").replace(/\s+/g, " ").trim();
   const short = trimmed.length > 24 ? trimmed.slice(0, 24) + "……" : trimmed;
@@ -439,6 +453,11 @@ function buildReply(prompt: string): MockReply {
   };
 }
 
+/**
+ * 创建内存版 Bridge。
+ * 所有状态活在闭包里；每次 createBridge 得到独立的一份，刷新页面即重置。
+ * @returns 与 Tauri 桥同接口、kind 为 mock 的实现
+ */
 export function createMockBridge(): Bridge {
   const store = buildMockStore();
   let active: MockActive | null = null;
@@ -506,6 +525,7 @@ export function createMockBridge(): Bridge {
     return null;
   }
 
+  /** 找到会话，不存在就建一个草稿占位：允许先提交再落会话。 */
   function ensureSession(id: string): MockSession {
     const found = findSession(id);
     if (found) return found;
@@ -516,6 +536,7 @@ export function createMockBridge(): Bridge {
     return session;
   }
 
+  /** 追加消息并维护 seq/messageCount/lastSeq；首条用户消息顺便当标题。 */
   function pushMessage(sessionId: string, message: WireMessage): MockSession {
     const session = ensureSession(sessionId);
     const list = store.messages[sessionId] || (store.messages[sessionId] = []);
@@ -531,6 +552,10 @@ export function createMockBridge(): Bridge {
     return session;
   }
 
+  /**
+   * 跑一轮假 turn：按脚本逐步 emit 事件，最后 resolve Promise。
+   * 关键点：只能有一个 active run；取消时也必须补发 turn_finished，否则 UI 会一直转圈。
+   */
   function submit(
     sessionId: string | null,
     prompt: string,
@@ -542,6 +567,7 @@ export function createMockBridge(): Bridge {
     const runId = "mock-run-" + runCounter;
     const callId = "mock-call-" + runCounter;
     const reply = buildReply(prompt);
+    /* 输入里带“失败/报错/error”时走错误分支，方便预览错误条与 429 提示。 */
     const shouldFail = /失败|报错|error/i.test(String(prompt || ""));
     let timers: number[] = [];
     let cancelled = false;
@@ -553,6 +579,7 @@ export function createMockBridge(): Bridge {
       resolveFinish = resolve;
     });
 
+    /** 统一出口：done 之后不再发事件，回调抛错也不能打断 mock 自己。 */
     function emit(event: TurnEvent): void {
       if (done) return;
       try {
@@ -562,6 +589,7 @@ export function createMockBridge(): Bridge {
       }
     }
 
+    /** 记下 timer，取消时统一清理，避免取消后仍有步骤在跑。 */
     function later(fn: () => void, ms: number): void {
       timers.push(setTimeout(fn, ms));
     }
@@ -571,6 +599,7 @@ export function createMockBridge(): Bridge {
       timers = [];
     }
 
+    /** 收尾：清 timer、发 turn_finished、resolve Promise；重复调用是 no-op。 */
     function finalize(status: string, reason: TurnReason, finalText?: string): void {
       if (done) return;
       clearTimers();
@@ -585,6 +614,7 @@ export function createMockBridge(): Bridge {
       if (resolveFinish) resolveFinish({ sessionId: session.id, runId, status, finalText: body });
     }
 
+    /** 成功收尾前把 assistant + tool 两条消息写进内存会话，模拟落盘。 */
     function persist(): void {
       pushMessage(session.id, {
         role: "assistant",
@@ -706,6 +736,7 @@ export function createMockBridge(): Bridge {
       },
     });
 
+    /** 递归执行下一步；done/cancelled 后立即停，避免取消后继续 emit。 */
     function runNext(): void {
       if (cancelled || done) return;
       const step = steps.shift();
@@ -716,6 +747,7 @@ export function createMockBridge(): Bridge {
       }
     }
 
+    /* active 只允许一轮：新提交前旧 run 必须已经结束。 */
     active = {
       cancel: () => {
         if (done) return;
@@ -742,6 +774,7 @@ export function createMockBridge(): Bridge {
       return Promise.resolve(schedules.map((schedule) => ({ ...schedule })));
     },
 
+    /* 校验与 Rust 侧一致：必须有 prompt，且 everySecs 与 at 至少给一个。 */
     scheduleCreate(input: ScheduleInput): Promise<ScheduleEntry> {
       const prompt = String(input.prompt ?? "").trim();
       if (!prompt) return Promise.reject(new Error("a schedule needs a prompt"));
@@ -782,6 +815,7 @@ export function createMockBridge(): Bridge {
       return Promise.resolve(schedules.length !== before);
     },
 
+    /* 侧栏只显示有消息、非 hidden 的会话，按创建时间倒序。 */
     sessionList(): Promise<SessionSummary[]> {
       return Promise.resolve(
         store.sessions
@@ -820,6 +854,10 @@ export function createMockBridge(): Bridge {
       return Promise.resolve(session);
     },
 
+    /**
+     * 选择启动时打开的会话：?mock=chat 优先开有消息的示例会话；
+     * 否则找空会话展示 hero；都没有则返回 null，让 App 开本地草稿。
+     */
     pickInitialSession(sessions: SessionSummary[]): string | null {
       let wantChat = false;
       try {
@@ -889,6 +927,7 @@ export function createMockBridge(): Bridge {
       return Promise.resolve(() => {});
     },
 
+    /* 删除会话同时清掉消息与压缩标记，避免残留数据把已删会话“复活”。 */
     sessionDelete(sessionId: string): Promise<boolean> {
       const index = store.sessions.findIndex((session) => session.id === sessionId);
       if (index < 0) return Promise.reject(new Error("unknown session"));
@@ -898,6 +937,7 @@ export function createMockBridge(): Bridge {
       return Promise.resolve(true);
     },
 
+    /* 标题限制与 Rust 侧一致：非空、最长 60 个字符（按字符数不是字节数）。 */
     sessionRename(sessionId: string, title: string): Promise<boolean> {
       const trimmed = String(title ?? "").trim();
       if (!trimmed) return Promise.reject(new Error("a session title cannot be empty"));
@@ -924,6 +964,7 @@ export function createMockBridge(): Bridge {
       });
     },
 
+    /* 线性扫描所有消息；多取一条用来判断是否 truncated。 */
     sessionSearch(query: string, limit?: number): Promise<SearchResults> {
       const needle = String(query ?? "").trim();
       const maxHits = limit == null ? 20 : limit;

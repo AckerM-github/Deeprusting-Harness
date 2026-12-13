@@ -1,43 +1,42 @@
-/* DeepRusting — design tokens.
- * One monochrome family (SglyBot-inspired): near-black ground, hairline borders,
- * and an accent that is simply the foreground. Dark is the default; light is a
- * mirror of the same scale, not a second design language.
+/* DeepRusting — 设计变量（颜色唯一来源）。
+ * 单色系：近黑底 + 发丝边框，强调色就是前景色的反相。默认浅色，深色主题由
+ * body[data-ds-dark-theme] 镜像同一套刻度，而不是另立一套设计语言。
  *
- * Everything below is a raw value. base.css turns these into geometry/type,
- * app.css composes surfaces; no colour literal is allowed anywhere else. */
+ * 这里全是原始值：base.css 把它们变成几何/字号，app.css 组合成面；
+ * 除本文件外，任何样式里都不允许出现颜色字面量。 */
 
 body {
-  /* grounds */
+  /* 底色：页面、卡片、浮层 */
   --dr-bg: #f7f8fa;
   --dr-surface: #ffffff;
   --dr-surface-2: #f1f3f6;
   --dr-surface-3: #e8ebef;
   --dr-overlay: rgba(10, 11, 13, 0.42);
 
-  /* ink */
+  /* 前景：主文字、次文字、弱化文字 */
   --dr-fg: #0e1013;
   --dr-muted-fg: #525a64;
   --dr-muted: #6b7280;
   --dr-faint: rgba(10, 11, 13, 0.36);
 
-  /* lines */
+  /* 描边：普通边框、强调边框、发丝线 */
   --dr-border: rgba(10, 11, 13, 0.08);
   --dr-border-strong: rgba(10, 11, 13, 0.16);
   --dr-hairline: rgba(10, 11, 13, 0.06);
 
-  /* the one accent: inverted ink */
+  /* 唯一的强调色：前景反相，用于主按钮、选中态 */
   --dr-accent: #101214;
   --dr-accent-fg: #ffffff;
   --dr-accent-ring: rgba(16, 18, 20, 0.18);
 
-  /* state */
+  /* 语义状态：成功、危险、警告、信息、需要注意 */
   --dr-success: #0f9d63;
   --dr-danger: #e03b3b;
   --dr-warning: #b58100;
   --dr-info: #2a7fd4;
   --dr-attention: #d9741f;
 
-  /* interaction tints */
+  /* 交互底色：hover、active、选区、滚动条、微光 */
   --dr-hover: rgba(10, 11, 13, 0.04);
   --dr-active: rgba(10, 11, 13, 0.07);
   --dr-selection: rgba(16, 18, 20, 0.16);
@@ -45,7 +44,7 @@ body {
   --dr-scrollbar-hover: rgba(10, 11, 13, 0.26);
   --dr-glow: rgba(16, 18, 20, 0.05);
 
-  /* syntax (kept deliberately small: five colours, the rest is ink) */
+  /* 代码高亮：刻意只留五种颜色，其余都用前景色 */
   --dr-syn-keyword: #7c5cff;
   --dr-syn-string: #0f9d63;
   --dr-syn-number: #b58100;
@@ -55,6 +54,7 @@ body {
   color-scheme: light;
 }
 
+/* 深色主题：同名变量整体换一套值，组件无需感知当前主题 */
 body[data-ds-dark-theme] {
   --dr-bg: #0a0b0d;
   --dr-surface: #0e1013;
