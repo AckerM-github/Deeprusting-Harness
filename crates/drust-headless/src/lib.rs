@@ -28,7 +28,7 @@ pub use run::{
     TurnOutcome,
 };
 pub use search::{search_session, search_sessions, SearchHit, SearchResults};
-pub use session_store::{list_sessions, session_path, SessionSummary};
+pub use session_store::{fork_session, list_sessions, session_path, SessionSummary};
 pub use stream::{now_millis, StreamHooks, TurnEvent, UiMessage, UiToolCall, UiTurnReason};
 pub use telemetry::TelemetryHooks;
 pub use view::{list_rows, load_view, SessionRow, SessionViewDto};

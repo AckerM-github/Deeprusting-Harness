@@ -378,6 +378,36 @@ provider 回报的 `usage` 只有 token；本地 vLLM / llama.cpp 连成本都�
 还有轮次就再发一条「（自动继续 r/N）当前目标：…」的用户消息继续；没有目标就停在一轮。
 续跑的每轮都是新的 run（新 run/turn 事件），不是把多轮揉进一个 run，日志语义不变。
 
+### 2.25 多 provider 注册表：按 kind 构造，配置换线不重编译
+
+`drust-llm` 定义 `ProviderSpec{kind, model, base_url?, api_key?, options}` 与
+`ProviderFactory`/`ProviderRegistry`；注册表按 `kind` 查工厂、构造 `Arc<dyn LlmProvider>`。
+内置三家：`openai`（chat/completions）、`deepseek`（复用 OpenAI wire，默认
+`https://api.deepseek.com/v1`）、`anthropic`（原生 Messages API：`message_start` /
+`content_block_delta`(text|thinking|input_json_delta) / `message_delta` / `message_stop`，
+`tool_use`/`tool_result` 映射回 `Part`）。
+
+选择顺序：`--provider` > `DRUST_PROVIDER` > `deepseek`；凭据 `spec.api_key` > 各家环境变量
+（`DEEPSEEK_API_KEY`/`ANTHROPIC_API_KEY`/`OPENAI_API_KEY`）> `DRUST_API_KEY`。未知 kind 的
+`LlmError::UnknownProvider{kind, known}` 会把已知列表带进 headless/CLI 报错，且不建会话目录。
+`model.selected` 只记录 kind+model：base_url 可能内嵌凭据或查询参数，按「key 不进日志」的
+硬约束一并省略。
+
+### 2.26 会话 fork：在完整 turn 边界切前缀，源日志只留一条记录
+
+`drust_session::fork(data_dir, id, at)` 复制 `header + events[..=at]` 成一个新会话文件，
+`at` 是 1-based 事件 seq，缺省取最后一个合法边界。边界规则：前缀内不能有未闭合的 turn，
+且必须止于 `turn.ended`（无 turn 的会话止于 `run.finished`）——所以切出来的日志折叠后
+与源会话前缀逐项相等（messages / todos / last_seq / last_message_id）。
+
+新会话 `parent_id = Some(源)`、`fork_at = Some(at)`、`origin = Fork`（旧的 `parent_id` 补了
+`#[serde(default)]`，缺字段的旧日志照读）。源日志只追加一条 `session.forked{from, at_event,
+new_session}`；写新文件失败会删掉半成品，源文件字节始终不变。`revert` 不用单独机制：
+fork 到目标点再继续就是回退，旧日志永不被改写。
+
+CLI：`drust fork <SESSION> [--at SEQ] [--json]`；错误区分 `invalid session id` / `no session` /
+`NotABoundary` / `OutOfRange` / `Locked`（别的 writer 持锁时提示重试）。
+
 ## 3. 事件与关联
 
 - envelope：`seq / ts / run_id? / turn_id? / step_id? / trace_id?` + `type` + `data`。

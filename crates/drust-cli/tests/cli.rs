@@ -10,6 +10,7 @@ fn drust(args: &[&str], data_dir: &std::path::Path) -> Output {
         .env_remove("DRUST_MODEL")
         .env_remove("DRUST_BASE_URL")
         .env_remove("DRUST_API_KEY")
+        .env_remove("DRUST_PROVIDER")
         .output()
         .expect("run drust")
 }
@@ -112,6 +113,37 @@ fn run_without_an_endpoint_says_what_is_missing() {
 }
 
 #[test]
+fn the_provider_flag_is_discoverable_and_unknown_kinds_list_the_known_ones() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let help = drust(&["--help"], dir.path());
+    assert!(help.status.success(), "{}", stderr(&help));
+    assert!(stdout(&help).contains("--provider"), "{}", stdout(&help));
+
+    // Both credentials are given, so the kind is what fails -- before any
+    // session file is written.
+    let output = drust(
+        &[
+            "--provider",
+            "mystery",
+            "--base-url",
+            "http://127.0.0.1:9/v1",
+            "--api-key",
+            "test-key",
+            "run",
+            "hello",
+        ],
+        dir.path(),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let message = stderr(&output);
+    assert!(message.contains("mystery"), "{message}");
+    assert!(message.contains("known kinds"), "{message}");
+    assert!(message.contains("deepseek"), "{message}");
+    assert!(message.contains("anthropic"), "{message}");
+    assert!(!dir.path().join("sessions").exists(), "nothing written");
+}
+
+#[test]
 fn usage_reads_the_ledger_and_can_be_asked_for_json() {
     let dir = tempfile::tempdir().expect("tempdir");
     let ledger = dir.path().join("usage");
@@ -199,6 +231,8 @@ fn an_unknown_preset_is_named_in_the_error() {
         .env("DRUST_MODEL", "m")
         .env_remove("DRUST_HOME")
         .env_remove("DRUST_API_KEY")
+        .env_remove("DRUST_PROVIDER")
+        .env_remove("DRUST_PROVIDER")
         .output()
         .expect("run drust");
     assert_eq!(output.status.code(), Some(1));
@@ -287,5 +321,33 @@ fn a_broken_recording_file_is_rejected_before_replay() {
         stderr(&output).contains("bad recordings"),
         "{}",
         stderr(&output)
+    );
+}
+
+#[test]
+fn fork_is_discoverable_and_names_the_unknown_session() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let help = drust(&["fork", "--help"], dir.path());
+    assert!(help.status.success());
+    let help = stdout(&help);
+    assert!(help.contains("--at"), "{help}");
+
+    let output = drust(
+        &["fork", "session-00000000-0000-4000-8000-000000000000"],
+        dir.path(),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("no session"),
+        "{}",
+        stderr(&output)
+    );
+
+    let malformed = drust(&["fork", "nope"], dir.path());
+    assert_eq!(malformed.status.code(), Some(1));
+    assert!(
+        stderr(&malformed).contains("invalid session id"),
+        "{}",
+        stderr(&malformed)
     );
 }

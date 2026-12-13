@@ -63,11 +63,11 @@ SQLite/投影缓存/FTS · workflow · PTC `run_code` · Office 工具 · exec-h
 > **详细工作单（可直接交给执行 agent）：[`docs/ALIGNMENT-WORKORDER.md`](docs/ALIGNMENT-WORKORDER.md)** ——
 > 每个任务的目标、现状证据（file:line）、设计、验收、测试清单、风险与提交拆分都在那里；本节只保留索引与一句话需求。
 
-### B1 多模型 provider · 待做（P0）
-`drust-llm-openai` 是目前唯一实现；DSH 是 provider registry + 多家 adapter。加
-`ProviderRegistry`（按名称 + 配置构造 `Arc<dyn LlmProvider>`）与 `drust-llm-deepseek` /
-`drust-llm-anthropic` 两个 adapter；`presets/standard.toml` 的 `provider` 字段即可换模型。
-验收：不重编译即可从 openai 切到 deepseek。约 2–3 天。
+### B1 多模型 provider · 已完成
+`ProviderRegistry` + `ProviderSpec` 在 `drust-llm`；`drust-llm-deepseek` 复用 OpenAI wire，
+`drust-llm-anthropic` 走原生 Messages API（含 `input_json_delta` 分片重组与 thinking）。
+CLI `--provider deepseek|anthropic|openai`、`DRUST_PROVIDER`；未知 kind 报错并列出已知。
+`model.selected` 只落 kind+model，API key 不进日志。见 ARCHITECTURE §2.25。
 
 ### B2 插件化收尾 · 待做（P0）
 `crates/drust-runtime/src/plugin.rs` 只有 provider/tools/policy/prompt 四行；session /
@@ -99,12 +99,14 @@ spawn → READY 握手 → 运行 → 带诊断退出（状态码 + stderr 尾�
 目前只有 `AgentHandle` 快照（running 时父轮看不到子轮在调哪个工具）。需把子 loop 的
 `tool_call_started` / `text_delta` 转发到父轮 `TurnEvent`；改 schema 前先拍板。约 2–3 天。
 
-### B7 会话 fork / revert · 待做（P1）
-只有 resume/rename/delete；DSH 支持从某条消息 fork 与回滚。事件日志天然支持切点，
-需补投影、分支元数据与桌面入口。约 2–3 天。
+### B7 会话 fork / revert · 已完成（内核 + CLI）
+`drust_session::fork` 在完整 turn 边界复制 header + 事件前缀到新会话（`parent_id`/`fork_at`/
+`Origin::Fork`），源日志只追加一条 `session.forked`；CLI `drust fork <SESSION> [--at SEQ]`。
+revert 用「fork + 继续」表达，源日志永不修改。见 ARCHITECTURE §2.26。桌面入口未做。
 
-### B8 web_fetch · 待做（P2）
-HTTP→markdown 的最小 seam；`web_search` 等有 provider 再说。约 1 天。
+### B8 web_fetch · 已完成
+`web_fetch` 工具（仅 GET、30s、redirect≤5、512 KiB 截断、HTML 去噪、8 个实体解码）；
+标准预设以 `tool-web`（`critical=false`）挂入，可一行关闭。11 个单测。
 
 ### B9 workspace 变更卡 / diff · 待做（P2）
 turn 前后 git 快照 + 文件捕获，事件推 UI。约 2 天。

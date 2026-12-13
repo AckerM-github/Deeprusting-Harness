@@ -16,15 +16,19 @@ Rust 重写，同时把 DeepSeek Harness 的工程结构当作第二范本：**�
 
 ## 快速开始
 
-需要一个 OpenAI 兼容端点（本地 llama.cpp / vLLM，或 DeepSeek 官方 API）：
+默认连 DeepSeek 的 OpenAI 兼容端点；换 wire 只改配置，不用重编译：
 
 ```powershell
-# 本地 llama.cpp
+# 本地 llama.cpp（OpenAI 兼容）
 cargo run -p drust-cli -- --base-url http://127.0.0.1:8000/v1 --model my-model run "列一下当前目录的文件"
 
 # DeepSeek 官方
 $env:DRUST_API_KEY = "sk-..."
 cargo run -p drust-cli -- --model deepseek-chat run "解释一下这个仓库的目录结构"
+
+# Anthropic 原生 Messages API
+$env:DRUST_API_KEY = "sk-ant-..."
+cargo run -p drust-cli -- --provider anthropic --model claude-sonnet-4-5 run "解释一下这个仓库的目录结构"
 ```
 
 常用命令：
@@ -35,17 +39,20 @@ drust run --session <ID> "接着上面那个继续说"   # 在已有会话里再
 drust run --session <ID> --resume   # 续跑上次中断的 run（不带新 prompt）
 drust usage                         # token 与成本汇总（按天/按模型/按会话）
 drust search "关键字"                # 扫会话正文，命中带会话 id 与事件 seq
+drust fork <ID> [--at <SEQ>]        # 从某个完整 turn 边界分叉出新会话（源日志只加一条记录）
 drust eval --cases cases.json --recordings run.jsonl   # 离线回放录制的模型回复，跑断言
 drust --mode json run ...           # 每行一个 JSON 事件，便于管道处理
 ```
 
-全局参数：`--data-dir`、`--model`、`--base-url`、`--api-key`、`--mode text|json|quiet`、`--verbose`。
-环境变量回退：`DRUST_HOME`、`DRUST_MODEL`、`DRUST_BASE_URL`、`DRUST_API_KEY`。
+全局参数：`--provider deepseek|anthropic|openai`、`--data-dir`、`--model`、`--base-url`、`--api-key`、`--mode text|json|quiet`、`--verbose`。
+环境变量回退：`DRUST_PROVIDER`（默认 `deepseek`）、`DRUST_HOME`、`DRUST_MODEL`、`DRUST_BASE_URL`、`DRUST_API_KEY`。
+未知 provider kind 会报错并列出注册表里已知的 kind；`model.selected` 事件只记 kind 与 model，不记 key。
 
 行为开关（都可用全局参数覆盖）：
 
 | 参数 | 默认 | 作用 |
 |---|---|---|
+| `--provider deepseek` / `anthropic` / `openai` | deepseek | 选 wire adapter：deepseek 与 openai 走 chat completions，anthropic 走原生 Messages API + SSE |
 | `--compact-threshold` / `--compact-keep-recent` / `--compact-min-messages` / `--compact-target` | 6000 / 6 / 4 / 0（按阈值一半） | 上下文压缩；阈值 0 关闭 |
 | `--auto-title` | 关 | 第一轮结束后让模型给会话起标题，写成 `session.title` 事件 |
 | `--approval allow` / `deny` | allow | 声明要确认的工具（`shell`）放行还是直接拒 |

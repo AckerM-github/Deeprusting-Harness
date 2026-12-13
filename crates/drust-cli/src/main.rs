@@ -7,8 +7,9 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use drust_headless::{
-    list_sessions, resume_turn, run_turn, search_session, search_sessions, ApprovalMode,
-    CompactionPolicy, HeadlessConfig, HeadlessError, OutputMode, RunStatus, TurnOutcome,
+    fork_session, list_sessions, resume_turn, run_turn, search_session, search_sessions,
+    ApprovalMode, CompactionPolicy, HeadlessConfig, HeadlessError, OutputMode, RunStatus,
+    TurnOutcome,
 };
 use drust_llm::LlmProvider;
 use drust_telemetry::UsageSummary;
@@ -27,6 +28,11 @@ struct Cli {
     /// Model id.
     #[arg(long, global = true, value_name = "MODEL")]
     model: Option<String>,
+    /// Wire adapter: deepseek (OpenAI-compatible), anthropic (Messages API), openai.
+    ///
+    /// Defaults to $DRUST_PROVIDER, or deepseek when that is unset.
+    #[arg(long, global = true, value_name = "KIND")]
+    provider: Option<String>,
     /// OpenAI-compatible base URL.
     #[arg(long, global = true, value_name = "URL")]
     base_url: Option<String>,
@@ -114,6 +120,18 @@ enum Command {
     },
     /// List the presets compiled into the binary.
     Presets,
+    /// Copy a session up to a turn boundary into a new session.
+    Fork {
+        /// Session id to branch from.
+        #[arg(value_name = "SESSION")]
+        session: String,
+        /// Event seq to branch at; defaults to the last complete turn.
+        #[arg(long, value_name = "SEQ")]
+        at: Option<u64>,
+        /// Emit JSON instead of a bare id.
+        #[arg(long)]
+        json: bool,
+    },
     /// List recorded sessions, newest first.
     Sessions {
         /// Emit JSON instead of a table.
@@ -221,6 +239,9 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
     if let Some(model) = cli.model {
         config.model = model;
     }
+    if let Some(kind) = cli.provider {
+        config.provider = kind;
+    }
     if let Some(url) = cli.base_url {
         config.base_url = Some(url);
     }
@@ -288,6 +309,20 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
         Command::Presets => {
             for name in drust_presets::builtin_names() {
                 println!("{name}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Fork { session, at, json } => {
+            let id = fork_session(&config.data_dir, &session, at)?;
+            if json || cli.mode == Mode::Json {
+                let payload = serde_json::json!({ "from": session, "at": at, "session": id });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!("{id}");
+                eprintln!("forked {session} at {at:?} into {id}");
             }
             Ok(ExitCode::SUCCESS)
         }

@@ -33,6 +33,21 @@ pub struct SessionSummary {
 }
 
 /// List every readable session under the data directory, newest first.
+/// Fork a session at a turn boundary, returning the new session id.
+///
+/// The source log is never modified except for one `session.forked` record,
+/// so a fork is auditable and the original stays replayable.
+pub fn fork_session(data_dir: &Path, session: &str, at: Option<u64>) -> Result<String> {
+    let id = SessionId::parse(session)
+        .map_err(|_| HeadlessError::InvalidSessionId(session.to_string()))?;
+    let new_id = drust_session::fork(data_dir, &id, at).map_err(|err| match err {
+        drust_session::ForkError::UnknownSession { .. } => {
+            HeadlessError::UnknownSession(session.to_string())
+        }
+        other => HeadlessError::BadUsage(format!("fork failed: {other}")),
+    })?;
+    Ok(new_id.to_string())
+}
 pub fn list_sessions(data_dir: &Path) -> Result<Vec<SessionSummary>> {
     let dir = crate::paths::sessions_dir(data_dir);
     let mut summaries = Vec::new();
