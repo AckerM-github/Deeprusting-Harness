@@ -23,12 +23,14 @@
   --dr-ws-caps: 0.14em; /* 仅大写小标签 */
   --dr-ws-tight: -0.008em; /* 大标题 */
 
-  /* 外壳几何：侧栏宽、内容列宽、上下条高、外壳圆角 */
-  --dr-sidebar-w: 204px;
+  /* 外壳几何：内容列宽、顶栏高、外壳圆角。
+   * 侧栏/右栏宽度、轨道宽这些三栏量在 tokens.css 的 :root 几何块里。 */
   --dr-content-w: 820px;
   --dr-topbar-h: 48px;
-  --dr-statusbar-h: 30px;
   --dr-shell-radius: 12px;
+  /* T2b：Windows 无边框窗口的标题栏高度。顶栏即标题栏，单独给一个名字，
+   * 以后接系统标题栏（如 overlay）时只改这一处。 */
+  --dr-titlebar-h: var(--dr-topbar-h);
 
   /* 圆角阶梯：4 → 999px，组件只从这里取值 */
   --dr-radius-xs: 4px;
@@ -37,11 +39,16 @@
   --dr-radius-lg: 10px;
   --dr-radius-xl: 12px;
   --dr-radius-full: 999px;
+  /* 工作单 T0 的别名：语义与上面的阶梯相同，只是名字更贴近规格文本 */
+  --dr-radius-card: var(--dr-radius-lg);
+  --dr-radius-input: var(--dr-radius-md);
+  --dr-radius-chip: var(--dr-radius-sm);
+  --dr-radius-button: var(--dr-radius-md);
 
-  /* 动效：统一缓动曲线 + 两个时长，全站节奏一致 */
+  /* 动效：统一缓动曲线 + 两个时长，全站节奏一致（160ms 对齐规格 §5） */
   --dr-ease: cubic-bezier(0.4, 0, 0.2, 1);
   --dr-dur-fast: 90ms;
-  --dr-dur: 150ms;
+  --dr-dur: 160ms;
 
   /* 阴影只有一档柔和展开，颜色取自 ink，因此会跟随主题 */
   --dr-shadow-soft: 0 1px 2px var(--dr-glow);

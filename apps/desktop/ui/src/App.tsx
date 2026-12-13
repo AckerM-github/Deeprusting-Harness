@@ -5,6 +5,7 @@
  * 子组件需要跨面板动作时通过 DOM CustomEvent（dr:open-session / dr:toast）回传，不层层传参。
  */
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import type { CSSProperties } from "react";
 import { createBridge } from "./bridge";
 import { estimateTokens, initialState, reduce, toMillis } from "./store";
 import {
@@ -45,13 +46,25 @@ import { Inspector } from "./components/Inspector";
 import { QuestionDialog } from "./components/QuestionDialog";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { Sidebar } from "./components/Sidebar";
-import { Statusbar } from "./components/Statusbar";
 import { TaskPanel } from "./components/TaskPanel";
 import { Topbar } from "./components/Topbar";
+import { ResizeHandle } from "./components/ResizeHandle";
 
 const THEME_KEY = "dr.theme";
 const COLLAPSE_KEY = "dr.collapsed";
 const INSPECTOR_KEY = "dr.inspector";
+/* 三栏宽度是用户偏好：拖动结束才写盘，刷新后恢复。 */
+const SIDEBAR_W_KEY = "dr.sidebar.w";
+const PANEL_W_KEY = "dr.panel.w";
+/* 侧栏/右栏的默认与钳制范围，与 tokens.css 的 --dr-sidebar-* / --dr-panel-* 保持一致。 */
+const SIDEBAR_DEFAULT = 280;
+const SIDEBAR_MIN = 264;
+const SIDEBAR_MAX = 420;
+const PANEL_DEFAULT = 320;
+const PANEL_MIN = 300;
+const PANEL_MAX = 360;
+/* 上下文占用环的分母：当前后端窗口大小，仅用于展示比例。 */
+const CONTEXT_BUDGET = 128_000;
 
 /** 读 localStorage 中的界面偏好；存储被禁用（file://）时回退到默认值。 */
 function readFlag(key: string, fallback: string): string {
@@ -72,6 +85,18 @@ function writeFlag(key: string, value: string): void {
   }
 }
 
+/** 数字钳制：拖动/视口变化都可能越界，统一收进 [min, max]。 */
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+/** 读列宽偏好并钳制；存储缺失或损坏时回退默认值。 */
+function readW(key: string, fallback: number, min: number, max: number): number {
+  const raw = Number(readFlag(key, ""));
+  if (!Number.isFinite(raw) || raw <= 0) return fallback;
+  return clamp(Math.round(raw), min, max);
+}
+
 /** 把任意抛出物收敛成可展示的一句话，避免把 [object Object] 显示给用户。 */
 function messageOf(err: unknown): string {
   if (!err) return "未知错误";
@@ -90,6 +115,15 @@ function formatTokens(count: number): string {
   if (n < 1000) return String(n);
   return (n / 1000).toFixed(1).replace(/\.0$/, "") + "k";
 }
+
+/** 轮次状态 → 会话头部状态点旁的中文文案（顶栏状态 chip 迁移到这里）。 */
+const STATUS_LABEL: Record<TurnStatus, string> = {
+  idle: "空闲",
+  running: "运行中",
+  aborting: "正在停止",
+  done: "已完成",
+  error: "出错",
+};
 
 /** 右下角临时提示。 */
 interface ToastState {
@@ -132,7 +166,15 @@ export default function App() {
   const [pluginsState, setPluginsState] = useState("正在读取…");
   const [taskPanelOpen, setTaskPanelOpen] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(true);
-  const [inspectorVisible, setInspectorVisible] = useState(false);
+  /* 三栏几何：宽度来自用户偏好，断点来自视口事实；两者分开，自动收起不覆盖手动选择。 */
+  const [sidebarW, setSidebarW] = useState(() => readW(SIDEBAR_W_KEY, SIDEBAR_DEFAULT, SIDEBAR_MIN, SIDEBAR_MAX));
+  const [panelW, setPanelW] = useState(() => readW(PANEL_W_KEY, PANEL_DEFAULT, PANEL_MIN, PANEL_MAX));
+  /* 窄屏（<768）侧栏变抽屉：drawerOpen 只是当下的开合，不写盘。 */
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  /* 自动断点：<1024 收侧栏、<900 关右栏；都不写用户偏好，回到宽屏自动恢复。 */
+  const [autoCollapsed, setAutoCollapsed] = useState(() => window.matchMedia("(max-width: 1023px)").matches);
+  const [autoPanelClosed, setAutoPanelClosed] = useState(() => window.matchMedia("(max-width: 899px)").matches);
+  const [narrow, setNarrow] = useState(() => window.matchMedia("(max-width: 767px)").matches);
   const [approval, setApproval] = useState<ApprovalRequestPayload | null>(null);
   const [question, setQuestion] = useState<QuestionAsked | null>(null);
   /* 正在跑的轮次（含后台会话）：侧栏运行指示与检查器「运行中」一节共用。 */
@@ -148,6 +190,17 @@ export default function App() {
   const approvalRef = useRef<ApprovalRequestPayload | null>(null);
   const questionRef = useRef<QuestionAsked | null>(null);
   const bootedRef = useRef(false);
+  /* 异步回调/键盘处理里要读最新的几何状态，避免闭包过期。 */
+  const narrowRef = useRef(narrow);
+  narrowRef.current = narrow;
+  const sidebarWRef = useRef(sidebarW);
+  sidebarWRef.current = sidebarW;
+  const panelWRef = useRef(panelW);
+  panelWRef.current = panelW;
+  const inspectorOpenRef = useRef(inspectorOpen);
+  inspectorOpenRef.current = inspectorOpen;
+  /* 用户是否亲手调过右栏宽度：调过之后不再按视口 45% 重算。 */
+  const panelTouchedRef = useRef(readFlag(PANEL_W_KEY, "") !== "");
 
   const showToast = useCallback((message: string, tone: "info" | "warn" | "error" = "info") => {
     setToast({ message, tone });
@@ -650,20 +703,65 @@ export default function App() {
       .catch((err: unknown) => showToast("停止失败：" + messageOf(err), "error"));
   }, [bridge, showToast]);
 
-  /* 检查和侧栏开关写 localStorage，窄屏下由 CSS 决定不显示。 */
-  const toggleInspector = useCallback((force?: boolean) => {
-    setInspectorOpen((current) => {
-      const next = typeof force === "boolean" ? force : !current;
-      writeFlag(INSPECTOR_KEY, next ? "1" : "0");
-      return next;
+  /* 右栏宽度：拖动结束后才落盘；用户拖过一次就算“有主”，首次打开不再按视口估宽。 */
+  const commitPanelW = useCallback((width: number) => {
+    panelTouchedRef.current = true;
+    panelWRef.current = width;
+    writeFlag(PANEL_W_KEY, String(width));
+  }, []);
+
+  /* 侧栏宽度：同上；收起会把宽度重置回 280，展开时从 280 开始。 */
+  const commitSidebarW = useCallback((width: number) => {
+    sidebarWRef.current = width;
+    writeFlag(SIDEBAR_W_KEY, String(width));
+  }, []);
+
+  /* 断点监听：只改“自动”状态，不碰用户偏好；回到宽屏时手动选择自然恢复。 */
+  useEffect(() => {
+    const media = [
+      { list: window.matchMedia("(max-width: 767px)"), apply: setNarrow },
+      { list: window.matchMedia("(max-width: 1023px)"), apply: setAutoCollapsed },
+      { list: window.matchMedia("(max-width: 899px)"), apply: setAutoPanelClosed },
+    ];
+    const offs = media.map(({ list, apply }) => {
+      const onChange = () => apply(list.matches);
+      onChange();
+      list.addEventListener("change", onChange);
+      return () => list.removeEventListener("change", onChange);
     });
+    return () => offs.forEach((off) => off());
+  }, []);
+
+  /* 离开窄屏就别留着抽屉遮罩，否则宽屏下会挡住主列。 */
+  useEffect(() => {
+    if (!narrow) setDrawerOpen(false);
+  }, [narrow]);
+
+  /* 检查和侧栏开关写 localStorage；窄屏下右栏由断点自动关闭，不落盘。 */
+  const toggleInspector = useCallback((force?: boolean) => {
+    const next = typeof force === "boolean" ? force : !inspectorOpenRef.current;
+    inspectorOpenRef.current = next;
+    writeFlag(INSPECTOR_KEY, next ? "1" : "0");
+    setInspectorOpen(next);
+    /* 首次打开右栏：按视口 45% 估算一个舒服的宽度，钳在 300–360。 */
+    if (next && !panelTouchedRef.current) setPanelW(clamp(Math.round(window.innerWidth * 0.45), PANEL_MIN, PANEL_MAX));
   }, []);
 
   const toggleSidebar = useCallback(
     (force?: boolean) => {
+      /* 窄屏：侧栏是抽屉，开关只影响滑入与遮罩，不算用户偏好。 */
+      if (narrowRef.current) {
+        setDrawerOpen((open) => (typeof force === "boolean" ? !force : !open));
+        return;
+      }
       const collapsed = typeof force === "boolean" ? force : !stateRef.current.collapsed;
       dispatch({ type: "ui/collapsed", collapsed });
       writeFlag(COLLAPSE_KEY, collapsed ? "1" : "0");
+      /* 收起后宽度归默认：展开时从 280 开始，避免轨道状态下留一个奇怪的数值。 */
+      if (collapsed) {
+        sidebarWRef.current = SIDEBAR_DEFAULT;
+        setSidebarW(SIDEBAR_DEFAULT);
+      }
     },
     [],
   );
@@ -840,6 +938,12 @@ export default function App() {
       if (event.key !== "Escape") return;
       /* 有弹窗时 Esc 交给弹窗自己处理，不在这里中止 turn。 */
       if (settingsOpen || confirm.open || approval || question) return;
+      /* 窄屏抽屉优先：先关抽屉，再轮到重命名/搜索/中止。 */
+      if (drawerOpen) {
+        event.preventDefault();
+        setDrawerOpen(false);
+        return;
+      }
       if (stateRef.current.renaming) {
         event.preventDefault();
         dispatch({ type: "ui/rename", id: null });
@@ -859,7 +963,7 @@ export default function App() {
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [abortTurn, approval, clearSearch, confirm.open, newSession, question, settingsOpen, toggleInspector, toggleSidebar]);
+  }, [abortTurn, approval, clearSearch, confirm.open, drawerOpen, newSession, question, settingsOpen, toggleInspector, toggleSidebar]);
 
   /* --------------------------------------------------------------- 启动 -- */
 
@@ -1039,23 +1143,43 @@ export default function App() {
     else if (state.lastUsage) tokenParts.push("上一轮 " + formatTokens(state.lastUsage.inputTokens + state.lastUsage.outputTokens) + " tokens");
     else tokenParts.push("0 tokens");
   }
-  if (state.settings?.model) tokenParts.push(state.settings.model);
-
   const status: TurnStatus = running && state.run?.status === "aborting" ? "aborting" : state.status;
   const title = state.session?.title || "新会话";
   const cwd = state.session?.cwd || "";
   const model = state.settings?.model || "deepseek-chat";
+  /* 生效值：手动偏好与断点自动值合并；断点只影响展示，不写盘。 */
+  const collapsed = !narrow && (state.collapsed || autoCollapsed);
+  const inspectorShown = inspectorOpen && !autoPanelClosed;
+  /* T2b：Windows 上窗口无系统标题栏，顶栏即标题栏。标记给样式和以后接
+   * 系统 overlay 用；不参与布局，布局仍由 --dr-titlebar-h 决定。 */
+  const windowsTitlebar =
+    typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+  const pillState = status === "aborting" ? "running" : status;
+  const contextRatio = tokens / CONTEXT_BUDGET;
+  /* 三栏宽度以 CSS 变量下发给 .app，避免在 documentElement 上全局 setProperty。 */
+  const shellStyle = { "--dr-sidebar-w": sidebarW + "px", "--dr-panel-w": panelW + "px" } as CSSProperties;
 
   return (
     <>
-      <div className="app" id="app" data-collapsed={state.collapsed ? "true" : "false"} data-inspector={inspectorOpen ? "true" : "false"}
-        data-inspector-visible={inspectorVisible ? "true" : "false"}>
+      <div
+        className="app"
+        id="app"
+        data-collapsed={collapsed ? "true" : "false"}
+        data-inspector={inspectorOpen ? "true" : "false"}
+        data-inspector-visible={inspectorShown ? "true" : "false"}
+        data-narrow={narrow ? "true" : "false"}
+        data-drawer-open={drawerOpen ? "true" : "false"}
+        data-windows-titlebar={windowsTitlebar ? "true" : "false"}
+        style={shellStyle}
+      >
         <Sidebar
           sessions={state.sessions}
           currentId={state.session?.id ?? null}
           runningIds={sidebarRunningIds}
           runTitles={runTitles}
-          collapsed={state.collapsed}
+          collapsed={collapsed}
+          narrow={narrow}
+          onExpand={() => toggleSidebar(false)}
           renamingId={state.renaming}
           searchQuery={state.searchQuery}
           searchLoading={state.searchLoading}
@@ -1063,8 +1187,12 @@ export default function App() {
           searchError={state.searchError}
           modeLabel={state.label}
           version="v0.1"
-          onNew={() => void newSession()}
+          onNew={() => {
+            setDrawerOpen(false);
+            void newSession();
+          }}
           onSelect={(id) => {
+            setDrawerOpen(false);
             clearSearch();
             void openSession(id);
           }}
@@ -1077,16 +1205,27 @@ export default function App() {
           onSettings={openSettings}
         />
 
+        {narrow && drawerOpen ? (
+          <div className="drawer-backdrop" aria-hidden="true" onClick={() => setDrawerOpen(false)} />
+        ) : null}
+
         <main className="main" id="main">
+          {/* 侧栏拖拽柄贴主列左缘：只在侧栏展开时出现（收起轨道/窄屏抽屉时隐藏）。 */}
+          <ResizeHandle
+            side="sidebar"
+            value={sidebarW}
+            min={SIDEBAR_MIN}
+            max={SIDEBAR_MAX}
+            onChange={setSidebarW}
+            onCommit={commitSidebarW}
+          />
           <Topbar
-            model={model}
-            status={status}
-            collapsed={state.collapsed}
+            collapsed={collapsed}
+            narrow={narrow}
+            onMenu={() => toggleSidebar(false)}
             dark={dark}
             maximized={maximized}
-            inspectorOpen={inspectorOpen}
             onExpand={() => toggleSidebar(false)}
-            onToggleInspector={() => toggleInspector()}
             onToggleTheme={() => applyTheme(!dark)}
             onMinimize={() => void bridge.windowControl("minimize")}
             onMaximize={toggleMaximize}
@@ -1118,8 +1257,32 @@ export default function App() {
                     {cwd}
                   </span>
                   <span className="meta-sep" aria-hidden="true" hidden={!cwd}></span>
-                  <span className="meta-hint">日志即事实 · append-only · 单写者</span>
                 </p>
+              </div>
+              <div className="page-head-actions">
+                {/* 原本在顶栏的状态 chip：e2e 依赖 #statusPill/#statusLabel，位置迁到会话头部。 */}
+                <div className="chip chip-status" id="statusPill" data-state={pillState} title={"本轮状态：" + (STATUS_LABEL[status] || STATUS_LABEL.idle)}>
+                  <span className="status-dot" aria-hidden="true"></span>
+                  <span className="status-label" id="statusLabel">
+                    {STATUS_LABEL[status] || STATUS_LABEL.idle}
+                  </span>
+                </div>
+                {/* <900 时右栏按断点自动关闭、没有可看的列，开关一并不渲染，避免点不动的按钮。 */}
+                {autoPanelClosed ? null : (
+                  <button
+                    className={"icon-btn inspector-btn" + (inspectorShown ? " is-active" : "")}
+                    id="inspectorToggle"
+                    type="button"
+                    aria-label="切换检查器"
+                    aria-pressed={inspectorShown}
+                    title="检查器 (Ctrl+J)"
+                    onClick={() => toggleInspector()}
+                  >
+                    <svg className="icon" aria-hidden="true">
+                      <use href="#i-panel" />
+                    </svg>
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1154,6 +1317,8 @@ export default function App() {
                 onSend={send}
                 onStop={abortTurn}
                 running={running}
+                model={model}
+                contextRatio={contextRatio}
                 tokenLabel={tokenParts.join(" · ")}
                 inputRef={inputRef}
                 onKeyDown={(event) => {
@@ -1165,18 +1330,10 @@ export default function App() {
               />
             </div>
           </section>
-
-          <Statusbar
-            messages={blocks.length}
-            tools={tools}
-            tokens={tokens}
-            cwd={cwd || "—"}
-            status={status}
-          />
         </main>
 
         <Inspector
-          open={inspectorOpen}
+          open={inspectorShown}
           cwd={cwd}
           sessionId={state.session && !state.session.draft ? state.session.id : null}
           model={model}
@@ -1187,16 +1344,26 @@ export default function App() {
           status={status}
           messages={blocks.length}
           tools={tools}
+          tokens={tokens}
           inputTokens={inputTotal}
           outputTokens={outputTotal}
-            todosDone={todosDone}
-            todosTotal={todosTotal}
-            projections={state.projections}
-            runningTools={runningTools}
+          todosDone={todosDone}
+          todosTotal={todosTotal}
+          projections={state.projections}
+          runningTools={runningTools}
           runs={runs}
           recentTools={recentTools}
+          handle={
+            <ResizeHandle
+              side="panel"
+              value={panelW}
+              min={PANEL_MIN}
+              max={PANEL_MAX}
+              onChange={setPanelW}
+              onCommit={commitPanelW}
+            />
+          }
           onClose={() => toggleInspector(false)}
-          onVisibleChange={setInspectorVisible}
         />
       </div>
 

@@ -5,6 +5,30 @@
  * 这里全是原始值：base.css 把它们变成几何/字号，app.css 组合成面；
  * 除本文件外，任何样式里都不允许出现颜色字面量。 */
 
+/* 壳与控件几何（与主题无关，只在这里定义一次）。
+ * 三栏宽度是双份事实：拖动/持久化的 min/max 在 App.tsx 里与这些变量同值，
+ * 改这里要同步改那边；收起轨道、右栏窄屏钳制、抽屉、拖动热区同理。 */
+:root {
+  --dr-rail-w: 56px; /* 侧栏收起后的图标轨道宽 */
+  --dr-sidebar-w: 280px; /* 侧栏默认宽（可拖 264–420） */
+  --dr-sidebar-min: 264px;
+  --dr-sidebar-max: 420px;
+  --dr-panel-w: 320px; /* 检查器默认宽（可拖 300–360） */
+  --dr-panel-min: 300px;
+  --dr-panel-max: 360px;
+  --dr-panel-narrow: 300px; /* <1068px 时右栏钳到的宽度 */
+  --dr-drawer-w: 280px; /* <768px 抽屉宽，固定不参与拖动 */
+  --dr-handle-w: 6px; /* 两处列宽拖动热区 */
+  --dr-window-radius: 16px; /* 窗口内容区左上圆角 */
+
+  /* 控件几何：卡片/输入/按钮/chip 的圆角与控件高度（视觉对齐 DSH 三栏） */
+  --dr-card-radius: 10px;
+  --dr-ctl-radius: 8px;
+  --dr-chip-radius: 6px;
+  --dr-control-h: 36px;
+  --dr-dur-slow: 220ms; /* 抽屉/面板开合，比重排动效更慢一点 */
+}
+
 body {
   /* 底色：页面、卡片、浮层 */
   --dr-bg: #f7f8fa;
