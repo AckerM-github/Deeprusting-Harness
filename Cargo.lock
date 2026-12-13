@@ -578,6 +578,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "drust-workspace"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
