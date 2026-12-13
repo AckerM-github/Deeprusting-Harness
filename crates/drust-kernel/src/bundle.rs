@@ -9,9 +9,9 @@
 //! stays where the id first appeared.
 //!
 //! The model mirrors the Python reference (deeppyro bundle.toml). Row fields
-//! are id, plugin, config, before, after and critical; every bundle file is
-//! strict, so an unknown field is rejected with a TOML error carrying line and
-//! column information.
+//! are id, plugin, kind, config, before, after and critical; every bundle file
+//! is strict, so an unknown field is rejected with a TOML error carrying line
+//! and column information.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -41,6 +41,9 @@ pub struct BundleEntry {
     pub id: String,
     /// Name of the registered factory that builds this plugin.
     pub plugin: String,
+    /// Which factory family this row belongs to; defaults to tool.
+    #[serde(default)]
+    pub kind: PluginKind,
     /// Configuration passed to the factory; patched across layers.
     #[serde(default)]
     pub config: Value,
@@ -65,6 +68,58 @@ impl Bundle {
     /// offending line and column.
     pub fn parse(text: &str) -> Result<Bundle> {
         toml::from_str(text).map_err(|source| BundleError::Toml(source).into())
+    }
+
+    /// Fold a stack of layers into one bundle: same id means patch.
+    ///
+    /// The result keeps the position of the first occurrence of every id and
+    /// carries the patched configuration. It is the materialized view of the
+    /// layering rules that `assemble` applies internally, exposed so hosts that
+    /// build plugins asynchronously can reuse the merge semantics.
+    ///
+    /// # Errors
+    ///
+    /// Returns KernelError::Bundle with a BundleError when a layer repeats an
+    /// id or changes the plugin name of an existing id.
+    pub fn merged(layers: &[Bundle]) -> Result<Bundle> {
+        let plugins = merge_layers(layers)?
+            .into_iter()
+            .map(|entry| BundleEntry {
+                id: entry.id,
+                plugin: entry.plugin,
+                kind: entry.kind,
+                config: entry.config,
+                before: entry.before,
+                after: entry.after,
+                critical: entry.critical,
+            })
+            .collect();
+        Ok(Bundle { plugins })
+    }
+}
+
+/// The factory family a bundle row belongs to.
+///
+/// Tool rows are mounted by the preset tool host; runtime rows are assembled by
+/// the runtime factory registry. The kind only selects the assembler: factories
+/// and plugin ids remain the patch key.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginKind {
+    /// A tool host plugin; the default so legacy bundles keep parsing.
+    #[default]
+    Tool,
+    /// A runtime service plugin.
+    Runtime,
+}
+
+impl PluginKind {
+    /// Stable spelling used in bundle files.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PluginKind::Tool => "tool",
+            PluginKind::Runtime => "runtime",
+        }
     }
 }
 
@@ -129,6 +184,7 @@ impl Registry {
 struct Merged {
     id: String,
     plugin: String,
+    kind: PluginKind,
     config: Value,
     before: Vec<String>,
     after: Vec<String>,
@@ -173,6 +229,7 @@ fn merge_layers(layers: &[Bundle]) -> Result<Vec<Merged>> {
                     merged.push(Merged {
                         id: entry.id.clone(),
                         plugin: entry.plugin.clone(),
+                        kind: entry.kind,
                         config: entry.config.clone(),
                         before: entry.before.clone(),
                         after: entry.after.clone(),
@@ -434,12 +491,106 @@ store = "sqlite"
         assert!(kernel.before.is_empty());
         assert!(kernel.after.is_empty());
         assert!(!kernel.critical);
+        assert_eq!(kernel.kind, PluginKind::Tool);
 
         let sessions = &bundle.plugins[1];
         assert!(sessions.critical);
         assert_eq!(sessions.before, ["llm"]);
         assert_eq!(sessions.after, ["kernel"]);
         assert_eq!(sessions.config, json!({"store": "sqlite"}));
+    }
+
+    #[test]
+    fn parses_runtime_kind() {
+        let bundle = parse(
+            r#"
+[[plugins]]
+id = "runtime-provider"
+plugin = "runtime-provider"
+kind = "runtime"
+
+[[plugins]]
+id = "tool-fs"
+plugin = "fs"
+kind = "tool"
+
+[[plugins]]
+id = "legacy"
+plugin = "fs"
+"#,
+        );
+
+        assert_eq!(bundle.plugins[0].kind, PluginKind::Runtime);
+        assert_eq!(bundle.plugins[0].kind.as_str(), "runtime");
+        assert_eq!(bundle.plugins[1].kind, PluginKind::Tool);
+        assert_eq!(bundle.plugins[2].kind, PluginKind::Tool);
+        assert_eq!(bundle.plugins[2].kind.as_str(), "tool");
+    }
+
+    #[test]
+    fn merged_keeps_first_kind_and_patches_config() {
+        let core = parse(
+            r#"
+[[plugins]]
+id = "runtime-policy"
+plugin = "runtime-policy"
+kind = "runtime"
+
+[plugins.config]
+approval = "ask"
+"#,
+        );
+        // A patch layer omits kind; the default must not flip the row to tool.
+        let overlay = parse(
+            r#"
+[[plugins]]
+id = "runtime-policy"
+plugin = "runtime-policy"
+
+[plugins.config]
+approval = "deny"
+"#,
+        );
+
+        let merged = Bundle::merged(&[core, overlay]).expect("layers merge");
+        assert_eq!(merged.plugins.len(), 1);
+        let row = &merged.plugins[0];
+        assert_eq!(row.id, "runtime-policy");
+        assert_eq!(row.kind, PluginKind::Runtime);
+        assert_eq!(row.config, json!({"approval": "deny"}));
+    }
+
+    #[test]
+    fn merged_folds_layers_and_keeps_position() {
+        let core = parse(
+            r#"
+[[plugins]]
+id = "a"
+plugin = "one"
+
+[[plugins]]
+id = "b"
+plugin = "two"
+"#,
+        );
+        let overlay = parse(
+            r#"
+[[plugins]]
+id = "a"
+plugin = "one"
+critical = true
+
+[[plugins]]
+id = "c"
+plugin = "three"
+"#,
+        );
+
+        let merged = Bundle::merged(&[core, overlay]).expect("layers merge");
+        let ids: Vec<&str> = merged.plugins.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c"]);
+        assert!(merged.plugins[0].critical);
+        assert!(!merged.plugins[1].critical);
     }
 
     #[test]

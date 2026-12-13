@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use drust_core::SessionId;
-use drust_session::{fold, read_session};
+use drust_runtime::drust_session::{fold, read_session};
 use serde::Serialize;
 
 use crate::error::{HeadlessError, Result};
@@ -77,7 +77,7 @@ pub fn load_view(data_dir: &Path, id: &str) -> Result<SessionViewDto> {
     }
     let loaded = read_session(&dir, parsed)?;
     let folded = fold(&loaded.header, &loaded.events);
-    let projections = drust_projection::builtin().project_all(&folded);
+    let projections = drust_runtime::ProjectionService::new().project_all(&folded);
     Ok(SessionViewDto {
         id: loaded.header.id.to_string(),
         title: folded
@@ -217,13 +217,13 @@ mod tests {
     fn load_view_exposes_the_builtin_projections() {
         use crate::paths::sessions_dir;
         use drust_core::{RunId, StepId, TraceId, TurnId};
-        use drust_session::envelope::EventIds;
-        use drust_session::event::{
+        use drust_runtime::drust_session::envelope::EventIds;
+        use drust_runtime::drust_session::event::{
             DeliverableData, DeliverablePresentedData, EventKind, GoalChangedData, GoalData,
             MessageData, ModelSelectedData, PlanModeData, TitleData, TodoData, TodoWrittenData,
         };
-        use drust_session::header::{Origin, SessionHeader};
-        use drust_session::SessionWriter;
+        use drust_runtime::drust_session::header::{Origin, SessionHeader};
+        use drust_runtime::drust_session::SessionWriter;
 
         let temp = tempfile::TempDir::new().expect("temp dir");
         let data_dir = temp.path();
@@ -321,7 +321,10 @@ mod tests {
         assert_eq!(view.title.as_deref(), Some("Recorded title"));
         assert_eq!(view.last_seq, 7);
         assert_eq!(view.messages.len(), 1);
-        assert_eq!(view.projections.len(), 9);
+        // 内建的投影集合由 runtime 提供；这里只断言视图覆盖了全部投影，
+        // 具体数量随 projection 插件增减而变，不在 headless 侧写死。
+        let expected = drust_runtime::ProjectionService::new().keys();
+        assert_eq!(view.projections.len(), expected.len());
         assert_eq!(view.projections["tasks"]["tasks"], serde_json::json!([]));
         assert_eq!(
             view.projections["questions"]["pending"],

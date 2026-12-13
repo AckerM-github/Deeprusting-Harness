@@ -7,21 +7,20 @@
 
 mod config;
 mod error;
-mod hooks;
 mod paths;
 mod run;
 mod search;
 mod session_store;
 mod stream;
-mod telemetry;
 mod view;
 
-pub use config::{ApprovalMode, HeadlessConfig, OutputMode};
+pub use config::{ApprovalMode, HeadlessConfig};
 pub use drust_agent::{CompactionPolicy, RunResult};
-pub use drust_sandbox::SandboxMode;
-pub use drust_session::{RunStatus, TurnReason};
+// 能力类型统一由 runtime 转出：headless 不再直接依赖这些 crate。
+pub use drust_runtime::drust_sandbox::SandboxMode;
+pub use drust_runtime::drust_session::{RunStatus, TurnReason};
+pub use drust_runtime::{FanoutHooks, OutputHooks, OutputMode, TelemetryHooks};
 pub use error::{HeadlessError, Result};
-pub use hooks::{FanoutHooks, OutputHooks};
 pub use paths::{data_dir, ensure_sessions_dir, sessions_dir};
 pub use run::{
     resume_turn, resume_turn_with, run_turn, run_turn_streaming, run_turn_with, CancelToken,
@@ -30,5 +29,4 @@ pub use run::{
 pub use search::{search_session, search_sessions, SearchHit, SearchResults};
 pub use session_store::{fork_session, list_sessions, session_path, SessionSummary};
 pub use stream::{now_millis, StreamHooks, TurnEvent, UiMessage, UiToolCall, UiTurnReason};
-pub use telemetry::TelemetryHooks;
 pub use view::{list_rows, load_view, SessionRow, SessionViewDto};

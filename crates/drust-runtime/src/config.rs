@@ -9,13 +9,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use drust_agent::{
-    ApprovalPolicy, Approver, CompactionPolicy, DenyAll, PrunePolicy, SharedQuestionAsker,
-    TitlePolicy,
+    ApprovalPolicy, Approver, CompactionPolicy, DenyAll, PrunePolicy, RunHooks,
+    SharedQuestionAsker, TitlePolicy,
 };
-use drust_kernel::KernelError;
+use drust_kernel::{BundleError, KernelError};
 use drust_llm::{LlmError, LlmProvider, ProviderSpec};
 use drust_sandbox::SandboxMode;
+use drust_session::{Origin, SessionError};
 use drust_tools::ToolError;
+use serde::Deserialize;
 
 /// 审批询问的默认超时，与 headless 的 `APPROVAL_TIMEOUT` 一致。
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
@@ -24,7 +26,8 @@ pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 ///
 /// 真正可执行的是 [`drust_agent::ApprovalPolicy`]；这里只表达「用哪一档」，
 /// 因为 approver 的构造（可能是 CLI 的交互式实现）不属于 runtime 的职责。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ApprovalMode {
     /// 不询问，直接放行。
     #[default]
@@ -35,10 +38,26 @@ pub enum ApprovalMode {
     Ask,
 }
 
+/// 输出的呈现方式：文本、逐行 JSON 或静默。
+///
+/// 这是唯一一处 runtime 知道「怎么展示」的地方，headless 把它原样转发给
+/// 调用方；装配时它被 telemetry 插件行用来构造 [`crate::OutputHooks`]。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputMode {
+    /// 边跑边把文本写到 stdout。
+    #[default]
+    Text,
+    /// 每行一个 JSON 事件。
+    Json,
+    /// 什么都不打印。
+    Quiet,
+}
+
 /// 装配一个 [`crate::Runtime`] 所需的全部输入。
 ///
 /// 所有字段都是声明；真正创建沙箱、注册工具、连接 MCP 的动作发生在
-/// [`crate::assemble`] 里，由对应插件完成。
+/// [`crate::Runtime::build`] 里，由对应插件完成。
 #[derive(Clone)]
 pub struct RuntimeConfig {
     /// 数据目录；`mcp.toml` 与默认 sessions 目录都在它下面。
@@ -55,7 +74,7 @@ pub struct RuntimeConfig {
     pub api_key: Option<String>,
     /// 覆盖默认系统提示；`None` 时由 prompt 插件渲染默认人格。
     pub system: Option<String>,
-    /// preset 名；`None` 使用内置工具集。
+    /// preset 名；`None` 时装配层回落到内置的 `standard`。
     pub preset: Option<String>,
     /// 沙箱模式；`DangerFullAccess` 表示不装沙箱。
     pub sandbox: SandboxMode,
@@ -70,7 +89,7 @@ pub struct RuntimeConfig {
     /// 是否注册 `subagent` / `team` 工具。
     pub subagents: bool,
     /// 是否用异步委派工具替换同步 `subagent`：`spawn_agent` / `wait_agent` /
-    /// `list_agents` / `send_message` / `interrupt_agent`（`team` 始终可用）。
+    /// `list_agent` / `send_message` / `interrupt_agent`（`team` 始终可用）。
     pub async_agents: bool,
     /// 是否读取 `<data_dir>/mcp.toml` 并连接 MCP server。
     pub mcp: bool,
@@ -90,8 +109,18 @@ pub struct RuntimeConfig {
     pub provider: Option<Arc<dyn LlmProvider>>,
     /// 声明式的 provider 选择；没有现成实例时由装配阶段按它构造 provider。
     pub provider_spec: Option<ProviderSpec>,
-    /// 当前会话 id；注册 subagent 工具时必须提供。
+    /// 当前会话 id；`None` 时装配阶段新建会话，`Some` 时打开已有会话。
     pub session_id: Option<String>,
+    /// 输出的呈现方式。
+    pub output: OutputMode,
+    /// 调用方额外的观察者；与遥测一起 fan-out，`None` 时只走遥测。
+    pub observer: Option<Arc<dyn RunHooks>>,
+    /// 输入 token 的每百万美元单价；`None` 用内置价目表。
+    pub price_input: Option<f64>,
+    /// 输出 token 的每百万美元单价；`None` 用内置价目表。
+    pub price_output: Option<f64>,
+    /// 新建会话时写进 header 的来源。
+    pub session_origin: Origin,
 }
 
 impl RuntimeConfig {
@@ -124,6 +153,11 @@ impl RuntimeConfig {
             provider: None,
             provider_spec: None,
             session_id: None,
+            output: OutputMode::default(),
+            observer: None,
+            price_input: None,
+            price_output: None,
+            session_origin: Origin::Headless,
         }
     }
 
@@ -199,6 +233,11 @@ impl fmt::Debug for RuntimeConfig {
             )
             .field("provider_spec", &self.provider_spec)
             .field("session_id", &self.session_id)
+            .field("output", &self.output)
+            .field("observer", &self.observer.is_some())
+            .field("price_input", &self.price_input)
+            .field("price_output", &self.price_output)
+            .field("session_origin", &self.session_origin)
             .finish()
     }
 }
@@ -218,6 +257,18 @@ pub enum RuntimeError {
     /// 会话 id 不是合法格式。
     #[error("invalid session id: {0}")]
     InvalidSessionId(String),
+    /// 指定的会话不存在（或指向的文件不在 sessions 目录下）。
+    #[error("unknown session: {0}")]
+    UnknownSession(String),
+    /// 会话写入器已经被取走；一次装配只携带一个写入器。
+    #[error("session writer is missing: the runtime was already consumed")]
+    MissingSessionWriter,
+    /// 会话日志读写失败。
+    #[error("session failed: {0}")]
+    Session(#[from] SessionError),
+    /// 装配层的 bundle 合并或插件查找失败。
+    #[error("bundle failed: {0}")]
+    Bundle(#[from] BundleError),
     /// preset 装载失败。
     #[error("preset failed: {0}")]
     Preset(String),
@@ -241,5 +292,13 @@ pub enum RuntimeError {
     MissingService {
         /// 缺失服务的类型名。
         service: &'static str,
+    },
+    /// 某个 runtime 插件行的配置无法解析。
+    #[error("plugin {plugin} config is invalid: {message}")]
+    Config {
+        /// 出错的插件 id。
+        plugin: String,
+        /// 具体的解析错误。
+        message: String,
     },
 }

@@ -7,20 +7,12 @@ license.workspace = true
 
 [dependencies]
 drust-core = { path = "../drust-core" }
-drust-session = { path = "../drust-session" }
 drust-agent = { path = "../drust-agent" }
-drust-llm = { path = "../drust-llm" }
-drust-llm-openai = { path = "../drust-llm-openai" }
-drust-tools = { path = "../drust-tools" }
-drust-telemetry = { path = "../drust-telemetry" }
-drust-projection = { path = "../drust-projection" }
-drust-sandbox = { path = "../drust-sandbox" }
 drust-runtime = { path = "../drust-runtime" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

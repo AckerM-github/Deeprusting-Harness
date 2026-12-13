@@ -1,5 +1,8 @@
-//! Printing observers. The headless entry point is a stream, not a final blob,
-//! so progress has to be visible while it happens.
+//! Printing observers. The entry point is a stream, not a final blob, so
+//! progress has to be visible while it happens.
+//!
+//! These used to live in `drust-headless`; they belong to the runtime now
+//! because printing is just one more observer the telemetry row installs.
 
 use std::io::Write;
 use std::sync::Arc;
@@ -109,6 +112,7 @@ fn line(text: &str) {
     let _ = writeln!(out, "{text}");
     let _ = out.flush();
 }
+
 /// Fans every callback out to several observers.
 ///
 /// Order is preserved: the printing observer runs before the streaming one, so

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use drust_core::{Message, MessageSource, Part, RunId, SessionId, StepId, TraceId, TurnId};
 use drust_headless::{search_session, search_sessions, HeadlessError};
-use drust_session::{
+use drust_runtime::drust_session::{
     AssistantMessageData, EventIds, EventKind, FinishReason, MessageData, Origin, SessionHeader,
     SessionWriter,
 };

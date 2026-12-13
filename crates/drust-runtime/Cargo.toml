@@ -15,12 +15,16 @@ drust-llm-anthropic = { path = "../drust-llm-anthropic" }
 drust-llm-deepseek = { path = "../drust-llm-deepseek" }
 drust-mcp = { path = "../drust-mcp" }
 drust-presets = { path = "../drust-presets" }
+drust-projection = { path = "../drust-projection" }
 drust-prompt = { path = "../drust-prompt" }
 drust-sandbox = { path = "../drust-sandbox" }
 drust-sandbox-windows = { path = "../drust-sandbox-windows" }
+drust-session = { path = "../drust-session" }
 drust-team = { path = "../drust-team" }
+drust-telemetry = { path = "../drust-telemetry" }
 drust-tools = { path = "../drust-tools" }
 drust-tools-builtin = { path = "../drust-tools-builtin" }
+async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -31,6 +35,5 @@ tracing.workspace = true
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Time"] }
 
 [dev-dependencies]
-async-trait.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

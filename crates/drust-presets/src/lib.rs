@@ -20,6 +20,10 @@
 //! registry. The built-in tool plugins ([crate::FsTools], [crate::ShellTools])
 //! find each other through [`ToolHost`], a kernel service holding the tool
 //! registry every tool plugin registers into.
+//!
+//! Rows carry a `kind`: [`load`] mounts only `tool` rows, while runtime rows
+//! are assembled by the runtime factory registry. [`layers`] returns the raw
+//! layered bundles for hosts that assemble both families themselves.
 
 pub mod error;
 pub mod host;
@@ -28,7 +32,7 @@ pub mod tools;
 
 pub use error::PresetError;
 pub use host::ToolHost;
-pub use preset::{builtin_names, load, load_with, Preset, PresetOptions};
+pub use preset::{builtin_names, layers, load, load_with, Preset, PresetOptions};
 pub use tools::{FsTools, NoopPlugin, ShellTools, WebTools};
 
 /// Plugin factories for the presets this crate ships.

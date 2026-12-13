@@ -1,4 +1,4 @@
-//! 四个能力插件：provider / tools / policy / prompt。
+//! 能力插件：provider / tools / policy / prompt / session / telemetry / projection。
 //!
 //! 每个插件在构造时完成自己的准备工作（可能失败），在 `Plugin::apply` 里只
 //! 做一件事：把准备好的结果放进 kernel 服务表。这样 `apply` 永远不会失败，
@@ -20,7 +20,10 @@ use drust_tools::Registry;
 use serde_json::Value;
 
 use crate::config::{RuntimeConfig, RuntimeError};
+use crate::projection::ProjectionService;
 use crate::prompt;
+use crate::session::SessionService;
+use crate::telemetry::TelemetryService;
 
 /// provider 插件的 id。
 pub const PROVIDER_PLUGIN_ID: &str = "runtime-provider";
@@ -30,6 +33,14 @@ pub const TOOLS_PLUGIN_ID: &str = "runtime-tools";
 pub const POLICY_PLUGIN_ID: &str = "runtime-policy";
 /// 提示词插件的 id。
 pub const PROMPT_PLUGIN_ID: &str = "runtime-prompt";
+/// 会话插件的 id。
+pub const SESSION_PLUGIN_ID: &str = "runtime-session";
+/// 遥测插件的 id。
+pub const TELEMETRY_PLUGIN_ID: &str = "runtime-telemetry";
+/// 投影插件的 id。
+pub const PROJECTION_PLUGIN_ID: &str = "runtime-projection";
+/// MCP host 插件的 id。
+pub const MCP_PLUGIN_ID: &str = "runtime-mcp";
 
 /// 类型化服务：当前 provider。
 #[derive(Clone)]
@@ -127,6 +138,18 @@ impl ToolsPlugin {
         config: &RuntimeConfig,
         provider: &Arc<dyn LlmProvider>,
     ) -> Result<Self, RuntimeError> {
+        Self::build_with(config, provider, config.subagent_hooks.clone()).await
+    }
+
+    /// 与 [ToolsPlugin::build] 相同，但子代理 hooks 工厂由装配层显式传入。
+    ///
+    /// runtime 装配阶段可能改用遥测插件行统一构造的 hooks，所以这里不再直接
+    /// 读 config.subagent_hooks；None 表示子会话不带遥测。
+    pub async fn build_with(
+        config: &RuntimeConfig,
+        provider: &Arc<dyn LlmProvider>,
+        hooks: Option<drust_team::HooksFactory>,
+    ) -> Result<Self, RuntimeError> {
         let mut tools = base_tools(config)?;
         let mcp_tools = crate::mcp::connect(config).await?;
         tools.register_all(mcp_tools)?;
@@ -149,7 +172,7 @@ impl ToolsPlugin {
             if let Some(sandbox) = build_sandbox(&config.sandbox)? {
                 host = host.with_sandbox(sandbox);
             }
-            if let Some(factory) = config.subagent_hooks.clone() {
+            if let Some(factory) = hooks {
                 // 每个子会话单独建 hooks：它自带 session_id 与单轮状态，不能共用。
                 host = host.with_hooks_factory(factory);
             }
@@ -268,6 +291,75 @@ impl Plugin for PromptPlugin {
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
         ctx.provide(self.prompt.clone());
+        Ok(())
+    }
+}
+
+/// 会话插件：把会话存储放进服务表。
+pub struct SessionPlugin {
+    service: SessionService,
+}
+
+impl SessionPlugin {
+    /// 用已构造好的会话服务创建插件。
+    pub fn new(service: SessionService) -> Self {
+        Self { service }
+    }
+}
+
+impl Plugin for SessionPlugin {
+    fn id(&self) -> &'static str {
+        SESSION_PLUGIN_ID
+    }
+
+    fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
+        ctx.provide(self.service.clone());
+        Ok(())
+    }
+}
+
+/// 遥测插件：把统一的 RunHooks 放进服务表。
+pub struct TelemetryPlugin {
+    service: TelemetryService,
+}
+
+impl TelemetryPlugin {
+    /// 用已构造好的遥测服务创建插件。
+    pub fn new(service: TelemetryService) -> Self {
+        Self { service }
+    }
+}
+
+impl Plugin for TelemetryPlugin {
+    fn id(&self) -> &'static str {
+        TELEMETRY_PLUGIN_ID
+    }
+
+    fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
+        ctx.provide(self.service.clone());
+        Ok(())
+    }
+}
+
+/// 投影插件：把投影注册表放进服务表。
+pub struct ProjectionPlugin {
+    service: ProjectionService,
+}
+
+impl ProjectionPlugin {
+    /// 用已构造好的投影服务创建插件。
+    pub fn new(service: ProjectionService) -> Self {
+        Self { service }
+    }
+}
+
+impl Plugin for ProjectionPlugin {
+    fn id(&self) -> &'static str {
+        PROJECTION_PLUGIN_ID
+    }
+
+    fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
+        ctx.provide(self.service.clone());
         Ok(())
     }
 }

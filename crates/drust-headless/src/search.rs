@@ -14,7 +14,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 
 use drust_core::{Message, SessionId};
-use drust_session::{fold, read_session, Event, EventKind};
+use drust_runtime::drust_session::{fold, read_session, Event, EventKind};
 
 use crate::error::{HeadlessError, Result};
 

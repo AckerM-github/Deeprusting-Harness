@@ -5,7 +5,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use drust_core::SessionId;
-use drust_session::{fold, read_session, Origin};
+use drust_runtime::drust_session::{fold, read_session, Origin};
 
 use crate::error::{HeadlessError, Result};
 
@@ -40,12 +40,13 @@ pub struct SessionSummary {
 pub fn fork_session(data_dir: &Path, session: &str, at: Option<u64>) -> Result<String> {
     let id = SessionId::parse(session)
         .map_err(|_| HeadlessError::InvalidSessionId(session.to_string()))?;
-    let new_id = drust_session::fork(data_dir, &id, at).map_err(|err| match err {
-        drust_session::ForkError::UnknownSession { .. } => {
-            HeadlessError::UnknownSession(session.to_string())
-        }
-        other => HeadlessError::BadUsage(format!("fork failed: {other}")),
-    })?;
+    let new_id =
+        drust_runtime::drust_session::fork(data_dir, &id, at).map_err(|err| match err {
+            drust_runtime::drust_session::ForkError::UnknownSession { .. } => {
+                HeadlessError::UnknownSession(session.to_string())
+            }
+            other => HeadlessError::BadUsage(format!("fork failed: {other}")),
+        })?;
     Ok(new_id.to_string())
 }
 pub fn list_sessions(data_dir: &Path) -> Result<Vec<SessionSummary>> {
@@ -75,7 +76,7 @@ pub fn list_sessions(data_dir: &Path) -> Result<Vec<SessionSummary>> {
                 // Subagent sessions are real logs, but they belong to the
                 // delegation tree, not to the sidebar: the parent tool result
                 // and the inspector are where they are surfaced.
-                if loaded.header.origin == drust_session::Origin::Subagent {
+                if loaded.header.origin == drust_runtime::drust_session::Origin::Subagent {
                     continue;
                 }
                 let view = fold(&loaded.header, &loaded.events);
@@ -119,6 +120,7 @@ fn origin_name(origin: Origin) -> String {
         Origin::Headless => "headless",
         Origin::Subagent => "subagent",
         Origin::Fork => "fork",
+        Origin::Schedule => "schedule",
     }
     .to_string()
 }

@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use drust_agent::{ApprovalPolicy, CompactionPolicy, PrunePolicy, TitlePolicy};
-use drust_core::SessionId;
 use drust_kernel::{Kernel, KernelError, Mounted};
 use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest};
 use drust_runtime::{
@@ -46,10 +45,9 @@ fn builtin_tool_names() -> Vec<String> {
         .collect()
 }
 
+/// 不指定会话 id：让 runtime 自己新建一个会话，测试不关心具体 id。
 fn base_config(dir: &Path) -> RuntimeConfig {
-    RuntimeConfig::new(dir)
-        .with_provider(Arc::new(FakeProvider))
-        .with_session_id(SessionId::new().to_string())
+    RuntimeConfig::new(dir).with_provider(Arc::new(FakeProvider))
 }
 
 #[tokio::test]

@@ -1,37 +1,64 @@
 //! 运行时：把一次 agent 会话需要的所有能力，装配成一个都来自 kernel 的服务表。
 //!
-//! 这里是 headless 里原先那段手写装配的归宿。每一项能力都是一个
-//! [`Plugin`]：
+//! 能力由插件行声明：一行一个 id、一个 plugin 名字和可选配置。装配层按行序
+//! 调用 runtime 工厂异步构建插件，再交给 kernel 按 requires / before / after
+//! 排序并 apply。每一项能力都是一个 Plugin：
 //!
-//! - `runtime-provider`：提供 [`LlmService`]（provider 由调用方构造好后传进来）；
-//! - `runtime-tools`：提供 [`ToolsService`]（preset / 内置 / MCP / subagent 工具）；
-//! - `runtime-policy`：提供 [`PolicyService`]（审批、沙箱、提问、压缩、裁剪、自动标题）；
-//! - `runtime-prompt`：提供 [`PromptService`]（系统提示与每轮上下文）。
+//! - runtime-provider：提供 LlmService（provider 由调用方构造好后传进来）；
+//! - runtime-tools：提供 ToolsService（preset / 内置 / MCP / subagent 工具）；
+//! - runtime-policy：提供 PolicyService（审批、沙箱、提问、压缩、裁剪、自动标题）；
+//! - runtime-prompt：提供 PromptService（系统提示与每轮上下文）；
+//! - runtime-session：提供 SessionService（会话打开、读取、折叠）；
+//! - runtime-telemetry：提供 TelemetryService（遥测 + 调用方 observer 的 fanout）；
+//! - runtime-projection：提供 ProjectionService（结构化会话视图）；
+//! - runtime-mcp：提供 McpService（B5 之前的占位）。
 //!
-//! 插件之间的依赖用 `Plugin::requires` 声明：tools 依赖 provider，policy 依赖
-//! tools，prompt 不依赖任何插件。依赖顺序由 kernel 的拓扑排序决定，所以
-//! [`assemble`] 只做「挂载」这一件事，没有任何手写 if 分支。
+//! 会话服务是必需能力，遥测与 MCP 是可选的：删掉 runtime-telemetry 行仍能跑，
+//! 删掉 runtime-session 行装配会报缺服务。
 //!
-//! [`assemble`] 之所以是 async：MCP 的 stdio 传输在连接后仍会反复读写子进程，
-//! 这些 I/O 必须在最终调用工具的同一个 tokio 运行时上驱动，因此连接只能发生在
-//! 调用方的 async 上下文里。
+//! 装配之所以是 async：MCP 的 stdio 传输在连接后仍会反复读写子进程，这些 I/O
+//! 必须在最终调用工具的同一个 tokio 运行时上驱动，因此连接只能发生在调用方的
+//! async 上下文里。
+//!
+//! 下游（headless）只依赖本 crate，不再直接依赖 session / telemetry /
+//! projection / sandbox / llm；这里把它们的类型按需转导出，避免版本分裂。
 
 mod config;
+mod factory;
+mod hooks;
 mod mcp;
 mod plugin;
+mod projection;
 mod prompt;
 mod runtime;
+mod session;
+mod telemetry;
 mod tz;
 
-pub use config::{ApprovalMode, RuntimeConfig, RuntimeError, APPROVAL_TIMEOUT};
+pub use config::{ApprovalMode, OutputMode, RuntimeConfig, RuntimeError, APPROVAL_TIMEOUT};
 // provider 的声明式选择与注册表；embedder 直接构造 spec 交给 runtime。
 pub use drust_llm::{ProviderRegistry, ProviderSpec};
-/// 子会话 hooks 工厂的类型别名，供 embedder 构造 `RuntimeConfig` 时使用。
+/// 子会话 hooks 工厂的类型别名，供 embedder 构造 RuntimeConfig 时使用。
 pub use drust_team::HooksFactory;
+pub use factory::{BuildEnv, FactoryRegistry, RuntimeFactory};
+pub use hooks::{FanoutHooks, OutputHooks};
+pub use mcp::{McpHost, McpPlugin, McpService};
 pub use plugin::{
-    default_provider_registry, LlmService, PolicyPlugin, PolicyService, PromptPlugin,
-    PromptService, ProviderPlugin, ToolsPlugin, ToolsService, POLICY_PLUGIN_ID, PROMPT_PLUGIN_ID,
-    PROVIDER_PLUGIN_ID, TOOLS_PLUGIN_ID,
+    default_provider_registry, LlmService, PolicyPlugin, PolicyService, ProjectionPlugin,
+    PromptPlugin, PromptService, ProviderPlugin, SessionPlugin, TelemetryPlugin, ToolsPlugin,
+    ToolsService, MCP_PLUGIN_ID, POLICY_PLUGIN_ID, PROJECTION_PLUGIN_ID, PROMPT_PLUGIN_ID,
+    PROVIDER_PLUGIN_ID, SESSION_PLUGIN_ID, TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID,
 };
+pub use projection::ProjectionService;
 pub use prompt::DEFAULT_PERSONA;
 pub use runtime::{assemble, Runtime};
+pub use session::{FsSessionStore, SessionService, SessionStore};
+pub use telemetry::{TelemetryHooks, TelemetryService};
+
+// 依赖 crate 的统一出口：headless 等下游只依赖本 crate，就能拿到这些类型。
+pub use drust_llm;
+pub use drust_projection;
+pub use drust_sandbox;
+pub use drust_session;
+pub use drust_telemetry;
+pub use drust_tools;

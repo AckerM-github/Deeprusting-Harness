@@ -7,18 +7,13 @@ use serde_json::json;
 use tokio::sync::mpsc::UnboundedSender;
 
 use drust_agent::{AgentLoop, RunHooks};
-use drust_core::{now_ms, SessionId};
-use drust_session::{fold, read_session, GoalState};
-use drust_session::{
-    EventIds, EventKind, ModelSelectedData, Origin, RunStatus, SessionHeader, SessionWriter,
-};
+use drust_core::SessionId;
+use drust_runtime::drust_session::{GoalState, RunStatus, SessionWriter, TurnReason};
+use drust_runtime::FanoutHooks;
 
 use crate::config::HeadlessConfig;
 use crate::error::{HeadlessError, Result};
-use crate::hooks::{FanoutHooks, OutputHooks};
-use crate::session_store;
 use crate::stream::{StreamHooks, TurnEvent};
-use crate::telemetry::TelemetryHooks;
 
 /// What one headless turn produced.
 #[derive(Debug, Clone)]
@@ -135,10 +130,12 @@ pub async fn run_turn_with(
     observer: Option<Arc<dyn RunHooks>>,
 ) -> Result<TurnOutcome> {
     check(config, Some(prompt), session)?;
-    let mut writer = open_writer(config, session)?;
-    let agent = build_agent(config, writer.session_id().as_str(), observer).await?;
+    let mut runtime = build_runtime(config, session, observer.clone()).await?;
+    let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
+    let hooks = runtime.hooks().or(observer);
+    let agent = build_agent(config, &runtime, hooks);
     let result = agent.run(&mut writer, prompt).await?;
-    let result = drive_goal(config, &agent, &mut writer, result).await?;
+    let result = drive_goal(config, &runtime, &agent, &mut writer, result).await?;
     Ok(outcome(&writer, result))
 }
 
@@ -154,14 +151,16 @@ pub async fn run_turn_streaming(
     cancel: CancelToken,
 ) -> Result<TurnOutcome> {
     check(config, Some(prompt), session)?;
-    let mut writer = open_writer(config, session)?;
+    let mut runtime = build_runtime(config, session, None).await?;
+    let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
     let stream = Arc::new(StreamHooks::new(writer.session_id().as_str(), tx));
     let observer: Arc<dyn RunHooks> = stream.clone();
-    let agent = build_agent(config, writer.session_id().as_str(), Some(observer)).await?;
+    let hooks = combine_hooks(runtime.hooks(), Some(observer));
+    let agent = build_agent(config, &runtime, hooks);
     cancel.bind(agent.cancel_handle());
     let first = agent.run(&mut writer, prompt).await;
     let result = match first {
-        Ok(result) => drive_goal(config, &agent, &mut writer, result).await,
+        Ok(result) => drive_goal(config, &runtime, &agent, &mut writer, result).await,
         Err(err) => Err(err.into()),
     };
     match result {
@@ -210,38 +209,45 @@ pub async fn resume_turn_with(
     observer: Option<Arc<dyn RunHooks>>,
 ) -> Result<TurnOutcome> {
     check(config, None, Some(session))?;
-    let mut writer = open_writer(config, Some(session))?;
-    let agent = build_agent(config, writer.session_id().as_str(), observer).await?;
+    let mut runtime = build_runtime(config, Some(session), observer.clone()).await?;
+    let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
+    let hooks = runtime.hooks().or(observer);
+    let agent = build_agent(config, &runtime, hooks);
     let result = agent.resume(&mut writer).await?;
     Ok(outcome(&writer, result))
 }
 
-fn open_writer(config: &HeadlessConfig, session: Option<&str>) -> Result<SessionWriter> {
-    let dir = config.prepare()?;
-    match session {
-        Some(id) => {
-            let (parsed, _path) = session_store::session_path(&config.data_dir, id)?;
-            Ok(SessionWriter::open(&dir, parsed)?)
+/// 装配一次 turn 需要的整套运行时：会话、插件与内核服务都在这里就位。
+///
+/// 会话的创建/打开、工具集合、MCP、子 agent、沙箱、审批、提示词与遥测全部由
+/// runtime 的插件装配；headless 只提供配置与一个额外的观察者。
+async fn build_runtime(
+    config: &HeadlessConfig,
+    session: Option<&str>,
+    observer: Option<Arc<dyn RunHooks>>,
+) -> Result<drust_runtime::Runtime> {
+    let mut runtime_config = config.runtime_config(config.provider(), session);
+    runtime_config.observer = observer;
+    drust_runtime::Runtime::build(&runtime_config)
+        .await
+        .map_err(runtime_error)
+}
+
+/// 把 runtime 自带的 hooks 与调用方的观察者合成一条链。
+///
+/// 没有遥测行时 runtime 不产生 hooks，此时观察者单独生效；两者都有时每个事件
+/// 只各收到一次。
+fn combine_hooks(
+    runtime_hooks: Option<Arc<dyn RunHooks>>,
+    observer: Option<Arc<dyn RunHooks>>,
+) -> Option<Arc<dyn RunHooks>> {
+    match (runtime_hooks, observer) {
+        (Some(runtime_hooks), Some(observer)) => {
+            Some(Arc::new(FanoutHooks::new(vec![runtime_hooks, observer])))
         }
-        None => {
-            let header = SessionHeader::new(
-                SessionId::new(),
-                now_ms(),
-                std::env::current_dir()?.display().to_string(),
-                "standard",
-                Origin::Headless,
-            );
-            let mut writer = SessionWriter::create(&dir, header)?;
-            // 新会话把这次选中的 wire 记进日志：只记 kind 与 model，key 不上盘。
-            writer.append(
-                EventIds::default(),
-                EventKind::ModelSelected(ModelSelectedData {
-                    provider: config.provider.trim().to_string(),
-                    model: config.default_model().to_string(),
-                }),
-            )?;
-            Ok(writer)
-        }
+        (Some(hooks), None) => Some(hooks),
+        (None, Some(hooks)) => Some(hooks),
+        (None, None) => None,
     }
 }
 
@@ -251,6 +257,7 @@ fn open_writer(config: &HeadlessConfig, session: Option<&str>) -> Result<Session
 /// 这是自动继续，避免把合成提示误当成用户的新指令。
 async fn drive_goal(
     config: &HeadlessConfig,
+    runtime: &drust_runtime::Runtime,
     agent: &AgentLoop,
     writer: &mut SessionWriter,
     mut result: drust_agent::RunResult,
@@ -258,7 +265,7 @@ async fn drive_goal(
     let max_rounds = config.goal_rounds;
     let mut rounds = 1u32;
     while rounds < max_rounds && result.status == RunStatus::Completed {
-        let Some(goal) = active_goal(writer)? else {
+        let Some(goal) = active_goal(config, runtime, writer)? else {
             break;
         };
         rounds += 1;
@@ -269,12 +276,16 @@ async fn drive_goal(
 }
 
 /// 当前轮之后仍然有效的目标；没有目标或已暂停/完成时返回 `None`。
-fn active_goal(writer: &SessionWriter) -> Result<Option<GoalState>> {
-    let Some(dir) = writer.path().parent() else {
-        return Ok(None);
-    };
-    let loaded = read_session(dir, writer.session_id().clone())?;
-    let view = fold(&loaded.header, &loaded.events);
+fn active_goal(
+    config: &HeadlessConfig,
+    runtime: &drust_runtime::Runtime,
+    writer: &SessionWriter,
+) -> Result<Option<GoalState>> {
+    let loaded = runtime
+        .session
+        .read(&config.data_dir, writer.session_id())
+        .map_err(runtime_error)?;
+    let view = runtime.session.fold(&loaded.header, &loaded.events);
     Ok(view.state.goal.filter(|goal| goal.status == "active"))
 }
 
@@ -288,42 +299,27 @@ fn continuation_prompt(goal: &GoalState, round: u32, max_rounds: u32) -> String 
 
 /// 装配一次 turn 需要的整套 agent。
 ///
-/// 除 provider 的构造与 `AgentLoop` 的 `with_*` 落位之外，工具集合、MCP、
-/// 子 agent、沙箱、审批与提示词全部由 `drust_runtime::assemble` 的插件装配；
-/// 这里只负责把运行时结果按 `AgentLoop` 要求的顺序摆好，不再做任何能力决策。
-async fn build_agent(
+/// 除 `AgentLoop` 的 `with_*` 落位之外，工具集合、MCP、子 agent、沙箱、
+/// 审批与提示词全部来自 runtime 的插件装配；这里只把运行时结果按
+/// `AgentLoop` 要求的顺序摆好，不再做任何能力决策。
+fn build_agent(
     config: &HeadlessConfig,
-    session_id: &str,
-    observer: Option<Arc<dyn RunHooks>>,
-) -> Result<AgentLoop> {
-    let model = config.default_model().to_string();
-    let runtime_config = config.runtime_config(config.provider(), session_id);
-    let runtime = drust_runtime::assemble(&runtime_config)
-        .await
-        .map_err(runtime_error)?;
-    let provider_name = runtime.provider.name().to_string();
-    let telemetry: Arc<dyn RunHooks> = Arc::new(
-        TelemetryHooks::new(
-            OutputHooks::new(config.mode),
-            &config.data_dir,
-            session_id,
-            provider_name,
-            model.clone(),
-        )
-        .with_price(config.price_table()),
-    );
-    let mut sinks: Vec<Arc<dyn RunHooks>> = vec![telemetry];
-    if let Some(observer) = observer {
-        sinks.push(observer);
+    runtime: &drust_runtime::Runtime,
+    hooks: Option<Arc<dyn RunHooks>>,
+) -> AgentLoop {
+    let mut agent = AgentLoop::new(
+        runtime.provider.clone(),
+        config.default_model(),
+        runtime.tools.clone(),
+    )
+    .with_system(runtime.system.clone())
+    .with_limits(config.limits)
+    .with_turn_context(runtime.turn_context.clone().unwrap_or_default())
+    .with_approval(runtime.approval.clone())
+    .with_prune_policy(runtime.prune);
+    if let Some(hooks) = hooks {
+        agent = agent.with_hooks(hooks);
     }
-    let hooks: Arc<dyn RunHooks> = Arc::new(FanoutHooks::new(sinks));
-    let mut agent = AgentLoop::new(runtime.provider, model, runtime.tools)
-        .with_system(runtime.system)
-        .with_limits(config.limits)
-        .with_hooks(hooks)
-        .with_turn_context(runtime.turn_context.unwrap_or_default())
-        .with_approval(runtime.approval)
-        .with_prune_policy(runtime.prune);
     if config.plan_mode {
         agent = agent.with_plan_mode(true);
     }
@@ -333,13 +329,13 @@ async fn build_agent(
     if let Some(title) = runtime.auto_title {
         agent = agent.with_auto_title(title);
     }
-    if let Some(sandbox) = runtime.sandbox {
+    if let Some(sandbox) = runtime.sandbox.clone() {
         agent = agent.with_sandbox(sandbox);
     }
-    if let Some(asker) = runtime.asker {
+    if let Some(asker) = runtime.asker.clone() {
         agent = agent.with_question_asker(asker);
     }
-    Ok(agent)
+    agent
 }
 
 /// 把运行时错误映射回 headless 的错误分类，让调用方看到的错误类别保持不变。
@@ -353,6 +349,8 @@ fn runtime_error(error: drust_runtime::RuntimeError) -> HeadlessError {
         RuntimeError::Io(error) => HeadlessError::Io(error),
         RuntimeError::Sandbox(message) => HeadlessError::BadUsage(format!("sandbox: {message}")),
         RuntimeError::InvalidSessionId(id) => HeadlessError::InvalidSessionId(id),
+        RuntimeError::Session(error) => HeadlessError::Session(error),
+        RuntimeError::UnknownSession(id) => HeadlessError::UnknownSession(id),
         other => HeadlessError::BadUsage(format!("runtime: {other}")),
     }
 }
@@ -382,22 +380,22 @@ fn status_name(status: RunStatus) -> &'static str {
     }
 }
 
-fn reason_name(reason: &drust_session::TurnReason) -> String {
+fn reason_name(reason: &TurnReason) -> String {
     match reason {
-        drust_session::TurnReason::Completed => "completed".to_string(),
-        drust_session::TurnReason::Aborted { by, message } => match message {
+        TurnReason::Completed => "completed".to_string(),
+        TurnReason::Aborted { by, message } => match message {
             Some(message) => format!("aborted ({by:?}): {message}"),
             None => format!("aborted ({by:?})"),
         },
-        drust_session::TurnReason::Error { message, code } => match code {
+        TurnReason::Error { message, code } => match code {
             Some(code) => format!("error ({code}): {message}"),
             None => format!("error: {message}"),
         },
-        drust_session::TurnReason::MaxSteps { limit } => format!("max_steps ({limit})"),
-        drust_session::TurnReason::MaxTokens { limit } => match limit {
+        TurnReason::MaxSteps { limit } => format!("max_steps ({limit})"),
+        TurnReason::MaxTokens { limit } => match limit {
             Some(limit) => format!("max_tokens ({limit})"),
             None => "max_tokens".to_string(),
         },
-        drust_session::TurnReason::Blocked { message } => format!("blocked: {message}"),
+        TurnReason::Blocked { message } => format!("blocked: {message}"),
     }
 }

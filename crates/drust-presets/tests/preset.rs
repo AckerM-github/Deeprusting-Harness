@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use drust_kernel::PluginKind;
+use drust_presets::layers;
 use drust_presets::{builtin_names, factory_registry, load, Preset, PresetError, PresetOptions};
 use drust_tools::{Registry, ToolContext};
 use serde_json::json;
@@ -417,8 +419,28 @@ fn builtin_presets_are_parseable_bundles() {
             .iter()
             .map(|entry| entry.id.as_str())
             .collect::<Vec<_>>(),
-        ["tool-fs", "tool-agent", "tool-shell", "tool-web"]
+        [
+            "tool-fs",
+            "tool-agent",
+            "tool-shell",
+            "tool-web",
+            "runtime-provider",
+            "runtime-tools",
+            "runtime-policy",
+            "runtime-prompt",
+            "runtime-session",
+            "runtime-telemetry",
+            "runtime-projection",
+            "runtime-mcp",
+        ]
     );
+    // 工具行在前、运行时行在后；kind 区分它们由哪个装配器处理。
+    assert!(standard.plugins[..4]
+        .iter()
+        .all(|entry| entry.kind == PluginKind::Tool));
+    assert!(standard.plugins[4..]
+        .iter()
+        .all(|entry| entry.kind == PluginKind::Runtime));
     let minimal = drust_kernel::Bundle::parse(include_str!("../../../presets/minimal.toml"))
         .expect("minimal.toml parses as a bundle");
     assert_eq!(
@@ -551,4 +573,88 @@ fn standard_preset_registers_web_fetch() {
         spec.schema["properties"]["max_chars"]["default"],
         json!(20000)
     );
+}
+
+#[test]
+fn layers_return_the_raw_source_layers_in_order() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(
+        dir.path(),
+        "presets/standard.toml",
+        "[[plugins]]\nid = \"tool-shell\"\nplugin = \"shell\"\n",
+    );
+    write_file(
+        dir.path(),
+        "plugins.toml",
+        "[[plugins]]\nid = \"tool-web\"\nplugin = \"web_fetch\"\n",
+    );
+
+    let layers = layers(Some(dir.path()), "standard").expect("layers load");
+    assert_eq!(layers.len(), 3);
+    // 内置 standard 层现在同时带工具行（4 条）和运行时行（8 条）。
+    assert_eq!(layers[0].plugins.len(), 12);
+    let tool_ids: Vec<&str> = layers[0]
+        .plugins
+        .iter()
+        .filter(|entry| entry.kind == PluginKind::Tool)
+        .map(|entry| entry.id.as_str())
+        .collect();
+    assert_eq!(
+        tool_ids,
+        ["tool-fs", "tool-agent", "tool-shell", "tool-web"]
+    );
+    let runtime_ids: Vec<&str> = layers[0]
+        .plugins
+        .iter()
+        .filter(|entry| entry.kind == PluginKind::Runtime)
+        .map(|entry| entry.id.as_str())
+        .collect();
+    assert_eq!(
+        runtime_ids,
+        [
+            "runtime-provider",
+            "runtime-tools",
+            "runtime-policy",
+            "runtime-prompt",
+            "runtime-session",
+            "runtime-telemetry",
+            "runtime-projection",
+            "runtime-mcp",
+        ]
+    );
+    assert_eq!(layers[1].plugins[0].id, "tool-shell");
+    assert_eq!(layers[2].plugins[0].id, "tool-web");
+}
+
+#[test]
+fn runtime_rows_in_user_layers_do_not_reach_the_tool_assembler() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(
+        dir.path(),
+        "plugins.toml",
+        r#"
+[[plugins]]
+id = "runtime-policy"
+plugin = "runtime-policy"
+kind = "runtime"
+critical = true
+
+[plugins.config]
+approval = "deny"
+"#,
+    );
+
+    // Loading the tool host must skip the runtime row, not fail on it.
+    let preset = load_standard(Some(dir.path()));
+    assert_eq!(
+        preset.ids(),
+        ["tool-shell", "tool-fs", "tool-agent", "tool-web"]
+    );
+
+    // The raw layers still expose it for the runtime assembler.
+    let layers = layers(Some(dir.path()), "standard").expect("layers load");
+    let row = &layers[1].plugins[0];
+    assert_eq!(row.id, "runtime-policy");
+    assert_eq!(row.kind, PluginKind::Runtime);
+    assert_eq!(row.config, json!({"approval": "deny"}));
 }

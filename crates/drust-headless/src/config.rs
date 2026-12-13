@@ -6,21 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use drust_agent::{Approver, BudgetLimits, CompactionPolicy, DenyAll};
-use drust_llm::ProviderSpec;
-use drust_sandbox::SandboxMode;
+use drust_runtime::drust_sandbox::SandboxMode;
+use drust_runtime::OutputMode;
+use drust_runtime::ProviderSpec;
 
 use crate::error::{HeadlessError, Result};
-
-/// How much of the run to print.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OutputMode {
-    /// Assistant text only.
-    Text,
-    /// One JSON object per line, including deltas.
-    Json,
-    /// Nothing; the caller prints whatever it wants.
-    Quiet,
-}
 
 /// How a tool call that declares `requires_approval` is treated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -224,36 +214,16 @@ impl HeadlessConfig {
         self.asker.clone()
     }
 
-    /// 把 headless 配置映射成运行时配置，交给 `drust_runtime::assemble` 装配。
+    /// 把 headless 配置映射成运行时配置，交给 `Runtime::build` 装配。
     ///
-    /// 这里只做字段搬运与命名空间转换；工具集合、MCP、子 agent、沙箱与提示词
-    /// 全部由 drust-runtime 的插件决定，headless 不再重复这些决策。
+    /// 这里只做字段搬运与命名空间转换；会话的创建与打开、工具集合、MCP、子
+    /// agent、沙箱、提示词与遥测全部由 drust-runtime 的插件决定，headless 不
+    /// 再重复这些决策。
     pub fn runtime_config(
         &self,
         provider: ProviderSpec,
-        session_id: &str,
+        session: Option<&str>,
     ) -> drust_runtime::RuntimeConfig {
-        // 子会话各建一份遥测 hooks：同一账本、按父会话归因，计价表与父会话一致。
-        let data_dir = self.data_dir.clone();
-        let mode = self.mode;
-        let parent = session_id.to_string();
-        // provider 名字与注册表 kind 一致，所以遥测里的 provider 就是 --provider 的值。
-        let provider_name = provider.kind.clone();
-        let model = self.model.clone();
-        let price = self.price_table();
-        let subagent_hooks: drust_runtime::HooksFactory =
-            Arc::new(move |child: &drust_core::SessionId| {
-                let hooks = crate::telemetry::TelemetryHooks::new(
-                    crate::hooks::OutputHooks::new(mode),
-                    &data_dir,
-                    child.to_string(),
-                    provider_name.clone(),
-                    model.clone(),
-                )
-                .with_price(price.clone())
-                .with_parent_session(parent.clone());
-                Arc::new(hooks) as Arc<dyn drust_agent::RunHooks>
-            });
         drust_runtime::RuntimeConfig {
             data_dir: self.data_dir.clone(),
             sessions_dir: Some(self.sessions_dir()),
@@ -275,7 +245,7 @@ impl HeadlessConfig {
             subagents: self.subagents,
             async_agents: self.async_agents,
             plan_mode: self.plan_mode,
-            subagent_hooks: Some(subagent_hooks),
+            subagent_hooks: None,
             mcp: self.mcp,
             compaction: self.compaction,
             prune: drust_agent::PrunePolicy::default(),
@@ -283,34 +253,13 @@ impl HeadlessConfig {
             turn_context: None,
             provider: None,
             provider_spec: Some(provider),
-            session_id: Some(session_id.to_string()),
+            session_id: session.map(str::to_string),
+            output: self.mode,
+            observer: None,
+            price_input: self.price_input,
+            price_output: self.price_output,
+            session_origin: drust_runtime::drust_session::Origin::Headless,
         }
-    }
-
-    /// 价目表：内置表，再用 `--price-in` / `--price-out` 覆盖当前模型的单价。
-    ///
-    /// 只给一边时，另一边沿用内置表在该模型上的值；两边都不给则完全用内置表。
-    pub fn price_table(&self) -> drust_telemetry::PriceTable {
-        let mut table = drust_telemetry::builtin();
-        let builtin = table.lookup(&self.model);
-        if self.price_input.is_some() || self.price_output.is_some() {
-            let input = self
-                .price_input
-                .or_else(|| builtin.as_ref().map(|price| price.input_per_million))
-                .unwrap_or(0.0);
-            let output = self
-                .price_output
-                .or_else(|| builtin.as_ref().map(|price| price.output_per_million))
-                .unwrap_or(0.0);
-            table.insert(
-                &self.model,
-                drust_telemetry::Price {
-                    input_per_million: input,
-                    output_per_million: output,
-                },
-            );
-        }
-        table
     }
 
     /// Reject a configuration with no reachable provider settings.
@@ -320,9 +269,11 @@ impl HeadlessConfig {
     /// with the list of known kinds instead of after a partial turn.
     pub fn check(&self) -> Result<()> {
         if self.base_url.is_none() && self.api_key.as_deref().unwrap_or("").is_empty() {
-            return Err(HeadlessError::Provider(drust_llm::LlmError::Protocol(
-                "missing API key: set DRUST_API_KEY or DRUST_BASE_URL".to_string(),
-            )));
+            return Err(HeadlessError::Provider(
+                drust_runtime::drust_llm::LlmError::Protocol(
+                    "missing API key: set DRUST_API_KEY or DRUST_BASE_URL".to_string(),
+                ),
+            ));
         }
         drust_runtime::default_provider_registry()
             .validate(&self.provider())

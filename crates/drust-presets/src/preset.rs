@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use drust_kernel::{
-    assemble, Assembly, Bundle, BundleError, Kernel, KernelError, Mounted,
+    assemble, Assembly, Bundle, BundleError, Kernel, KernelError, Mounted, PluginKind,
     Registry as FactoryRegistry,
 };
 use drust_tools::{Registry, ToolSpecView};
@@ -124,6 +124,50 @@ impl Preset {
 ///   cannot be attributed to a user file;
 /// - [`PresetError::MissingService`] when the built kernel lost the tool host.
 pub fn load(data_dir: Option<&Path>, name: &str) -> Result<Preset, PresetError> {
+    let (layers, paths) = layers_with_paths(data_dir, name)?;
+    // This loader owns the tool host only: runtime rows are assembled by the
+    // runtime factory registry, so passing them to the tool factories would
+    // report every runtime row as a missing factory.
+    let layers: Vec<Bundle> = layers.into_iter().map(tool_layer).collect();
+
+    tracing::debug!(preset = name, layers = layers.len(), "assembling preset");
+    let registry = crate::factory_registry();
+    let assembly = assemble_located(&registry, &layers, &paths)?;
+
+    let builder = Kernel::builder().mount(Mounted::bare(HostPlugin));
+    let kernel = assembly.mount_into(builder).build()?;
+    let host = kernel
+        .get::<ToolHost>()
+        .ok_or(PresetError::MissingService {
+            service: "ToolHost",
+        })?;
+    Ok(Preset { kernel, host })
+}
+
+/// Load the raw layers for a preset without assembling them.
+///
+/// The returned vector holds the layers from broadest to narrowest, exactly as
+/// [`load`] folds them: the built-in preset first, then
+/// `<data_dir>/presets/<name>.toml`, then `<data_dir>/plugins.toml`, each only
+/// when the file exists. Rows are unmerged and keep their `kind`, so a host
+/// that assembles plugins of several kinds can read the same composition the
+/// preset sees.
+///
+/// # Errors
+///
+/// - [`PresetError::UnknownPreset`] when `name` is not a built-in preset;
+/// - [`PresetError::Io`] when a layer file exists but cannot be read;
+/// - [`PresetError::Toml`] with the layer file path when a user layer is not
+///   valid TOML.
+pub fn layers(data_dir: Option<&Path>, name: &str) -> Result<Vec<Bundle>, PresetError> {
+    layers_with_paths(data_dir, name).map(|(layers, _)| layers)
+}
+
+/// Load layers plus the file each user layer came from.
+fn layers_with_paths(
+    data_dir: Option<&Path>,
+    name: &str,
+) -> Result<(Vec<Bundle>, Vec<Option<PathBuf>>), PresetError> {
     let mut layers = vec![builtin_layer(name)?];
     let mut paths: Vec<Option<PathBuf>> = vec![None];
 
@@ -139,19 +183,18 @@ pub fn load(data_dir: Option<&Path>, name: &str) -> Result<Preset, PresetError> 
             paths.push(Some(plugins_path));
         }
     }
+    Ok((layers, paths))
+}
 
-    tracing::debug!(preset = name, layers = layers.len(), "assembling preset");
-    let registry = crate::factory_registry();
-    let assembly = assemble_located(&registry, &layers, &paths)?;
-
-    let builder = Kernel::builder().mount(Mounted::bare(HostPlugin));
-    let kernel = assembly.mount_into(builder).build()?;
-    let host = kernel
-        .get::<ToolHost>()
-        .ok_or(PresetError::MissingService {
-            service: "ToolHost",
-        })?;
-    Ok(Preset { kernel, host })
+/// Keep only tool rows; this loader mounts tool plugins.
+fn tool_layer(layer: Bundle) -> Bundle {
+    Bundle {
+        plugins: layer
+            .plugins
+            .into_iter()
+            .filter(|entry| entry.kind == PluginKind::Tool)
+            .collect(),
+    }
 }
 
 /// Load a preset from [`PresetOptions`].

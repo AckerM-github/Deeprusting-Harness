@@ -347,7 +347,7 @@ async fn a_stream_reports_a_turn_in_order_and_ends_with_the_reason() {
 #[test]
 fn subagent_sessions_stay_out_of_the_session_list() {
     use drust_core::{now_ms, SessionId};
-    use drust_session::{Origin, SessionHeader, SessionWriter};
+    use drust_runtime::drust_session::{Origin, SessionHeader, SessionWriter};
 
     let data_dir = tempfile::tempdir().expect("tempdir");
     let sessions = data_dir.path().join("sessions");

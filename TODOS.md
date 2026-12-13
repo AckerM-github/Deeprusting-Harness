@@ -69,14 +69,15 @@ SQLite/投影缓存/FTS · workflow · PTC `run_code` · Office 工具 · exec-h
 CLI `--provider deepseek|anthropic|openai`、`DRUST_PROVIDER`；未知 kind 报错并列出已知。
 `model.selected` 只落 kind+model，API key 不进日志。见 ARCHITECTURE §2.25。
 
-### B2 插件化收尾 · 待做（P0）
-`crates/drust-runtime/src/plugin.rs` 只有 provider/tools/policy/prompt 四行；session /
-projections / compaction / approval / sandbox / mcp / telemetry 仍在
-`crates/drust-headless/src/run.rs` 手写装配（headless 仍直接依赖
-session/projection/sandbox/telemetry/llm-openai）。做法同 A5：每个能力一个 `Plugin` 行 +
-服务 trait（`SessionStore` / `Projector` / `HookSink` / `Approver` / `SandboxFactory` /
-`McpHost` / `TelemetrySink`），`presets/standard.toml` 写全。
-验收：headless 只依赖 core+agent+runtime；删任一插件行仍可降级启动。约 3–4 天。
+### B2 插件化收尾 · 已完成
+`presets/standard.toml` 现在就是唯一接线处：四条工具行 + 八条 `kind = "runtime"` 行
+（provider / tools / policy / prompt / session / projection / telemetry / mcp）。
+`drust-runtime` 的 `Runtime::build` 读 `drust_presets::layers()`，按 `FactoryRegistry`
+（8 个工厂）装配，并把 session/telemetry/projection/mcp 四个服务交回调用方；
+`drust-headless` 只剩 turn driver，依赖降到 core + agent + runtime。
+验收实测：删 `runtime-telemetry` 行仍能跑完一轮（`hooks()` 为 None、不建 traces/usage）；
+删 `runtime-session` 行报 `MissingService { service: "SessionService" }`。
+见 ARCHITECTURE §2.27。
 
 ### B3 插件契约补全 · 待做（P0）
 - 可选依赖：`requires` 区分「缺失则跳过」与「缺失即硬失败」两种语义；

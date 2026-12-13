@@ -3,10 +3,17 @@
 # Rows use the kernel bundle schema:
 #   id       stable plugin id, also the patch key across layers
 #   plugin   name of the registered factory that builds the plugin
+#   kind     "tool" or "runtime" (default "tool")
 #   config   factory configuration, merge-patched by later layers
 #   before   ids this plugin must be applied before
 #   after    ids this plugin must be applied after
 #   critical whether a missing factory is a fatal error
+#
+# Tool rows are assembled by drust-presets and feed the tool host. Runtime rows
+# are assembled by drust-runtime and install the capability services (provider,
+# tools, policy, prompt, session, telemetry, projection, mcp) into the kernel.
+# A user plugins.toml can patch either kind by id: the first occurrence of an id
+# fixes its kind, so a patch row only needs the fields it wants to change.
 #
 # The shell row is deliberately the second row: its "before" hint moves it
 # ahead of the file tools, which is exactly the kind of ordering a bundle can
@@ -42,3 +49,56 @@ enabled = true
 id = "tool-web"
 plugin = "web_fetch"
 critical = false
+
+# Runtime capability rows. Declaration order is the build order; dependencies
+# are declared by the plugins themselves (tools requires provider, policy
+# requires tools). Telemetry is non-critical on purpose: a host that removes
+# that row still runs a turn, it just gets no streaming trace or usage ledger.
+
+[[plugins]]
+id = "runtime-provider"
+plugin = "runtime-provider"
+kind = "runtime"
+critical = true
+
+[[plugins]]
+id = "runtime-tools"
+plugin = "runtime-tools"
+kind = "runtime"
+critical = true
+
+[[plugins]]
+id = "runtime-policy"
+plugin = "runtime-policy"
+kind = "runtime"
+critical = true
+
+[[plugins]]
+id = "runtime-prompt"
+plugin = "runtime-prompt"
+kind = "runtime"
+critical = true
+
+[[plugins]]
+id = "runtime-session"
+plugin = "runtime-session"
+kind = "runtime"
+critical = true
+
+[[plugins]]
+id = "runtime-telemetry"
+plugin = "runtime-telemetry"
+kind = "runtime"
+critical = false
+
+[[plugins]]
+id = "runtime-projection"
+plugin = "runtime-projection"
+kind = "runtime"
+critical = true
+
+[[plugins]]
+id = "runtime-mcp"
+plugin = "runtime-mcp"
+kind = "runtime"
+critical = true

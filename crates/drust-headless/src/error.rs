@@ -10,16 +10,16 @@ pub enum HeadlessError {
     Io(#[from] std::io::Error),
     /// The session log rejected us.
     #[error(transparent)]
-    Session(#[from] drust_session::SessionError),
+    Session(#[from] drust_runtime::drust_session::SessionError),
     /// The provider could not be built.
     #[error(transparent)]
-    Provider(#[from] drust_llm::LlmError),
+    Provider(#[from] drust_runtime::drust_llm::LlmError),
     /// The loop failed.
     #[error(transparent)]
     Agent(#[from] drust_agent::AgentError),
     /// The tool registry could not be built.
     #[error(transparent)]
-    Tools(#[from] drust_tools::ToolError),
+    Tools(#[from] drust_runtime::drust_tools::ToolError),
     /// No usable home directory.
     #[error("cannot determine the data directory; set DRUST_HOME")]
     NoHome,

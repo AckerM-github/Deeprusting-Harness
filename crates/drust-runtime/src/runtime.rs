@@ -1,23 +1,33 @@
 //! 运行时本体：从 kernel 的服务表读出装配结果。
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
 use drust_agent::{
-    ApprovalPolicy, CompactionPolicy, PrunePolicy, SharedQuestionAsker, TitlePolicy,
+    ApprovalPolicy, CompactionPolicy, PrunePolicy, RunHooks, SharedQuestionAsker, TitlePolicy,
 };
-use drust_kernel::{Kernel, Mounted};
-use drust_llm::LlmProvider;
+use drust_kernel::{valid_plugin_id, Bundle, BundleEntry, Kernel, Mounted, Plugin, PluginKind};
+use drust_llm::{LlmProvider, ProviderRegistry};
 use drust_sandbox::Sandbox;
+use drust_session::SessionWriter;
 use drust_tools::Registry;
 
 use crate::config::{RuntimeConfig, RuntimeError};
+use crate::factory::{BuildEnv, FactoryRegistry};
+use crate::mcp::McpService;
 use crate::plugin::{
-    default_provider_registry, LlmService, PolicyPlugin, PolicyService, PromptPlugin,
-    PromptService, ProviderPlugin, ToolsPlugin, ToolsService,
+    default_provider_registry, LlmService, PolicyService, PromptService, ToolsService,
+    TELEMETRY_PLUGIN_ID,
 };
+use crate::projection::ProjectionService;
+use crate::session::{FsSessionStore, SessionService};
+use crate::telemetry::{subagent_hooks, TelemetryService};
 
-/// 装配好的运行时：headless 直接把它铺到 [`drust_agent::AgentLoop`] 上。
+/// 装配好的运行时：headless 直接把它铺到 AgentLoop 上。
+///
+/// 除 agent 需要的字段外，这里还保留装配阶段得到的服务：会话、遥测、投影、
+/// MCP。headless 不再自己构造其中任何一个，只按需取用。
 pub struct Runtime {
     /// 当前 provider。
     pub provider: Arc<dyn LlmProvider>,
@@ -25,7 +35,7 @@ pub struct Runtime {
     pub tools: Registry,
     /// 审批策略。
     pub approval: ApprovalPolicy,
-    /// 沙箱；`None` 表示完全放行。
+    /// 沙箱；None 表示完全放行。
     pub sandbox: Option<Arc<dyn Sandbox>>,
     /// 提问通道。
     pub asker: Option<SharedQuestionAsker>,
@@ -39,6 +49,16 @@ pub struct Runtime {
     pub system: Option<String>,
     /// 每轮附加上下文。
     pub turn_context: Option<String>,
+    /// 会话服务：打开、读取、折叠会话都走它。
+    pub session: SessionService,
+    /// 遥测服务；删掉 runtime-telemetry 行后为 None。
+    pub telemetry: Option<TelemetryService>,
+    /// 投影服务：把折叠后的会话渲染成结构化视图。
+    pub projection: ProjectionService,
+    /// MCP 服务；B5 之前只是占位。
+    pub mcp: Option<McpService>,
+    /// 本次装配打开的会话写入器；由调用方通过 take_session_writer 取走。
+    writer: Option<SessionWriter>,
 }
 
 impl fmt::Debug for Runtime {
@@ -62,6 +82,11 @@ impl fmt::Debug for Runtime {
             .field("auto_title", &self.auto_title)
             .field("system", &self.system.is_some())
             .field("turn_context", &self.turn_context.is_some())
+            .field("session", &self.session)
+            .field("telemetry", &self.telemetry.is_some())
+            .field("projection", &self.projection)
+            .field("mcp", &self.mcp.is_some())
+            .field("writer", &self.writer.is_some())
             .finish()
     }
 }
@@ -69,9 +94,12 @@ impl fmt::Debug for Runtime {
 impl Runtime {
     /// 从 kernel 的服务表构造运行时。
     ///
-    /// 这里用 [`Kernel::get`] 而不是 `ctx.require`：装配结束时内核就该完整，
-    /// 缺服务只可能是插件实现错误，所以按 `MissingService` 报错。
-    fn from_kernel(kernel: &Kernel) -> Result<Self, RuntimeError> {
+    /// 这里用 Kernel::get 而不是 ctx.require：装配结束时内核就该完整，缺服务
+    /// 只可能是插件实现错误，所以按 MissingService 报错。
+    ///
+    /// SessionService 是必需服务：删掉 runtime-session 行时这里会明确报缺
+    /// SessionService，而不是让调用方到更远的地方才失败。
+    fn from_kernel(kernel: &Kernel, writer: Option<SessionWriter>) -> Result<Self, RuntimeError> {
         let llm = kernel
             .get::<LlmService>()
             .ok_or(RuntimeError::MissingService {
@@ -92,6 +120,18 @@ impl Runtime {
             .ok_or(RuntimeError::MissingService {
                 service: "PromptService",
             })?;
+        let session = kernel
+            .get::<SessionService>()
+            .ok_or(RuntimeError::MissingService {
+                service: "SessionService",
+            })?;
+        let projection = kernel
+            .get::<ProjectionService>()
+            .ok_or(RuntimeError::MissingService {
+                service: "ProjectionService",
+            })?;
+        let telemetry = kernel.get::<TelemetryService>();
+        let mcp = kernel.get::<McpService>();
         Ok(Self {
             provider: llm.0.clone(),
             tools: tools.0.clone(),
@@ -103,33 +143,166 @@ impl Runtime {
             auto_title: policy.auto_title,
             system: prompt.system.clone(),
             turn_context: prompt.turn_context.clone(),
+            session: (*session).clone(),
+            telemetry: telemetry.map(|service| (*service).clone()),
+            projection: (*projection).clone(),
+            mcp: mcp.map(|service| (*service).clone()),
+            writer,
         })
+    }
+
+    /// 统一遥测 hooks；删掉 runtime-telemetry 行后返回 None。
+    pub fn hooks(&self) -> Option<Arc<dyn RunHooks>> {
+        self.telemetry.as_ref().map(|telemetry| telemetry.hooks())
+    }
+
+    /// 取走本次装配打开的会话写入器。
+    ///
+    /// 一次装配只有一个写入器，重复调用会报 MissingSessionWriter。
+    pub fn take_session_writer(&mut self) -> Result<SessionWriter, RuntimeError> {
+        self.writer.take().ok_or(RuntimeError::MissingSessionWriter)
+    }
+
+    /// 用内置 standard 能力层装配运行时。
+    ///
+    /// 能力层固定走 standard：preset 字段只决定工具集，不决定能力插件；否则
+    /// minimal 之类没有 runtime 行的 preset 会导致缺少会话等服务。
+    pub async fn build(config: &RuntimeConfig) -> Result<Runtime, RuntimeError> {
+        let layers = drust_presets::layers(Some(&config.data_dir), "standard")
+            .map_err(|error| RuntimeError::Preset(error.to_string()))?;
+        Self::assemble_with(config, &layers).await
+    }
+
+    /// 用调用方提供的 bundle 层装配运行时。
+    ///
+    /// 这是 build 的测试缝：删行、加行、换配置都不必真的动数据目录里的
+    /// plugins.toml。
+    pub async fn assemble_with(
+        config: &RuntimeConfig,
+        layers: &[Bundle],
+    ) -> Result<Runtime, RuntimeError> {
+        let providers = default_provider_registry();
+        // provider 先解析：没有 provider 时不应留下任何会话文件。
+        let provider = resolve_provider(config, &providers)?;
+
+        let merged = Bundle::merged(layers)?;
+        let rows: Vec<&BundleEntry> = merged
+            .plugins
+            .iter()
+            .filter(|row| row.kind == PluginKind::Runtime)
+            .collect();
+
+        let session = SessionService::new(Arc::new(FsSessionStore::from_config(
+            config,
+            provider.name(),
+            &config.model,
+        )));
+        let writer = session.open(&config.data_dir, config.session_id.as_deref())?;
+        let session_id = writer.session_id().to_string();
+
+        let mut effective = config.clone();
+        effective.session_id = Some(session_id.clone());
+
+        let has_telemetry = rows.iter().any(|row| row.plugin == TELEMETRY_PLUGIN_ID);
+        let hooks = config.subagent_hooks.clone().or_else(|| {
+            has_telemetry.then(|| subagent_hooks(&effective, provider.name(), &session_id))
+        });
+        let env = BuildEnv {
+            config: effective,
+            providers,
+            provider: provider.clone(),
+            session: session.clone(),
+            session_id: session_id.clone(),
+            subagent_hooks: hooks,
+        };
+
+        let registry = FactoryRegistry::default_registry();
+        let mut built: Vec<(&BundleEntry, Box<dyn Plugin>)> = Vec::with_capacity(rows.len());
+        for row in rows {
+            if !valid_plugin_id(&row.id) {
+                return Err(RuntimeError::Bundle(drust_kernel::BundleError::InvalidId {
+                    id: row.id.clone(),
+                }));
+            }
+            let Some(factory) = registry.get(&row.plugin) else {
+                if row.critical {
+                    return Err(RuntimeError::Bundle(
+                        drust_kernel::BundleError::MissingFactory {
+                            id: row.id.clone(),
+                            plugin: row.plugin.clone(),
+                        },
+                    ));
+                }
+                tracing::warn!(
+                    id = %row.id,
+                    plugin = %row.plugin,
+                    "runtime plugin factory is unknown; skipping non-critical row"
+                );
+                continue;
+            };
+            let plugin = factory.build(&env, &row.config).await?;
+            if plugin.id() != row.id {
+                return Err(RuntimeError::Bundle(
+                    drust_kernel::BundleError::IdMismatch {
+                        declared: row.id.clone(),
+                        actual: plugin.id().to_string(),
+                    },
+                ));
+            }
+            built.push((row, plugin));
+        }
+
+        let static_ids: HashMap<&str, &'static str> = built
+            .iter()
+            .map(|(row, plugin)| (row.id.as_str(), plugin.id()))
+            .collect();
+        let mut builder = Kernel::builder();
+        for (row, plugin) in built {
+            builder = builder.mount(Mounted {
+                plugin,
+                config: row.config.clone(),
+            });
+            for target in &row.before {
+                match static_ids.get(target.as_str()) {
+                    Some(id) => builder = builder.order_hint(id, ""),
+                    None => tracing::warn!(
+                        id = %row.id,
+                        target = %target,
+                        "runtime order hint points at a plugin that was not built"
+                    ),
+                }
+            }
+            for target in &row.after {
+                match static_ids.get(target.as_str()) {
+                    Some(id) => builder = builder.order_hint("", id),
+                    None => tracing::warn!(
+                        id = %row.id,
+                        target = %target,
+                        "runtime order hint points at a plugin that was not built"
+                    ),
+                }
+            }
+        }
+        let kernel = builder.build()?;
+        Self::from_kernel(&kernel, Some(writer))
     }
 }
 
-/// 装配运行时：挂载四个插件，再由 kernel 按依赖顺序应用它们。
+/// 装配运行时：读取 standard 能力层，异步构建插件，再交给 kernel 排序。
 ///
-/// 能力准备（preset、MCP、subagent、沙箱、提示词）都在插件工厂里完成，这里
-/// 只有「挂载」与「读服务」两步，没有任何手写分支。
+/// 保留这个名字是为了既有调用方与测试；新代码应直接用 Runtime::build。
 pub async fn assemble(config: &RuntimeConfig) -> Result<Runtime, RuntimeError> {
-    let provider = resolve_provider(config)?;
-    let tools = ToolsPlugin::build(config, &provider).await?;
-    let policy = PolicyPlugin::build(config)?;
-    let prompt = PromptPlugin::build(config);
-    let kernel = Kernel::builder()
-        .mount(Mounted::bare(ProviderPlugin::new(provider)))
-        .mount(Mounted::bare(tools))
-        .mount(Mounted::bare(policy))
-        .mount(Mounted::bare(prompt))
-        .build()?;
-    Runtime::from_kernel(&kernel)
+    Runtime::build(config).await
 }
 
 /// 取 provider：已构造好的实例优先，否则按 spec 用内置注册表构造。
 ///
-/// 两条路径都没有时报 [RuntimeError::MissingProvider]；未知 kind 会以
-/// [RuntimeError::Provider] 透出注册表的已知列表，调用方不需要自己维护。
-fn resolve_provider(config: &RuntimeConfig) -> Result<Arc<dyn LlmProvider>, RuntimeError> {
+/// 两条路径都没有时报 MissingProvider；未知 kind 会以 Provider 错误透出
+/// 注册表的已知列表，调用方不需要自己维护。
+fn resolve_provider(
+    config: &RuntimeConfig,
+    providers: &ProviderRegistry,
+) -> Result<Arc<dyn LlmProvider>, RuntimeError> {
     if let Some(provider) = config.provider.clone() {
         return Ok(provider);
     }
@@ -137,7 +310,5 @@ fn resolve_provider(config: &RuntimeConfig) -> Result<Arc<dyn LlmProvider>, Runt
         .provider_spec
         .as_ref()
         .ok_or(RuntimeError::MissingProvider)?;
-    default_provider_registry()
-        .build(spec)
-        .map_err(RuntimeError::Provider)
+    providers.build(spec).map_err(RuntimeError::Provider)
 }

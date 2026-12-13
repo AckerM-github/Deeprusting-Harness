@@ -408,6 +408,32 @@ fork 到目标点再继续就是回退，旧日志永不被改写。
 CLI：`drust fork <SESSION> [--at SEQ] [--json]`；错误区分 `invalid session id` / `no session` /
 `NotABoundary` / `OutOfRange` / `Locked`（别的 writer 持锁时提示重试）。
 
+### 2.27 运行时装配：预设文件是唯一接线处
+
+B2 之后 `crates/drust-headless` 只剩"参数 → `RuntimeConfig` → turn driver"，
+`cargo tree -p drust-headless --depth 1` 只有 core / agent / runtime / serde / serde_json /
+thiserror / tokio（session、llm、tools、projection、sandbox、telemetry 都经 `drust_runtime::drust_*`
+re-export 使用，不再直接依赖）。
+
+`presets/standard.toml` 现在两条腿都写全：四条工具行（`kind = "tool"`，默认）+
+八条运行时行（`kind = "runtime"`：provider / tools / policy / prompt / session /
+projection / telemetry / mcp）。`drust_kernel::PluginKind{Tool, Runtime}` 挂在
+`BundleEntry.kind` 上（`#[serde(default)]`，旧文件照读），`Bundle::merged()` 负责把
+多层叠成一个 bundle，`drust_presets::layers()` 依次叠内置层、用户预设、`plugins.toml`。
+装配由 `drust_runtime::FactoryRegistry::default_registry()` 的 8 个 `RuntimeFactory`
+完成；`Runtime::assemble_with` 把服务装进 `Services`，`Runtime` 交回
+`session` / `telemetry` / `projection` / `mcp` 四个服务与 `hooks()`、`take_session_writer()`。
+
+降级语义是这一节的重点：`runtime-telemetry` 行标了 `critical = false`，删掉它 build 照样成功，
+只是 `telemetry` 与 `hooks()` 为 None、不建 traces/usage，一轮仍然能跑完（测试
+`a_runtime_without_the_telemetry_row_still_runs_a_turn`）；而 `runtime-session` 是硬依赖，
+删掉直接报 `RuntimeError::MissingService { service: "SessionService" }`
+（测试 `removing_the_session_row_reports_missing_session_service`）。
+
+服务契约是 trait + 实现分离：`SessionStore`/`FsSessionStore` 与 `SessionService`、
+`TelemetryService`（内含 `TelemetryHooks`）、`ProjectionService`、`McpService`。
+headless 仍是 turn driver 的宿主（B2a 的决定），但不再知道这些服务怎么造。
+
 ## 3. 事件与关联
 
 - envelope：`seq / ts / run_id? / turn_id? / step_id? / trace_id?` + `type` + `data`。
@@ -448,8 +474,10 @@ CLI：`drust fork <SESSION> [--at SEQ] [--json]`；错误区分 `invalid session
 而 `tool-shell` 的**配置**键叫 `require_approval`（默认 true）——它只声明"这个工具该不该问人"，
 真正问不问由宿主传给 loop 的 `ApprovalPolicy` 决定。两个 `critical` 同义不同责，所以刻意没沿用旧名。
 
-headless 的 `base_tools` 是唯一的使用点：有 `--preset` 就用预设的工具集，否则用内置四件套。
-**预设加载先于 provider 构造**，所以 `--preset nope` 报的是"未知预设"而不是"缺少 API Key"。
+`drust_runtime` 是唯一的使用点：`Runtime::build` 调 `drust_presets::layers()` 把内置层、
+用户预设与 `plugins.toml` 叠成 bundle，再按 `FactoryRegistry`（8 个 runtime 工厂）装配。
+headless 只把 `--preset` 写进 `RuntimeConfig`；**预设加载先于 provider 构造**，所以
+`--preset nope` 报的是"未知预设"而不是"缺少 API Key"。见 §2.27。
 
 ### 4.2 生命周期：清理是登记出来的，不是猜出来的
 

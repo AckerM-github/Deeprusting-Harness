@@ -3,21 +3,43 @@
 //! The session log holds the conversation; these files hold hashes, counters and
 //! timings. They live apart so a session can be shared while its cost profile
 //! stays local.
+//!
+//! The [`TelemetryService`] is the kernel service the `runtime-telemetry` row
+//! installs: it fans the runtime's own telemetry into the embedder's optional
+//! observer, so headless only has to ask the runtime for its hooks.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use drust_agent::{ContextPlan, RunHooks};
-use drust_core::{now_ms, CallId, RunId};
+use drust_core::{now_ms, CallId, RunId, SessionId};
 use drust_llm::ModelReply;
 use drust_session::RunStatus;
 use drust_telemetry::PriceTable;
 use drust_telemetry::{append_usage, hash_text, TraceEvent, TraceWriter, UsageRecord};
 use drust_tools::ToolOutcome;
+use serde::Deserialize;
+use serde_json::Value;
 
-use crate::hooks::OutputHooks;
+use crate::config::{OutputMode, RuntimeConfig, RuntimeError};
+use crate::factory::{row_config, BuildEnv};
+use crate::hooks::{FanoutHooks, OutputHooks};
+
+/// 类型化服务：统一了遥测与调用方 observer 的 fanout。
+#[derive(Clone)]
+pub struct TelemetryService(
+    /// 组合后的 hooks；agent loop 与子 agent host 都用它。
+    pub Arc<dyn RunHooks>,
+);
+
+impl TelemetryService {
+    /// 取出 hooks。
+    pub fn hooks(&self) -> Arc<dyn RunHooks> {
+        Arc::clone(&self.0)
+    }
+}
 
 /// Prints progress and records the run's trace and usage.
 ///
@@ -278,4 +300,86 @@ fn status_name(status: RunStatus) -> &'static str {
         RunStatus::Failed => "failed",
         RunStatus::Cancelled => "cancelled",
     }
+}
+
+/// telemetry 行的配置：只允许覆盖输出模式。
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TelemetryRowConfig {
+    /// 覆盖 [`RuntimeConfig::output`] 的输出模式。
+    #[serde(default)]
+    output: Option<OutputMode>,
+}
+
+/// 按 telemetry 行构造统一 hooks：内置遥测在前，调用方 observer 在后。
+pub(crate) fn build_service(
+    env: &BuildEnv,
+    config: &Value,
+) -> Result<TelemetryService, RuntimeError> {
+    let row: TelemetryRowConfig = row_config("runtime-telemetry", config)?;
+    let mode = row.output.unwrap_or(env.config.output);
+    let price = price_table(&env.config, &env.config.model);
+    let telemetry = TelemetryHooks::new(
+        OutputHooks::new(mode),
+        &env.config.data_dir,
+        env.session_id.clone(),
+        env.provider.name(),
+        env.config.model.clone(),
+    )
+    .with_price(price);
+    let mut sinks: Vec<Arc<dyn RunHooks>> = vec![Arc::new(telemetry)];
+    if let Some(observer) = env.config.observer.clone() {
+        sinks.push(observer);
+    }
+    Ok(TelemetryService(Arc::new(FanoutHooks::new(sinks))))
+}
+
+/// 子会话的 hooks 工厂：与父会话同一份账本，按父会话归因。
+pub(crate) fn subagent_hooks(
+    config: &RuntimeConfig,
+    provider_name: &str,
+    parent: &str,
+) -> drust_team::HooksFactory {
+    let data_dir = config.data_dir.clone();
+    let mode = config.output;
+    let provider = provider_name.to_string();
+    let model = config.model.clone();
+    let parent = parent.to_string();
+    let price = price_table(config, &model);
+    Arc::new(move |child: &SessionId| {
+        let hooks = TelemetryHooks::new(
+            OutputHooks::new(mode),
+            &data_dir,
+            child.to_string(),
+            provider.clone(),
+            model.clone(),
+        )
+        .with_price(price.clone())
+        .with_parent_session(parent.clone());
+        Arc::new(hooks) as Arc<dyn RunHooks>
+    })
+}
+
+/// 价目表：内置表，再用配置里的单价覆盖当前模型的单价。
+pub(crate) fn price_table(config: &RuntimeConfig, model: &str) -> PriceTable {
+    let mut table = drust_telemetry::builtin();
+    let builtin = table.lookup(model);
+    if config.price_input.is_some() || config.price_output.is_some() {
+        let input = config
+            .price_input
+            .or_else(|| builtin.as_ref().map(|price| price.input_per_million))
+            .unwrap_or(0.0);
+        let output = config
+            .price_output
+            .or_else(|| builtin.as_ref().map(|price| price.output_per_million))
+            .unwrap_or(0.0);
+        table.insert(
+            model,
+            drust_telemetry::Price {
+                input_per_million: input,
+                output_per_million: output,
+            },
+        );
+    }
+    table
 }
