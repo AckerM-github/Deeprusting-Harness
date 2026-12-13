@@ -25,7 +25,7 @@ use drust_session::event::{
 use drust_session::{
     fold, read_session, AbortBy, ApprovalDecidedData, ApprovalOutcome, ApprovalRecord,
     ApprovalRequestedData, AssistantMessageData, Budgets, Empty, Event, EventIds, EventKind,
-    FinishReason, GoalState, MessageData, QuestionAnsweredBy, QuestionAnsweredData,
+    FinishReason, GoalState, HookDeniedData, MessageData, QuestionAnsweredBy, QuestionAnsweredData,
     QuestionRequestedData, RunCheckpointData, RunFinishedData, RunStartedData, RunStatus,
     SessionHeader, SessionView, SessionWriter, ToolCallData, ToolCallRecord, ToolCallStatus,
     ToolResultData, TurnEndedData, TurnReason,
@@ -37,6 +37,7 @@ use crate::budget::{BudgetLimits, BudgetStop, BudgetUsage};
 use crate::compact::{self, CompactionPolicy};
 use crate::context::{self, ContextPlan};
 use crate::error::{AgentError, Result};
+use crate::events::{Denial, EventBus, ToolCallEvent};
 use crate::executor::{NativeExecutor, ToolExecutor, ToolRun};
 use crate::hooks::{notify, NoopHooks, RunHooks};
 use crate::idempotency::idempotency_key;
@@ -78,6 +79,8 @@ pub struct AgentLoop {
     system: Option<String>,
     limits: BudgetLimits,
     hooks: Arc<dyn RunHooks>,
+    /// Policy hooks consulted after approval and before execution.
+    event_bus: Arc<EventBus>,
     approval: ApprovalPolicy,
     temperature: Option<f32>,
     max_tokens_per_call: Option<u32>,
@@ -108,6 +111,7 @@ impl AgentLoop {
             system: None,
             limits: BudgetLimits::default(),
             hooks: Arc::new(NoopHooks),
+            event_bus: Arc::new(EventBus::new()),
             approval: ApprovalPolicy::default(),
             temperature: None,
             max_tokens_per_call: None,
@@ -138,6 +142,16 @@ impl AgentLoop {
     /// Set the observer.
     pub fn with_hooks(mut self, hooks: Arc<dyn RunHooks>) -> Self {
         self.hooks = hooks;
+        self
+    }
+
+    /// Set the policy bus consulted for every tool call after approval and
+    /// before execution.
+    ///
+    /// A handler may veto a call; a veto never executes the tool and is
+    /// recorded as a failed `tool.result` plus a `hook.denied` event.
+    pub fn with_event_bus(mut self, bus: Arc<EventBus>) -> Self {
+        self.event_bus = bus;
         self
     }
 
@@ -442,20 +456,67 @@ impl AgentLoop {
                 },
             ));
         }
-        if recover.is_empty() {
+        // The bus vets recovered calls on the same terms as fresh ones. A
+        // denial that already landed has a result and is never collected
+        // here, so only a crash between the announcement and the denial
+        // reaches this check; the call is answered, not executed.
+        let mut runnable: Vec<(usize, EventIds, CallId, ToolCall)> = Vec::new();
+        for entry in recover {
+            let (index, ref ids, ref call_id, ref call) = entry;
+            let event = ToolCallEvent {
+                tool: call.name.as_str(),
+                call_id,
+                arguments: call.arguments.as_str(),
+            };
+            match self.event_bus.veto(&event) {
+                None => runnable.push(entry),
+                Some(denial) => {
+                    let run = hook_denial_run(&denial.reason);
+                    let message = Message::tool_result(
+                        call_id.as_str(),
+                        run.outcome.content.clone(),
+                        run.outcome.is_error,
+                        now_ms(),
+                    );
+                    state.last_message_id = Some(message.id.clone());
+                    state.events.push(writer.append(
+                        ids.clone(),
+                        EventKind::ToolResult(ToolResultData {
+                            call_id: call_id.clone(),
+                            message,
+                            error_code: run.error_code,
+                        }),
+                    )?);
+                    state.events.push(writer.append(
+                        ids.clone(),
+                        EventKind::HookDenied(HookDeniedData {
+                            hook: denial.hook.clone(),
+                            call: call_id.clone(),
+                            tool: call.name.clone(),
+                            reason: denial.reason.clone(),
+                        }),
+                    )?);
+                    if let Some(record) = state.records.get_mut(index) {
+                        record.state = ToolCallStatus::Failed;
+                    }
+                    state.usage.tool_calls += 1;
+                }
+            }
+        }
+        if runnable.is_empty() {
             return Ok(());
         }
 
         let view = fold(header, &state.events);
         let cwd = view.state.cwd.clone().unwrap_or_else(|| header.cwd.clone());
-        let calls: Vec<(CallId, ToolCall)> = recover
+        let calls: Vec<(CallId, ToolCall)> = runnable
             .iter()
             .map(|(_, _, call_id, call)| (call_id.clone(), call.clone()))
             .collect();
         let executor = self.resolve_executor();
         let ctx = self.tool_context(cwd.as_str());
         let executed = executor.execute(&calls, &ctx, &self.cancel).await;
-        for ((index, ids, call_id, _call), run) in recover.iter().zip(executed) {
+        for ((index, ids, call_id, _call), run) in runnable.iter().zip(executed) {
             let Some(run) = run else {
                 // Cancelled before this one ran; it stays open for a later resume.
                 continue;
@@ -876,6 +937,29 @@ impl AgentLoop {
                     }
                 }
             }
+            // Policy veto: the bus sees each call that passed the approval
+            // gate and the plan-mode check, one last time before anything
+            // executes. A denial is final for this step: the call is never
+            // handed to the executor, and its result is paired below like any
+            // other failed call.
+            let mut denials: Vec<Option<Denial>> = vec![None; calls.len()];
+            let mut allowed: Vec<usize> = Vec::with_capacity(runnable.len());
+            for index in runnable {
+                let (call_id, call) = &calls[index];
+                let event = ToolCallEvent {
+                    tool: call.name.as_str(),
+                    call_id,
+                    arguments: call.arguments.as_str(),
+                };
+                match self.event_bus.veto(&event) {
+                    Some(denial) => {
+                        outcomes[index] = Some(hook_denial_run(&denial.reason));
+                        denials[index] = Some(denial);
+                    }
+                    None => allowed.push(index),
+                }
+            }
+            let runnable = allowed;
             let runnable_calls: Vec<(CallId, ToolCall)> =
                 runnable.iter().map(|index| calls[*index].clone()).collect();
             let executor = self.resolve_executor();
@@ -930,6 +1014,17 @@ impl AgentLoop {
                         error_code,
                     }),
                 )?);
+                if let Some(denial) = &denials[index] {
+                    state.events.push(writer.append(
+                        state.step_ids(&step_id),
+                        EventKind::HookDenied(HookDeniedData {
+                            hook: denial.hook.clone(),
+                            call: call_id.clone(),
+                            tool: call.name.clone(),
+                            reason: denial.reason.clone(),
+                        }),
+                    )?);
+                }
                 for effect in &outcome.effects {
                     match effect_event(effect) {
                         Some(kind) => {
@@ -1407,6 +1502,22 @@ fn approval_failure(message: &str, code: &str) -> ToolRun {
     ToolRun {
         outcome: ToolOutcome::error(message),
         error_code: Some(code.to_string()),
+        duration_ms: 0,
+    }
+}
+
+/// A call the event bus vetoed, shaped like any other finished tool execution
+/// so it is paired with its announcement and the fold sees no missing answer.
+fn hook_denial_run(reason: &str) -> ToolRun {
+    let reason = reason.trim();
+    let text = if reason.is_empty() {
+        "denied by hook".to_string()
+    } else {
+        format!("denied by hook: {reason}")
+    };
+    ToolRun {
+        outcome: ToolOutcome::error(text),
+        error_code: Some("hook_denied".to_string()),
         duration_ms: 0,
     }
 }

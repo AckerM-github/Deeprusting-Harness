@@ -336,6 +336,7 @@ pub fn fold(header: &SessionHeader, events: &[Event]) -> SessionView {
             | EventKind::StepStarted(_)
             | EventKind::StepEnded(_)
             | EventKind::ToolCall(_)
+            | EventKind::HookDenied(_)
             | EventKind::PresetSelected(_)
             | EventKind::PermissionPolicy(_)
             | EventKind::SandboxMode(_) => {}
@@ -614,6 +615,7 @@ mod tests {
         AssistantMessageData, FinishReason, GoalChangedData, GoalData, MessageData, PlanModeData,
         QuestionAnsweredBy, QuestionAnsweredData, QuestionRequestedData, TurnEndedData,
     };
+    use crate::event::{HookDeniedData, ToolCallData, ToolResultData};
     use crate::header::{Origin, SessionHeader};
     use drust_core::{CallId, MessageSource, RunId, StepId, TraceId};
 
@@ -1518,5 +1520,91 @@ mod tests {
             first.state.pending_questions[0].question_id,
             "qst_0000000000000002"
         );
+    }
+
+    #[test]
+    fn a_denied_turn_folds_to_the_paired_result_only() {
+        let ctx = Ctx::new();
+        let header = header();
+        let call = CallId::new();
+        let result =
+            Message::tool_result(call.as_str(), "denied by hook: policy says no", true, 21);
+        let result_id = result.id.clone();
+        let assistant = Message {
+            role: Role::Assistant,
+            content: vec![Part::ToolCall {
+                id: call.as_str().to_string(),
+                name: "write_file".to_string(),
+                arguments: "{}".to_string(),
+            }],
+            ..Message::assistant(Vec::new(), 20, MessageSource::model("p", "m"))
+        };
+        let events = vec![
+            Event::new(
+                1,
+                20,
+                ctx.ids(),
+                EventKind::TurnStarted(crate::event::Empty {}),
+            ),
+            Event::new(
+                2,
+                20,
+                ctx.ids(),
+                EventKind::AssistantMessage(AssistantMessageData {
+                    message: assistant,
+                    finish_reason: FinishReason::ToolCalls,
+                }),
+            ),
+            Event::new(
+                3,
+                20,
+                ctx.ids(),
+                EventKind::ToolCall(ToolCallData {
+                    call_id: call.clone(),
+                    name: "write_file".to_string(),
+                    arguments: "{}".to_string(),
+                }),
+            ),
+            Event::new(
+                4,
+                21,
+                ctx.ids(),
+                EventKind::ToolResult(ToolResultData {
+                    call_id: call.clone(),
+                    message: result,
+                    error_code: Some("hook_denied".to_string()),
+                }),
+            ),
+            Event::new(
+                5,
+                21,
+                ctx.ids(),
+                EventKind::HookDenied(HookDeniedData {
+                    hook: "policy".to_string(),
+                    call: call.clone(),
+                    tool: "write_file".to_string(),
+                    reason: "policy says no".to_string(),
+                }),
+            ),
+            Event::new(
+                6,
+                21,
+                ctx.ids(),
+                EventKind::TurnEnded(TurnEndedData {
+                    reason: TurnReason::Completed,
+                }),
+            ),
+        ];
+
+        let view = fold(&header, &events);
+        assert!(view.issues.is_empty(), "issues: {:?}", view.issues);
+        // The denial is an audit event: the turn folds to the assistant call and
+        // its paired failed result, with no extra message and no repair.
+        assert_eq!(view.messages.len(), 2);
+        assert_eq!(view.messages[1].id, result_id);
+        assert!(!view.messages[1].id.is_repair());
+        assert!(view.messages[1].is_error);
+        assert_eq!(view.messages[1].text(), "denied by hook: policy says no");
+        assert_eq!(view.last_seq, 6);
     }
 }

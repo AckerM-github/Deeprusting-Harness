@@ -260,6 +260,20 @@ pub struct ToolResultData {
     pub error_code: Option<String>,
 }
 
+/// Payload of `hook.denied`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookDeniedData {
+    /// Name of the handler that vetoed the call.
+    pub hook: String,
+    /// Call that was vetoed.
+    pub call: CallId,
+    /// Tool name.
+    pub tool: String,
+    /// Why the call was vetoed; empty when the handler gave no reason.
+    pub reason: String,
+}
+
 /// Payload of `model.selected`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -632,6 +646,9 @@ pub enum EventKind {
     /// A tool returned.
     #[serde(rename = "tool.result")]
     ToolResult(ToolResultData),
+    /// A policy hook vetoed a tool call.
+    #[serde(rename = "hook.denied")]
+    HookDenied(HookDeniedData),
     /// Approval was requested.
     #[serde(rename = "approval.requested")]
     ApprovalRequested(ApprovalRequestedData),
@@ -711,6 +728,7 @@ impl EventKind {
             EventKind::AssistantMessage(_) => "assistant.message",
             EventKind::ToolCall(_) => "tool.call",
             EventKind::ToolResult(_) => "tool.result",
+            EventKind::HookDenied(_) => "hook.denied",
             EventKind::ApprovalRequested(_) => "approval.requested",
             EventKind::ApprovalDecided(_) => "approval.decided",
             EventKind::QuestionRequested(_) => "question.requested",
@@ -749,6 +767,7 @@ impl EventKind {
             | EventKind::AssistantMessage(_)
             | EventKind::ToolCall(_)
             | EventKind::ToolResult(_)
+            | EventKind::HookDenied(_)
             | EventKind::ApprovalRequested(_)
             | EventKind::ApprovalDecided(_) => Correlation::StepOnly,
             EventKind::ModelSelected(_)
@@ -1024,5 +1043,44 @@ mod tests {
         assert!(!is_question_id("apv_0123456789abcdef"));
         assert!(!is_question_id("qst_0123456789abcde"));
         assert!(!is_question_id(""));
+    }
+
+    #[test]
+    fn hook_denied_round_trips_and_is_step_scoped() {
+        let call = CallId::new();
+        let event = EventKind::HookDenied(HookDeniedData {
+            hook: "policy".to_string(),
+            call: call.clone(),
+            tool: "shell".to_string(),
+            reason: "rm -rf is not allowed".to_string(),
+        });
+        let json = serde_json::to_string(&event).unwrap();
+        let wire: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(wire["type"], "hook.denied");
+        assert_eq!(wire["data"]["call"], call.as_str());
+        assert_eq!(wire["data"]["tool"], "shell");
+        assert_eq!(wire["data"]["hook"], "policy");
+        let back: EventKind = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, event);
+        assert_eq!(event.name(), "hook.denied");
+        assert_eq!(event.correlation(), Correlation::StepOnly);
+    }
+
+    #[test]
+    fn hook_denied_accepts_an_empty_reason() {
+        let call = CallId::new();
+        let data = HookDeniedData {
+            hook: "policy".to_string(),
+            call: call.clone(),
+            tool: "shell".to_string(),
+            reason: String::new(),
+        };
+        let json = serde_json::to_string(&EventKind::HookDenied(data)).unwrap();
+        let back: EventKind = serde_json::from_str(&json).unwrap();
+        let EventKind::HookDenied(data) = back else {
+            panic!("expected hook.denied");
+        };
+        assert_eq!(data.call, call);
+        assert!(data.reason.is_empty());
     }
 }

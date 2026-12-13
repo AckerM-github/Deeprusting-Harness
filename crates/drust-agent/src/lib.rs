@@ -11,6 +11,7 @@ mod budget;
 mod compact;
 mod context;
 mod error;
+mod events;
 mod executor;
 mod hooks;
 mod idempotency;
@@ -26,6 +27,7 @@ pub use compact::{
 };
 pub use context::{estimate_tokens, plan, ContextPlan};
 pub use error::{AgentError, Result};
+pub use events::{Denial, EventBus, ToolCallEvent, ToolCallHandler, Verdict};
 pub use executor::{NativeExecutor, ToolExecutor, ToolRun};
 pub use hooks::{NoopHooks, RunHooks};
 pub use idempotency::idempotency_key;

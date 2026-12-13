@@ -20,10 +20,11 @@ pub use error::{Result, SessionError};
 pub use event::{
     is_question_id, new_question_id, question_id_for, AbortBy, ApprovalDecidedData,
     ApprovalOutcome, ApprovalRecord, ApprovalRequestedData, AssistantMessageData, Budgets,
-    Correlation, CwdChangedData, Empty, EventKind, FinishReason, MessageData, ModelSelectedData,
-    QuestionAnsweredBy, QuestionAnsweredData, QuestionRequestedData, RunCheckpointData,
-    RunFinishedData, RunStartedData, RunStatus, SessionForkedData, TodoData, TodoWrittenData,
-    ToolCallData, ToolCallRecord, ToolCallStatus, ToolResultData, TurnEndedData, TurnReason,
+    Correlation, CwdChangedData, Empty, EventKind, FinishReason, HookDeniedData, MessageData,
+    ModelSelectedData, QuestionAnsweredBy, QuestionAnsweredData, QuestionRequestedData,
+    RunCheckpointData, RunFinishedData, RunStartedData, RunStatus, SessionForkedData, TodoData,
+    TodoWrittenData, ToolCallData, ToolCallRecord, ToolCallStatus, ToolResultData, TurnEndedData,
+    TurnReason,
 };
 pub use fold::{fold, GoalState, SessionView};
 pub use fork::{fork, ForkError};
