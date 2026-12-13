@@ -9,6 +9,7 @@ pub mod envelope;
 pub mod error;
 pub mod event;
 pub mod fold;
+pub mod fork;
 pub mod header;
 pub mod paths;
 pub mod reader;
@@ -21,10 +22,11 @@ pub use event::{
     ApprovalOutcome, ApprovalRecord, ApprovalRequestedData, AssistantMessageData, Budgets,
     Correlation, CwdChangedData, Empty, EventKind, FinishReason, MessageData, ModelSelectedData,
     QuestionAnsweredBy, QuestionAnsweredData, QuestionRequestedData, RunCheckpointData,
-    RunFinishedData, RunStartedData, RunStatus, ToolCallData, ToolCallRecord, ToolCallStatus,
-    ToolResultData, TurnEndedData, TurnReason,
+    RunFinishedData, RunStartedData, RunStatus, SessionForkedData, TodoData, TodoWrittenData,
+    ToolCallData, ToolCallRecord, ToolCallStatus, ToolResultData, TurnEndedData, TurnReason,
 };
 pub use fold::{fold, GoalState, SessionView};
+pub use fork::{fork, ForkError};
 pub use header::{Origin, SessionHeader, SCHEMA};
 pub use reader::{read_session, LoadedSession};
 pub use writer::SessionWriter;

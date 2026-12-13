@@ -339,6 +339,8 @@ pub fn fold(header: &SessionHeader, events: &[Event]) -> SessionView {
             | EventKind::PresetSelected(_)
             | EventKind::PermissionPolicy(_)
             | EventKind::SandboxMode(_) => {}
+            // A fork marker only describes lineage; it changes no projected state.
+            EventKind::SessionForked(_) => {}
         }
     }
 

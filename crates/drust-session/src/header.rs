@@ -40,8 +40,17 @@ pub struct SessionHeader {
     pub cwd: String,
     /// Preset id that created the session.
     pub preset: String,
-    /// Parent session for forks and subagents; always serialized, null when absent.
+    /// Parent session for forks and subagents; serialized as null when absent.
+    ///
+    /// Old logs predate the field and deserialize as `None`.
+    #[serde(default)]
     pub parent_id: Option<SessionId>,
+    /// Event index (1-based) a fork was cut after; absent on non-forked logs.
+    ///
+    /// Old logs predate this field and deserialize as `None`; `None` on a
+    /// forked header means the fork point was not recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_at: Option<u64>,
     /// Why the session exists.
     pub origin: Origin,
     /// How deep in a delegation tree this session sits.
@@ -88,6 +97,7 @@ impl SessionHeader {
             cwd: cwd.into(),
             preset: preset.into(),
             parent_id: None,
+            fork_at: None,
             origin,
             delegation_depth: 0,
         }

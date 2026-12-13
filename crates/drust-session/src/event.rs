@@ -449,6 +449,22 @@ pub struct TitleData {
     pub source: String,
 }
 
+/// Payload of `session.forked`.
+///
+/// Recorded on the **source** session when a fork is created; the forked
+/// session keeps its origin in the header (`parent_id` + `fork_at`) instead,
+/// so the copy itself folds exactly like the prefix it was cut from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionForkedData {
+    /// Session the prefix was copied from.
+    pub from: String,
+    /// Last event index (1-based) copied into the new session.
+    pub at_event: u64,
+    /// Session created by the fork.
+    pub new_session: String,
+}
+
 /// A goal as recorded by `goal.changed`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -652,6 +668,9 @@ pub enum EventKind {
     /// The session title changed.
     #[serde(rename = "session.title")]
     SessionTitle(TitleData),
+    /// A forked copy of this session was created.
+    #[serde(rename = "session.forked")]
+    SessionForked(SessionForkedData),
     /// The goal changed.
     #[serde(rename = "goal.changed")]
     GoalChanged(GoalChangedData),
@@ -704,6 +723,7 @@ impl EventKind {
             EventKind::PermissionPolicy(_) => "permission.policy",
             EventKind::SandboxMode(_) => "sandbox.mode",
             EventKind::SessionTitle(_) => "session.title",
+            EventKind::SessionForked(_) => "session.forked",
             EventKind::GoalChanged(_) => "goal.changed",
             EventKind::PlanMode(_) => "plan.mode",
             EventKind::TodoWritten(_) => "todo.written",
@@ -739,6 +759,7 @@ impl EventKind {
             | EventKind::PermissionPolicy(_)
             | EventKind::SandboxMode(_)
             | EventKind::SessionTitle(_)
+            | EventKind::SessionForked(_)
             | EventKind::GoalChanged(_)
             | EventKind::PlanMode(_)
             | EventKind::TodoWritten(_)
