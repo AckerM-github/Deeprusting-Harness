@@ -1,0 +1,215 @@
+# AGENT.md — 在这个仓库里工作的规则
+
+这份文件写给所有在本仓库改代码的 agent（人同样适用）。它只回答四件事：**这是什么、边界在哪、怎么验证、怎么提交**。
+动手前按顺序读：本文件 → [ARCHITECTURE.md](ARCHITECTURE.md)（挑与你改动相关的小节）→ [TODOS.md](TODOS.md)（确认不是已否决的方案）。
+
+## 1. 这是什么
+
+DeepRusting Harness：用 Rust 写的、日志优先（log-first）的编码 agent。
+
+- 一个会话 = 一个只追加的 JSONL 文件；这份日志是唯一事实。
+- 界面、回放、续跑、评测、搜索都是日志的投影，不是第二份状态。
+- 三种外壳共用一套内核：`drust` CLI（headless）、Tauri 桌面端、库（`drust-headless`）。
+- 语义范本是同名的 Python 实现 deeppyro；工程结构范本是 DeepSeek Harness（一切能力皆插件、产品变体是配置补丁）。
+
+## 2. 三条不变量（违反即回滚）
+
+1. **日志是唯一事实**。先落盘（fsync）再走下一步；不重写历史、不改已写事件；续跑/回放只读日志。
+2. **状态是纯函数投影**。`fold(header, events) -> SessionView` 不读时钟、不做 IO；同一份日志必须得到同一份视图。
+3. **证据与事实分离**。正文只进会话日志；trace 里只有 hash、计数、时延；usage 账本只记 token 与成本。
+
+这三条在代码里是硬约束，不是口号：日志写入只有 `SessionWriter` 一个入口；`fold` 里没有 `now()`；工具不写日志。
+
+## 3. 仓库地图
+
+```
+drust-core          消息 / ID / 时间（无 IO、无 tokio）
+drust-session       JSONL 读写、事件 schema、fold 投影、fork
+drust-kernel        类型化 DI、插件 bundle 层叠、配置校验
+drust-llm*          provider seam 与三种 wire（openai / deepseek / anthropic）
+drust-tools*        工具 seam 与内置工具（fs / shell / 计划 / 目标 / web …）
+drust-agent         turn 循环：预算、上下文计划、压缩、审批、veto、起标题、目标
+drust-runtime       运行时装配：把预设文件里的行装成 provider/tools/policy/prompt/telemetry/…
+drust-presets       bundle 预设（内置 TOML + 类用户两层补丁 → 工具表）
+drust-headless      跑一轮 / 流式 / 续跑 / fork / 评测的公共入口
+drust-cli           drust 可执行文件
+apps/desktop        Tauri v2 桌面端（Rust 侧窄命令 + React 前端）
+```
+
+其余 crate：`drust-projection`（界面投影注册表）、`drust-prompt`（系统提示装配）、`drust-telemetry`（trace/usage/价目表）、
+`drust-sandbox{,-windows}`（沙箱 seam 与实现）、`drust-mcp`（MCP 客户端与管理面）、`drust-team`（子代理与团队）、
+`drust-workspace`（git 快照）、`drust-eval`（录制与离线回放）。
+
+非 Rust 目录：`presets/`（内嵌 TOML）、`packaging/`（分发说明与启动脚本）、`scripts/`（打包）、`docs/`（仍然有效的设计文档）、`apps/desktop/shots/`（e2e 截图）。
+
+依赖方向（编译器会替你把关，改结构时别绕开）：
+
+```
+core ← session ← kernel / llm / tools ← agent ← runtime / presets ← headless ← cli / desktop
+```
+
+## 4. 环境与常用命令
+
+| 目的 | 命令 |
+|---|---|
+| 全量门禁 | `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo test --workspace --offline` |
+| 单个 crate | `cargo test -p drust-agent --offline`（先 `-p` 再参数） |
+| 跑 CLI | `cargo run -p drust-cli -- --base-url http://127.0.0.1:8000/v1 --model <id> run "…"` |
+| 桌面构建 | `cd apps/desktop && cargo build --offline`（独立 workspace，不在根 workspace 里） |
+| 桌面测试 | `cd apps/desktop && cargo test --offline` |
+| 前端 | `cd apps/desktop/ui && npm run build`（产物 `ui/dist`，Tauri 在编译期嵌入） |
+| 打包 | `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -Version 0.1.0 -Offline` |
+| 端到端 | 见 `apps/desktop/e2e.mjs` 与 README「桌面端」一节；必须用 CDP |
+
+环境事实（会浪费你半小时的那种）：
+
+- cargo 的普通输出在 **stderr**；PowerShell 里 `cargo … 2>&1 | …` 会把退出码变成 1。判断成败看输出内容，或 `cmd /c "cargo … > log 2>&1"` 后看 `%ERRORLEVEL%`。
+- 多个 cargo 并发会抢 **target 锁**，出现 `Blocking waiting for file lock`；等或重试，不要因此判定代码坏了。
+- 本机 cargo 的 HTTP/2 下载器会卡死：用 `--offline`；桌面首次构建先跑 `apps/desktop/prefetch-crates.ps1`。
+- 仓库里**没有 git 子模块**；`apps/desktop` 是独立 workspace（空 `[workspace]` 表），不要把它并进根 workspace。
+
+## 5. 设计边界（不可协商）
+
+**B1 分层**：`drust-agent` 不得依赖 tauri / axum / clap；`drust-kernel` 不得依赖 agent / tools；`drust-core` 不依赖 tokio / reqwest。
+验证方式：`cargo tree -p <crate> --depth 1`。
+
+**B2 日志只追加**：任何写会话都必须走 `SessionWriter`（单写者 + 锁 + validate + fsync）。不补写历史、不修改已写行；新状态用新事件表达。
+
+**B3 投影纯函数**：`fold` 与 `drust-projection` 不读时钟、不做 IO、不看环境变量。标题、待办、goal、workspace diff 都从事件推导。
+
+**B4 流式事件不是事实**：`LlmEvent` / `TurnEvent` 只是传输；唯一能作为事实的是落盘事件。改流式不要顺手写日志，改日志不要指望流式重放。
+
+**B5 新事件四件套**：`EventKind` 变体 + `name()` 字符串 + `correlation()` + `fold` 语义（真投影或显式 no-op），再加一条往返测试。事件载荷用 `#[serde(deny_unknown_fields)]`，可选字段带 `#[serde(default, skip_serializing_if)]`。
+
+**B6 工具不写日志**：工具返回 `ToolOutcome` / `ToolEffect`，由 loop 统一写 `tool.result`、`todo.written`、`deliverable.presented`、`task.state`。
+
+**B7 审批与 veto**：顺序是「写 tool.call → checkpoint → 审批（Allow/Deny/Ask）→ EventBus veto → 执行」。被拒的调用仍要写 `tool.result`（配对不变量），`error_code` 用 `approval_rejected` / `hook_denied`。
+
+**B8 沙箱 fail-closed**：没有等价隔离设施的平台上，`PathGuardSandbox::run()` 一律拒绝；不许假装执行过。默认权限是 workspace-write，放宽必须显式。
+
+**B9 能力走预设**：新增工具/provider/telemetry/投影的接线点只有预设文件（`presets/*.toml` + `<data-dir>/plugins.toml` 补丁）。不要在 `build_agent`/桌面里写 if 分支给某个能力开后门。
+
+**B10 桌面是客户端**：UI 不做业务规则；Rust 侧只暴露窄语义命令（见 `apps/desktop/src/commands.rs`）。页面代码里不得出现 `if (window.__TAURI__)`，桥接差异只在 `ui/src/bridge/`。
+
+**B11 不要引入**：cordis fiber / JS 插件运行时 / 整行覆盖 patch / Tailwind / shadcn / 第二套 agent loop / 第二份会话状态。
+
+**B12 隐私**：日志与 trace 不记 API key；`model.selected` 只记 kind 与 model；提交前扫 `C:\Users\`、用户名、`sk-`、`ghp_`、`AKIA`。
+
+**B13 计价不猜**：成本来自 `drust-telemetry` 的价目表（`PriceTable` 内置表 + `--price-in/--price-out` 覆盖）。
+表里没有的模型写 `priced = false`、`cost_usd = 0`，由汇总给出 `unpriced_runs`，界面写「未计价」——
+不要按别的模型猜单价。子代理的账带 `parent_session_id`，不重复计进父会话。
+
+**B14 瞬时数据不进日志**：流式 delta、子代理进度（`AgentProgress`）、工具执行中的实时耗时都只走
+通道/广播；日志里只留开始/结束事实。子代理进度容量 128，落后就报 lagged，不阻塞子代理。
+
+**B15 宿主决定调度**：定时任务只在桌面端有宿主（30 s ticker + `schedules.json`），headless/CLI
+跑完即退，不假装有守护进程。触发时开新会话（`origin = schedule`）并写首事件 `schedule.fired`；
+先持久化再触发，停机期间错过多次只补一次。
+
+**B16 fork 只读源**：分叉点必须是完整 turn 的边界（`seq` 指向该轮最后一条事件）；新会话复制 header
+与 `events[..=at]`（保留原 seq/ts、`fork_at` 指明来源），源会话只追加一条 `session.forked`，
+绝不删源、不改源。
+
+**B17 MCP 是装配期快照**：`mcp.toml` 在 build 时连接并注册工具，改配置下一轮生效；进程内不增删工具。
+启动失败按 `startup = warn|fail` 处理，stderr 只留 8 KiB 尾部进 status，不写日志。
+
+**B18 计划模式是循环的门**：plan 模式下 `write_file` / `edit_file` / `shell` / `shell_persistent` / `jobs`
+与 memory 的写操作在 loop 里直接被拒（`error_code = plan_mode_read_only`），不靠提示词自觉；
+模型只能调 `exit_plan_mode`（effect 写 `plan.mode = execute`）开门。目标同理：`goal` 工具由循环代答
+（`resolve_goal`），不会真的执行。
+
+## 6. 代码规范
+
+**语言**：注释、文档、提交说明用中文；标识符、协议名、crate 名、事件名保持英文（`fold`、`turn`、`tool.call` 不译）。
+
+**注释规则**（本仓库的硬要求）：
+
+- 每个 `.rs` 文件顶部有 `//!`：3–6 行，写清「这个文件负责什么 / 不负责什么 / 关键不变量」。
+- 公共项（struct/enum/trait/fn/字段）有 `///` 一句话中文说明；有错误、panic 或副作用时补 `# Errors` / `# Panics` / `# Invariants`。
+- 私有逻辑用 `//` 解释**为什么**，不解释**做了什么**；复杂分支、魔法常量、跨调用约定前必须有一行。
+- 不写 `// 返回结果`、`// 循环` 这类噪声；不逐行翻译代码。
+- 注释不得承诺代码没做的事；不确定就写高层事实，别编细节。
+- 文档注释里不要放 ``` 代码块（会被当 doctest 跑）；用行内 `code`。
+- 测试文件：文件头 `//!` + 每组测试一行意图；不要逐行注释断言。
+- UI（TS/TSX/CSS）：文件头 `/** … */`；导出组件/hook 写中文 JSDoc；CSS 按分节加注释。
+
+**代码**：
+
+- 错误用 `thiserror`；生产路径没有 `unwrap` / `expect`，panic 必须在 `# Panics` 里写明。
+- 时间一律毫秒 `i64`（`now_ms`）；日期只用 UTC，本地化在展示层做。
+- ID 类型都不是 `Copy`；从 `&Event` 取 `turn_id` 用 `.clone()` 或 `.cloned().flatten()`。
+- 单文件 > 800 行、单函数 > 60 行，考虑拆分。
+- 并发工具批次的顺序必须确定（BTreeMap / 稳定排序），测试不许依赖偶然顺序。
+
+## 7. 常见改动清单
+
+**加一个工具**：`drust-tools-builtin/src/<name>.rs` 实现 `Tool`（name/description/schema/requires_approval/call）→ 在 `register_builtin` 注册 → 需要副作用就返回 `with_effect` → 预设行（如 `tool-web`）→ 测试（成功 + 参数错 + 沙箱/审批路径）。
+
+**加一个事件**：`event.rs` 载荷 + 变体 + `name()` + `correlation()` → `fold` 分支（投影或显式 no-op）→ `SessionState` 字段 → `drust-projection` 需要就给投影 → 往返测试。
+
+**加一个投影**：`drust-projection/src/builtin.rs` 实现 `Projection` → `register` 里注册 → `keys()` 断言与 `lib.rs` 文档同步 → 桌面 `ui/src/lib/projections.ts` 解析 → 测试。
+
+**加一个 CLI 参数**：`drust-cli/src/main.rs` 全局或子命令 → 写进 `HeadlessConfig` → `config.rs` 的 `from_env`/`Debug` 同步 → `--help` 可发现性测试。
+
+**加一个桌面命令**：`commands.rs` 窄语义命令 + `lib.rs` 的 `generate_handler!` + `ui/src/bridge/{tauri,mock}.ts` 两套实现 + e2e 场景。
+
+**加一个 provider**：新 crate 实现 `LlmProvider` → `ProviderRegistry` 注册 → `--provider` → `model.selected` 只记 kind/model → 离线 wire 测试（SSE 分片、tool_calls、usage）。
+
+**加一个 runtime 服务/插件**：`drust-runtime/src/factory.rs` 注册 `RuntimeFactory` → 预设文件加 `kind = "runtime"` 行 → 需要服务就在 `Runtime` 上 provide → 降级行为要有测试（删掉非 critical 行仍能跑）。
+
+**加一个 crate**：根 `Cargo.toml` 的 `members` 自动包含 `crates/*`；`Cargo.toml` 用 workspace 依赖；不要引入重复功能。
+
+## 8. 测试规范
+
+- 单元测试就近放 `#[cfg(test)]`；跨模块行为放 `crates/<crate>/tests/`。
+- 不联网：HTTP 用 `tokio::net::TcpListener` 起假 provider（见 `drust-headless/tests/run.rs`），桌面 e2e 用 `apps/desktop/fake-provider.mjs`。
+- 断言日志，不只断言返回值：事件顺序、seq 连续、`fold` 后的消息、`view.issues` 为空。
+- 取消、审批、沙箱、压缩、续跑、fork 这些路径都要有「拒绝/失败」的测试，不只是 happy path。
+- 桌面改动：`cd apps/desktop && cargo test --offline` + `npm run build`；UI 行为用 e2e 的 CDP 场景验证（合成键鼠打不进 WebView2，别试）。
+
+## 9. 提交、发布与隐私
+
+- 一任务一提交；信息格式 `type(scope): 一句话`（`feat(runtime): …`、`fix(desktop): …`、`docs(agent): …`）。
+- 提交前必须：`fmt` / `clippy -D warnings` / `test --workspace` 全绿；改了桌面再加 `cargo build --offline` 与 `npm run build`。
+- 推送必须走代理（直连常 `Recv failure`）：
+
+  ```powershell
+  git -c http.proxy=http://127.0.0.1:7890 -c https.proxy=http://127.0.0.1:7890 `
+      -c http.version=HTTP/1.1 -c http.postBuffer=524288000 push origin main
+  ```
+
+- 发布：`scripts/package.ps1` 产出 `dist/DeepRusting/` 与 zip；`target/`、`dist/`、`node_modules/`、`ui/dist/`、会话数据一律不入库。
+- 提交者身份固定为本仓库 local config（`AckerM-github` + noreply 邮箱），不要改全局 git 配置。
+
+## 10. 禁止清单
+
+- 不许改已落盘的历史事件、不许在 `fold` 里补写状态。
+- 不许把流式事件当事实、不许让 UI 自己算业务状态（算在投影里）。
+- 不许在 agent/kernel 层依赖桌面或 CLI 的 crate。
+- 不许在 `fold` / 投影 / 工具里读时钟（需要时间就写进事件）。
+- 不许把 API key、绝对用户路径、完整 prompt 写进 trace 或日志。
+- 不许为了过测试放宽断言、跳过测试或引入 `#[ignore]`。
+- 不许提交 `target/`、`dist/`、`*.log`、`.desktop-data/`、真实会话数据。
+
+## 11. 已知陷阱
+
+- **无边框窗口**：`tauri.conf.json` 的 `decorations:false` + `transparent:true`；拖动/最大化/关闭走自绘按钮与 `window_control`。改窗口配置要同时看 `capabilities/default.json`。
+- **前端嵌入**：改 `apps/desktop/ui/src/**` 后必须 `npm run build` 再编 Rust，否则窗口还是旧页面。
+- **图标**：Windows 构建必须有 `apps/desktop/icons/icon.ico`（tauri-build 生成资源）。
+- **CDP**：设 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222`，端口占用会拿不到 page target；跑完记得杀进程。
+- **UTF-8/BOM**：`settings.json` 必须无 BOM；PowerShell 5.1 读无 BOM 中文脚本会乱码，脚本里用 `Get-ChildItem` 取文件而不是内联中文。
+- **桌面沙箱**：Tauri 进程内 `windows` crate 的 Job Object 与受限 token 要按 `drust-sandbox-windows` 的既有顺序创建，别在 UI 线程做阻塞调用。
+
+- **release 与 dist 是两份文件**：`cargo build --release` 只更新 `target/release`；分发用 `scripts/package.ps1`（复制 exe、重打 zip）。改完 UI 必须先 `npm run build` 再编 Rust。
+- **e2e 场景是十个**：`normal/approval/abort/rename/search/settings/usage/tasks/team/question`；`delete` 要显式加。改 UI 选择器时同步改 `apps/desktop/e2e.mjs`，否则端到端会静默漏测。
+
+## 12. 文档维护
+
+- 行为变了就同时改：`README.md`（用法）、`ARCHITECTURE.md`（设计）、`TODOS.md`（未做/已否决）；三份都在仓库根。
+- `docs/` 只放仍然有效的设计材料；完成的工作单、一次性的对齐快照不要留，结论并进 `ARCHITECTURE.md`。
+- 新增 crate / 工具 / 事件 / 投影时，更新本文件的「仓库地图」与相关清单。
+- 文档用中文；代码里的专有名词保留英文原文。常用四份：`README.md`（用法）、`ARCHITECTURE.md`（设计）、`TODOS.md`（未做/已否决）、`AGENT.md`（本文件）；对齐 DSH 的取舍只写在 `docs/DSH-ALIGNMENT.md`。
+
+---
+
+最后一条：**不确定就停下来问，不要猜**。猜错的代码比没写的代码贵。

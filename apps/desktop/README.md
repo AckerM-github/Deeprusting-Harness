@@ -1,266 +1,221 @@
-# DeepRusting Desktop (Tauri v2)
+# DeepRusting 桌面端（Tauri v2）
 
-The desktop window is a thin Tauri shell around the React front end in `ui/`
-(Vite 8 + React 19 + TypeScript, assets bundled into `ui/dist`). This directory
-is an **independent Cargo workspace** (its own
-`Cargo.toml`/`Cargo.lock` and `target/`), so always build it from inside
-`apps/desktop`; `cargo build -p drust-desktop` from the repository root does
-not apply here.
+窗口是 Tauri 壳，界面是 `ui/` 里的 React 前端（Vite 8 + React 19 + TypeScript，
+构建产物在 `ui/dist`）。本目录是**独立的 Cargo workspace**（自带 `Cargo.toml`、
+`Cargo.lock`、`target/`），所有命令都要在 `apps/desktop` 里执行；在仓库根跑
+`cargo build -p drust-desktop` 找不到这个包。
 
-## Build and run
+## 构建与运行
 
 ```powershell
 cd apps/desktop/ui
-npm install            # already installed here; node_modules is not committed
+npm install            # node_modules 不入库，首次或依赖变更后执行
 npm run build          # tsc -b && vite build -> ui/dist
 
 cd ..
-cargo build            # debug binary: target/debug/drust-desktop.exe
+cargo build            # target/debug/drust-desktop.exe
 cargo clippy --offline --all-targets -- -D warnings
 ```
 
-`frontendDist` in `tauri.conf.json` points at **`ui/dist`**, which Tauri
-**embeds at compile time**. Editing `ui/src/**` alone does not change the
-window: run `npm run build`, then `cargo build` (touch `src/lib.rs` or
-`cargo clean -p drust-desktop` if the binary was not rebuilt). On Windows,
-stop a running `drust-desktop.exe` first or the linker cannot replace it
-("failed to remove file ...").
+`tauri.conf.json` 的 `frontendDist` 指向 **`ui/dist`**，而 Tauri 在**编译期**把它嵌进 exe：
+只改 `ui/src/**` 不会改变窗口。正确顺序是 `npm run build` → `cargo build`；如果二进制没
+重新链接，`touch src/lib.rs` 或 `cargo clean -p drust-desktop`。Windows 上要先关掉正在
+运行的 `drust-desktop.exe`，否则链接器报 `failed to remove file ...`。
 
-`npm run typecheck` / `npm run dev` (Vite on port 5273) are available for
-front-end work; the dev server talks to the same bridge mock in a browser.
+前端开发可以用 `npm run dev`（Vite 5273 端口）与 `npm run typecheck`；浏览器里走的是
+同一套 mock bridge。字体是构建时拷贝的子集，换字体后跑 `npm run fonts`。
 
-Data directory: `DRUST_HOME` when set, otherwise the platform default used by
-`drust_session`. Settings live in `<data_dir>/settings.json` and are editable
-from the in-app settings dialog. Values supplied through `DRUST_BASE_URL`,
-`DRUST_MODEL` and `DRUST_API_KEY` win over the settings file; the dialog marks
-those rows with a "环境变量" badge, and saving the dialog does not overwrite the
-environment.
+## 数据与设置
 
-Tauri commands (all `Result<_, String>`): `settings_get`, `settings_set`,
-`session_list`, `session_load`, `session_delete`, `session_rename`,
-`usage_summary`, `session_search`, `turn_submit` (streams through a
-`Channel`), `turn_abort`, `turn_status`, `approval_decide`, and the window
-chrome `window_control`, `window_is_maximized`, `window_start_drag`.
+数据目录：设了 `DRUST_HOME` 就用它，否则用 `drust_session` 的平台默认值。设置文件是
+`<data_dir>/settings.json`，窗口里的设置弹窗直接编辑它。
 
-## Window and look
+`DRUST_BASE_URL` / `DRUST_MODEL` / `DRUST_API_KEY` 优先于设置文件：`settings_get` 回的是
+**本轮实际生效的值**，来自环境的那几行带「环境变量」标记；在弹窗里保存不会覆盖环境。
 
-The window is frameless and transparent (`decorations: false`,
-`transparent: true`, `theme: "Dark"`, `backgroundColor: "#07080A"`). The page
-draws its own 12 px rounded shell with a 1 px border, so the desktop shows
-through the corners; `html.window-maximized` removes the radius when
-maximized. Dragging uses `data-tauri-drag-region` on the topbar plus
-`window_start_drag`; double-clicking an empty part of the topbar toggles
-maximize; the minimize/maximize/close buttons are drawn in HTML and call
-`window_control` / `window_is_maximized`.
+## Tauri 命令（共 20 个，均返回 `Result<_, String>`）
 
-The visual language follows SglyBot: monochrome dark surfaces (`#0a0b0d` base,
-`surface-1/2/3` steps), 1 px low-contrast borders, 13 px Inter, a 204 px
-sidebar with a 10 px uppercase `WORKSPACE` label, a 48 px topbar and a 30 px
-status bar. `ui/src/styles/tokens.css` is a self-contained `--dr-*` palette
-(the DSH `--dsw-alias-*` layer is gone); light mode mirrors the same variables.
+| 分组 | 命令 |
+|---|---|
+| 设置 | `settings_get` / `settings_set` |
+| 会话 | `session_list` / `session_load` / `session_delete` / `session_rename` |
+| 回合 | `turn_submit`（经 `Channel` 流式回推）/ `turn_abort` / `turn_status` |
+| 交互 | `approval_decide` / `question_answer` |
+| 查询 | `usage_summary` / `session_search` |
+| 计划任务 | `schedule_list` / `schedule_create` / `schedule_toggle` / `schedule_delete` |
+| 窗口 | `window_control` / `window_is_maximized` / `window_start_drag` |
 
-Typography is one ladder, not ad-hoc sizes. `ui/src/styles/fonts.css` bundles the latin
-subset of **Inter Variable** and **JetBrains Mono Variable** (copied out of the
-`@fontsource-variable` packages by `npm run fonts`; ~90 KB instead of ~700 KB of all
-subsets). Those files are latin-only, so CJK falls through to **Noto Sans SC**, which
-ships with Windows and is listed *before* `Microsoft YaHei UI` — YaHei used to win for
-latin text too, and its numerals are what made the UI look inconsistent. `base.css`
-defines the ladder (`--dr-fs-micro` 9.5 → `--dr-fs-display` 19, plus `--dr-ws-caps` /
-`--dr-ws-tight`) and every `font-size` in `app.css` references it; digits are
-`tabular-nums` everywhere so counters in the status bar and inspector line up.
+## 窗口与外观
 
-`icons/` holds the monoline mark (A variant: ring with a 26° gap at the top
-right, one slash from bottom-left to top-right) as `mark.svg` for the in-app
-20 px logo, plus tile versions `icon.svg` / `icon.png` (1024²), the sized PNGs
-and a 7-frame `icon.ico` (16/24/32/48/64/128/256). Run
-`python icons/build-icons.py` to regenerate every artifact from one geometry.
+窗口无边框且透明（`decorations: false`、`transparent: true`、`theme: "Dark"`、
+`backgroundColor: "#07080A"`）。页面自己画 12 px 圆角外壳和 1 px 描边，所以四角能看到
+桌面；最大化时 `html.window-maximized` 去掉圆角。拖动靠顶栏的
+`data-tauri-drag-region` 与 `window_start_drag`，双击顶栏空白处切换最大化，最小化/最大化/
+关闭按钮是 HTML 画的，调 `window_control` / `window_is_maximized`。
 
-Approvals: with 「执行命令前需要确认」 enabled (default) the loop runs with
-`ApprovalPolicy::Ask` and a `TauriApprover`. A tool that declares
-`requires_approval` (currently `shell`) emits `approval-requested`; the dialog
-answers through `approval_decide`. Esc, the 300 s timeout and a lost front end
-all mean **deny** — fail-closed. This needs `capabilities/default.json`
-(`core:event:default`), otherwise the webview cannot subscribe to the event.
+视觉沿用 SglyBot：单色深底（`#0a0b0d` 加 `surface-1/2/3` 三级）、1 px 低对比描边、
+204 px 侧栏（10 px 大写 `WORKSPACE` 小标签）、48 px 顶栏、30 px 状态栏。
+`ui/src/styles/tokens.css` 是一套自洽的 `--dr-*` 变量，浅色模式只是换值。
 
-Task panel: the composer footer renders the `todos` and `deliverables`
-projections from `session_load` (`projections` map); it hides itself when both
-are empty and refreshes after every turn.
+字体只有一套阶梯：`ui/src/styles/fonts.css` 打包 **Inter Variable** 与
+**JetBrains Mono Variable** 的 latin 子集（`npm run fonts` 从 `@fontsource-variable` 抽出，
+约 90 KB，而不是全子集的 700 KB）。因为是 latin-only，中文落到系统自带的
+**Noto Sans SC**，它排在 `Microsoft YaHei UI` **前面**——否则 YaHei 连拉丁文和数字也一起接管，
+数字会显得不齐。`base.css` 定义阶梯（`--dr-fs-micro` 9.5 → `--dr-fs-display` 19，
+外加 `--dr-ws-caps` / `--dr-ws-tight`），`app.css` 里每个 `font-size` 都引用它；
+所有数字用 `tabular-nums`，状态栏与检查器的计数才对得齐。
 
-## The transcript
+`icons/` 放单线图标：`mark.svg` 是应用内 20 px 标志（右上 26° 缺口 + 左下到右上一条斜线），
+`icon.svg` / `icon.png`（1024²）/ 多尺寸 PNG / 7 帧 `icon.ico` 是桌面图标。
+改几何后跑 `python icons/build-icons.py` 一次生成全部产物。
 
-The conversation is grouped by **turn** (`ui/src/components/transcript/{Flow,Turn,Step}.tsx`).
-`Flow` splits the block list at every user message; anything before the first user message
-renders as a preamble. Each turn has a clickable `.turn-head` showing its state
-(`正在处理` / `已中止` / `已处理 N 步`), the number of tool calls, the turn duration and the
-token usage; clicking it collapses the turn (`.turn-body` goes to zero height, the chevron
-rotates -90°). Turns start expanded — the e2e harness waits for `#flow`'s `innerText` to grow,
-so auto-collapsing would break it.
+## 审批与提问
 
-Inside a turn every block is one step: a `<li class="step">` with a numbered rail on the left.
-An assistant step renders reasoning (collapsed by default, with its duration) → tool cards
-(a single call renders directly, two or more get a `工具调用 ×N` header) → markdown → usage
-pills. Standalone tool/system/compaction blocks each take a step too, and a failed tool step
-marks its number red (`data-step-state="warn"`).
+「执行命令前需要确认」默认开：循环用 `ApprovalPolicy::Ask` 加 `TauriApprover`。声明了
+`requires_approval` 的工具（目前是 `shell`）会发 `approval-requested`，弹窗经
+`approval_decide` 回答。按 Esc、超时（300 s）、前端丢失都算**拒绝**——fail-closed。
+这要求 `capabilities/default.json` 里有 `core:event:default`，否则 webview 收不到事件。
 
-When the inspector is visible the transcript reserves a gutter for it:
-`.app[data-inspector-visible='true'] .scroll { padding-right: 316px }` plus
-`.flow { width: auto; box-sizing: border-box }`. The second rule is required because `.flow`
-is a content-box element with `width: 100%`, which otherwise ignores the padding and slides
-under the floating card.
+模型调用 `ask_user_question` 时弹问题框（选项按钮 + 自由输入），经 `question_answer` 回答；
+没有界面时同样按 fail-closed 处理（跳过或拒绝，不会假装答过）。
 
-## The inspector panel
+## 转录区
 
-A floating panel on the right of the conversation (`#inspector`, 300 px,
-`position: absolute` so it never narrows the transcript). It is toggled by the
-panel button in the topbar or **Ctrl+J**, and the choice is remembered in
-`localStorage["dr.inspector"]`.
+对话按**轮**分组（`ui/src/components/transcript/{Flow,Turn,Step}.tsx`）。`Flow` 在每条 user
+消息处切轮，第一条 user 之前的内容作为前言渲染。每轮头部 `.turn-head` 显示状态
+（`正在处理` / `已中止` / `已处理 N 步`）、工具调用数、耗时与 token；点一下折叠整轮
+（`.turn-body` 高度归零、箭头转 -90°）。默认展开——e2e 靠 `#flow.innerText` 变长判断
+回合结束，自动折叠会破坏这个约定。
 
-It **only appears when it has something to say**: `open && (hasEnv || hasSession
-|| hasJobs || hasSubagents)`, and each of its four sections is rendered
-conditionally. Every section is a collapsible row (`<button class="inspector-heading">`
-with a chevron, a right-aligned value and a count badge); all four start expanded:
+轮内每个块是一步：`<li class="step">` 左侧带编号轨道。助手步依次渲染思考（默认折叠、带
+耗时）→ 工具卡（单次直接展示，两次以上合成 `工具调用 ×N`）→ markdown → 用量小条；
+独立的 tool/system/compaction 块各占一步；失败的工具步编号标红（`data-step-state="warn"`）。
 
-* **环境** — header shows the working directory (click it to copy), body has
-  model, endpoint, data directory, execution mode (`shell 调用需确认` when
-  approval is on) and shell (`Tauri` / `Mock`).
-* **会话** — turn status, session id, message count, tool calls, last context
-  usage (`输入 … · 输出 …`, `—` when unknown), todo progress.
-* **子智能体** — one row per `projections.tasks` entry (title, short session id,
-  `运行中` / `已完成` / `失败` / `已取消`, plus the handoff note and result);
-  the count badge is the number of delegation rows in this run. Clicking a row
-  opens that child session in the transcript; children never show up in the
-  sidebar, so this is the way back into the delegation tree.
-* **后台任务** — tools still running (spinner, live duration) and the four most
-  recent finished calls with state (`完成` / `失败 N ms`).
+检查器可见时为它留出沟槽：`.app[data-inspector-visible='true'] .scroll { padding-right: 316px }`
+配 `.flow { width: auto; box-sizing: border-box }`；第二条不能省——`.flow` 是 content-box 且
+`width: 100%`，只加 padding 会整块滑到浮动卡片下面。
 
-The panel is capped so it never covers the composer:
-`max-height: calc(100% - topbar - statusbar - 140px)`, and the body scrolls.
-The first three sections come from the same in-memory blocks as the transcript,
-so the panel never issues its own IPC calls; clicking a value copies it. The
-子智能体 section reads the `tasks` projection from the last `session_load`.
+## 检查器
 
-## The task panel
+对话右侧的浮动卡片（`#inspector`，300 px，`position: absolute`，不挤压转录区）。顶栏按钮
+或 **Ctrl+J** 开关，选择记在 `localStorage["dr.inspector"]`。
 
-Above the composer there is exactly one compact panel (`#taskPanel`), and it
-carries only two things:
+它**有内容才出现**（`open && (hasEnv || hasSession || hasSubagents || hasFiles || hasJobs)`），
+五节都是可折叠行（`<button class="inspector-heading">`，带箭头、右对齐值、计数徽标），默认全展开：
 
-* **待办** — the `todos` projection, one row per item with a three-state mark
-  (`completed` / `in_progress` / `pending`) and a `完成数/总数` meta.
-* **目标** — the `goal` projection when the log has one: the objective text plus
-  `进行中 · 第 N 轮` (or `已暂停` / `受阻` / `已完成`).
+* **环境** — 标题右侧是工作目录（点击复制）；正文有模型、接口、数据目录、执行模式
+  （审批开着时显示 `shell 调用需确认`）、界面（`Tauri` / `Mock`）。
+* **会话** — 回合状态、会话 id、消息数、工具调用数、上一轮上下文用量（`输入 … · 输出 …`，
+  未知时 `—`）、待办进度。
+* **子智能体** — `projections.tasks` 每条一行（标题、短会话 id、`运行中`/`已完成`/`失败`/`已取消`，
+  外加 handoff 说明与结果）；徽标是本轮委派数量。点一行打开那个子会话——子会话不进侧栏，
+  这里是回到委派树的唯一入口。
+* **工作区改动** — `projections.workspace`：文件数、逐文件状态（新增/修改/删除/重命名/未跟踪）
+  与增删行，底部合计。
+* **后台任务** — 正在运行的工具（转圈、实时耗时）与最近四条已完成的调用（`完成` / `失败 N ms`）。
 
-Deliverables and subagents deliberately live in the inspector instead, so the
-input area stays a text field rather than a dashboard. The panel hides itself
-when both lists are empty.
+面板高度留出顶栏、状态栏与输入区（`max-height: calc(100% - topbar - statusbar - 140px)`），
+内容自己滚动。前四节来自与转录区相同的内存块，不额外发 IPC；点值即复制。
 
-## The page without Tauri
+## 输入区上方的任务面板
 
-The built bundle in `ui/dist` is a plain static page (`base: "./"`) and can be
-opened directly with `file://`. In that mode the bridge falls back to an
-in-memory mock store; use
-`file:///.../apps/desktop/ui/dist/index.html?mock=chat` to start with sample
-messages. The mock implements every command the Tauri bridge exposes, so the
-stop button, settings editing, rename/delete, usage summary and search all work
-offline.
+输入框上方只有一个紧凑面板（`#taskPanel`），只带两样东西：
 
-## Local fake provider
+* **待办** — `todos` 投影，一行一条，三态标记（`completed` / `in_progress` / `pending`）
+  加 `完成数/总数`。
+* **目标** — 日志里有 `goal` 时展示目标文本与 `进行中 · 第 N 轮`（或 `已暂停` / `受阻` / `已完成`）。
 
-`fake-provider.mjs` is a dependency-free OpenAI-compatible SSE server used by
-the e2e run when no real endpoint is available:
+交付物与子智能体刻意放在检查器里，输入区保持成一个输入框而不是仪表盘。两者都空时面板隐藏。
+
+## 设置弹窗
+
+API 地址、模型、系统提示、API Key（只显示「已配置/未配置」，不回填明文）、文件与命令权限
+（只读 / 工作区可写 / 完全访问）、执行命令前是否确认、异步委派、计划模式、计划任务面板，
+以及累计用量（模型不在价目表内时提示「其中 N 次运行未计价，成本按 0 计」）。
+
+计划任务存在 `<data>/schedules.json`（原子写），ticker 每 30 秒检查；到点用
+`origin=schedule` 开新会话后台跑，并向该会话追加 `schedule.fired`。窗口关闭即停，停机期间
+错过多次只补跑一次（记录里的 `missed` 说明少跑了几次）。
+
+## 不开 Tauri 的页面
+
+`ui/dist` 是普通静态页（`base: "./"`），可以直接 `file://` 打开。此时 bridge 落到内存 mock：
+用 `file:///.../apps/desktop/ui/dist/index.html?mock=chat` 能直接看一段示例对话。mock 实现了
+bridge 暴露的全部命令，停止、设置、重命名/删除、用量、搜索离线都能点。
+
+## 本地假 provider
+
+`fake-provider.mjs` 是不带依赖的 OpenAI 兼容 SSE 服务，没有真端点时给 e2e 用：
 
 ```powershell
 node fake-provider.mjs --port 8123 --delay-ms 800 --tools
 ```
 
-* `--delay-ms` spaces the streamed frames so the stop button can be tested
-  mid-turn.
-* `--tools` answers the first step with a `list_dir` tool call and the
-  follow-up (a request whose last message is `role: "tool"`) with text. The
-  prompt chooses the tool: "任务清单/todo" returns a `todo_write` call with
-  three todos, "审批/命令/shell" returns a `shell` call (an approval
-  prompt), "团队/team" returns a `team` call with two subagent tasks, and
-  anything else a `list_dir` call. Each subagent gets its own child session
-  and the parent turn writes `task.state` / `task.handoff` /
-  `task.handoff.result` for every one of them.
+* `--delay-ms` 拉开流式帧间隔，方便测「跑到一半按停止」。
+* `--tools` 第一轮回一个 `list_dir` 工具调用，后续（最后一条消息是 `role: "tool"`）回文本；
+  提示词决定用哪个工具：含「任务清单/todo」回 `todo_write`（三条待办），含「审批/命令/shell」
+  回 `shell`（触发审批），含「团队/team」回 `team`（两个子任务），含「问题/question」回
+  `ask_user_question`，其余回 `list_dir`。每个子任务有自己的子会话，父轮为每个写
+  `task.state` / `task.handoff` / `task.handoff.result`。
+* 取消是每 `CANCEL_POLL`（100 ms）轮询出来的：provider 卡住也能停，已到达的文本照样落盘
+  （`finish_reason = "aborted"`）。
+* `GET /v1/models` 回一个 `fake-chat`，方便探活。
 
-  It is optional: the loop polls the cancel token every `CANCEL_POLL` (100 ms)
-  while waiting for provider events, so a stalled text-only turn stops too, and
-  any text that already arrived is still recorded (`finish_reason = "aborted"`).
-* `GET /v1/models` answers with a `fake-chat` model, so the app can probe it.
-
-Point the app at it with `<data_dir>/settings.json` (write UTF-8 **without a
-BOM**; PowerShell 5.1's `Set-Content -Encoding utf8` adds one and the app will
-ignore the file):
+把应用指过去：写 `<data_dir>/settings.json`（UTF-8 **不要 BOM**；PowerShell 5.1 的
+`Set-Content -Encoding utf8` 会加 BOM，应用会忽略该文件）：
 
 ```json
 {"baseUrl":"http://127.0.0.1:8123/v1","model":"fake-chat"}
 ```
 
-## End-to-end checks over CDP
+## 用 CDP 做端到端检查
 
-Synthetic mouse/keyboard input does not reach a WebView2, so `e2e.mjs` drives
-the real DOM through the Chrome DevTools Protocol. Steps:
+合成键鼠打不进 WebView2，所以 `e2e.mjs` 用 Chrome DevTools Protocol 直接驱动真实 DOM：
 
 ```powershell
-# 1. provider
-node fake-provider.mjs --port 8123 --delay-ms 800 --tools     # separate shell
+# 1. 假 provider（单独开一个窗口）
+node fake-provider.mjs --port 8123 --delay-ms 800 --tools
 
-# 2. throwaway data directory (UTF-8, no BOM)
+# 2. 一次性数据目录（UTF-8，无 BOM）
 $dir = "$PWD\.e2e-data"
 New-Item -ItemType Directory -Force $dir | Out-Null
 [System.IO.File]::WriteAllText("$dir\settings.json",
   '{"baseUrl":"http://127.0.0.1:8123/v1","model":"fake-chat"}',
   (New-Object System.Text.UTF8Encoding($false)))
 
-# 3. app with CDP enabled
+# 3. 带 CDP 启动应用
 $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9222'
 $env:DRUST_HOME = $dir
 Start-Process target\debug\drust-desktop.exe -RedirectStandardError app-e2e.log
 
-# 4. checks (all scenarios, screenshots into ./shots)
+# 4. 跑全部场景（截图写到 ./shots）
 node e2e.mjs
 node e2e.mjs --scenario normal,abort --out D:/tmp/shots
 ```
 
-Scenarios: `normal`, `approval`, `abort`, `rename`, `search`, `delete`,
-`settings`, `usage`, `tasks` (default: all except `delete`, which wipes the
-session it just created).
-Assertions worth knowing:
+默认十场景：`normal`、`approval`、`abort`、`rename`、`search`、`settings`、`usage`、`tasks`、
+`team`、`question`。`delete` 要显式指定（它会把刚建的会话删掉）。几条值得知道的断言：
 
-* `approval` waits for `#approvalDialog.open` on a `shell` call, screenshots
-  it, denies it, and requires the turn to finish anyway with the rejection
-  recorded.
-* `abort` sends a prompt, waits about 800 ms, clicks `#stopBtn`, requires the
-  UI to leave the running state and show "已停止", then reads the persisted
-  session log and requires the `run.finished` event to be
-  `{"status":"cancelled","reason":{"kind":"aborted","by":"user"}}`. It then
-  sends a second turn to prove the single-turn slot was released.
-* `settings` changes the model in the dialog, calls `settings_get` through the
-  Tauri IPC to confirm the new value was applied, then restores the original
-  model.
-* `search` types a query, waits for `#searchResults .search-hit`, checks the
-  `<mark>` highlighting, and opens the first hit.
-* `delete` first requires an unknown id to fail with "unknown session" and a
-  live `<id>.jsonl.lock` to fail with "session is being written", then deletes
-  the open session through the sidebar action + confirmation dialog and
-  requires the sidebar, the conversation area and the file on disk to be gone.
-* `usage` waits for the accumulated usage block in the settings dialog.
-* `tasks` sends a prompt that produces `todo_write`, opens the task panel
-  (`#taskPanel[data-open="true"]`) and requires at least three todos across
-  the three states.
+* `approval` 等到 `#approvalDialog.open`（`shell` 调用）截图，然后**拒绝**，要求本轮仍然正常结束且
+  拒绝记录落盘。
+* `abort` 发出提示词约 800 ms 后点 `#stopBtn`，要求界面离开运行态并显示「已停止」，再读会话文件
+  要求 `run.finished` 是 `{"status":"cancelled","reason":{"kind":"aborted","by":"user"}}`；
+  随后再发一轮，证明单轮槽位已释放。
+* `settings` 在弹窗里改模型，通过 Tauri IPC `settings_get` 确认已生效，再还原。
+* `search` 输入查询，等 `#searchResults .search-hit`，检查 `<mark>` 高亮并打开第一条。
+* `delete` 先要求未知 id 报 `unknown session`、有写锁（`<id>.jsonl.lock`）时报
+  `session is being written`，再从侧栏删除并确认弹窗，要求侧栏、对话区与磁盘文件都消失。
+* `usage` 等设置弹窗里的累计用量块。
+* `tasks` 用 `todo_write` 造出三条待办，打开 `#taskPanel[data-open="true"]`，要求三种状态都在。
+* `team` 走真实 `team` 工具，要求检查器出现两个子智能体行，并点开其中一个子会话。
 
-Each run writes `e2e-normal.png`, `e2e-approval.png`, `e2e-approval-deny.png`,
-`e2e-d1-abort.png`, `e2e-d3-rename.png`, `e2e-l3-search.png`,
-`e2e-d2-settings.png`, `e2e-s4-usage.png`, `e2e-task-panel.png`, `e2e-team.png`
-and `e2e-team-child.png` into `--out` (default `apps/desktop/shots`). The
-`team` scenario drives a real `team` tool call, asserts that both subagent rows
-appear in the inspector, and clicks one to open the child session.
-`e2e-turns.png` is captured separately (collapse the first turn by hand). The
-checked-in `shots/e2e-*.png` were captured from the release binary with exactly
-these scenarios.
-Additional flags: `--port` (CDP
-port, default 9222), `--prompt`, `--data-dir` (default `$env:DRUST_HOME` or
-`apps/desktop/.e2e-data`; used to read the persisted event log).
+截图写到 `--out`（默认 `apps/desktop/shots`）：`e2e-normal.png`、`e2e-approval.png`、
+`e2e-approval-deny.png`、`e2e-d1-abort.png`、`e2e-d3-rename.png`、`e2e-l3-search.png`、
+`e2e-d2-settings.png`、`e2e-s4-usage.png`、`e2e-task-panel.png`、`e2e-team.png`、
+`e2e-team-child.png`、`e2e-question.png` 等；`e2e-turns.png` 需手动折叠第一轮后另拍。
+仓库里的 `shots/e2e-*.png` 就是用 release 二进制、按上面这批场景拍出来的。
 
-Clean up afterwards: stop `drust-desktop` and the provider, then remove
-`.e2e-data` and `app-e2e.log`.
+另外三个参数：`--port`（CDP 端口，默认 9222）、`--prompt`、`--data-dir`（默认 `$env:DRUST_HOME`
+或 `apps/desktop/.e2e-data`，用来读已落盘的事件日志）。
+
+跑完清理：停掉 `drust-desktop` 与 provider，删掉 `.e2e-data` 与 `app-e2e.log`。

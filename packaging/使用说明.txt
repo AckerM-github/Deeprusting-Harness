@@ -19,8 +19,6 @@ DeepRusting 桌面版 0.1
   「计划模式」开启后新会话从只读计划开始，模型调用 exit_plan_mode 后才允许改文件。
   设置里还有「定时任务」：每隔 N 分钟或每天某个时刻（UTC）开新会话跑一段提示词；
   窗口关掉就停，停机期间错过多次只补跑一次。
-  设置里还有「定时任务」：每隔 N 分钟或每天某个时刻（UTC）开新会话跑一段提示词；
-  窗口关掉就停，停机期间错过多次只补跑一次。
 
 能做什么
   多轮对话、流式输出、工具卡片（十六个内置工具：读/写文件、精确编辑 edit_file、列目录、
@@ -50,6 +48,8 @@ DeepRusting 桌面版 0.1
   data\sessions\*.jsonl   每个会话一个只追加的日志（唯一事实）
   data\traces\*.jsonl     每次运行的操作轨迹（只存 hash、计数、时延）
   data\usage\usage.jsonl  每次运行的 token 与成本账本
+  data\schedules.json    计划任务（窗口关掉就停）
+  data\mcp.toml          可选：MCP 服务器清单（stdio）
   删掉 data\ 就等于清空所有会话。
 
 注意

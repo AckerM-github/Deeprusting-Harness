@@ -7,31 +7,32 @@ DSH（seam/impl 分离、bundle 即配置补丁、UI 状态是日志投影）。
 ## 1. 分层
 
 ```
-                    ┌──────────────┐
-                    │  drust-cli   │  headless 入口，唯一可执行文件
-                    └──────┬───────┘
-                           │
-   ┌───────────────┬───────┴────────┬──────────────────┐
-   │ drust-headless│   drust-agent  │  drust-kernel    │  ← 组装 + 插件
-   │  (会话/运行)   │  (turn 循环)    │  (typed DI)      │
-   └───────┬───────┴───────┬────────┴──────────────────┘
-           │               │
-   ┌───────┴───────┐ ┌─────┴──────────┐ ┌────────────────────┐
-   │ drust-session │ │  drust-llm     │ │ drust-tools (seam) │
-   │  JSONL 日志    │ │  provider seam │ │ drust-tools-builtin│
-   └───────┬───────┘ └─────┬──────────┘ └────────────────────┘
-           │               │
-           └───────┬───────┘
-                   │
-             ┌─────┴─────┐
-             │drust-core │  消息/ID/时间，无 IO 无 tokio
-             └───────────┘
+入口        drust-cli                 apps/desktop（Tauri，独立 workspace）
+               └────────────┬──────────────────┘
+                  drust-headless（turn driver：建 runtime、跑一轮、流式）
+                            │
+             ┌──────────────┼──────────────┐
+    drust-runtime      drust-presets   drust-projection
+  （8 个装配插件）     （TOML 层叠）      （10 个投影）
+             │
+       drust-agent（turn 循环 / 审批 / 压缩 / 委派 / 事件总线）
+             │  ── drust-prompt · drust-telemetry · drust-team · drust-mcp · drust-workspace
+     ┌───────┴────────┐
+drust-tools      drust-llm
+(+builtin,       (+openai / deepseek / anthropic)
+ sandbox 两件)
+     └───────┬────────┘
+       drust-session（JSONL 事实日志 / 事件 / fold / fork）
+             │
+       drust-core（消息 / ID / 时间 / 校验，无 IO）
 ```
 
 两条硬边界，靠 `cargo tree` 就能验：
 
 1. `drust-core` 不依赖 tokio / reqwest / clap / 任何 IO crate。它是纯数据与校验。
 2. `drust-session` 不依赖 provider、tools、agent。它只认事件，不认模型。
+3. `drust-headless` 只依赖 core / agent / runtime（B2 之后 session、telemetry、llm、tools
+   都经 `drust_runtime::drust_*` re-export 使用）。
 
 ## 2. 会话日志是唯一事实
 
@@ -543,6 +544,8 @@ MCP 不再是「启动时一次性握手」：`drust-mcp` 的 `McpHost` 为每�
 - 关联强度由事件类型决定（`EventKind::correlation()`）：
   run.* 只带 run；turn.* 只带 run+turn；step 内事件四件套齐全；状态事件（title/todo/…）全可选。
 - 未知事件类型读取即失败；`plugin.<id>.<event>` 例外，只校验 envelope。
+- 当前 38 种事件；新增一种要同时补 `correlation()`、`name()`、fold 分支与（按需）投影，
+  四件套缺一个就会在 `cargo test -p drust-session` 里被事件往返测试抓住。
 
 ## 4. 插件内核（drust-kernel）
 
@@ -555,6 +558,12 @@ MCP 不再是「启动时一次性握手」：`drust-mcp` 的 `McpHost` 为每�
 - bundle 是 `[[plugins]]` 的层叠：同 id 后层即 patch（`config` 用 JSON Merge Patch 叠、
   `plugin` 变了直接报错），`before` / `after` 与 `requires` 一起参与拓扑排序，
   `critical = false` 的缺失插件告警后跳过。
+- 契约补全（B3）：`optional_requires()` 与 `provides()` 是 additive 的，可选依赖缺失时插件被
+  skip 并级联跳过依赖它的插件（硬依赖缺失仍是错误）；`Builder::validate_config(true)` 用自研
+  JSON-Schema 子集（type/required/properties/additionalProperties/enum/minimum/maximum）校验配置，
+  错误带 plugin id 与 JSON Pointer；`Ctx::provide_raw/get_raw` 提供字符串键的松散通道（与类型化
+  服务表分开命名空间）；`fail_fast(false)` + `build_report()` 一次尝试全部插件并报告
+  applied/skipped/failed，全失败才算失败。
 
 ### 4.1 presets：bundle 的唯一真实入口
 
@@ -602,16 +611,20 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
 ## 5. 工具
 
 - `drust-tools` 只有 trait + registry：名字、描述、JSON Schema、`parallel_safe`、`requires_approval`。
-- 具体工具在 `drust-tools-builtin`，共十四个：read_file / write_file / edit_file / list_dir / shell /
-  shell_persistent / working_directory / skill / memory / jobs，加上任务清单两件套 `todo_write` /
-  `present`，以及 `ask_user_question`（由循环代答，见 2.16）与委派工具（`subagent`/`team`，或异步的
-  `spawn_agent`/`wait_agent`/`list_agents`/`send_message`/`interrupt_agent`，见 2.20）。
+- 具体工具在 `drust-tools-builtin`，共十六个：read_file / write_file / edit_file / list_dir / shell /
+  shell_persistent / working_directory / skill / memory / jobs / todo_write / present /
+  `ask_user_question`（由循环代答，见 2.16）/ `web_fetch` / `exit_plan_mode` / `goal`（后两个由循环代答，见 2.23、2.24）。
+  委派工具（`subagent`/`team`，或异步的 `spawn_agent`/`wait_agent`/`list_agents`/`send_message`/`interrupt_agent`）
+  由 `drust-team` 注册，不算内置，见 2.20。
   - `shell_persistent`：同一个命令解释器跨多次调用保持状态（`$x`、`cd`）。哨兵行读退出码，
     超时/进程死亡后自愈重建；**挂 OS 沙箱时直接拒绝**（持久 session 无法安全套沙箱），引导改用 `shell`。
   - `edit_file {path, old, new, replace_all?}`：只替换命中字节区间，所以 CRLF 原样保留；
     0 次命中、多次命中（未给 replace_all）都明确报错并回显行号上下文，绝不猜。
   - `skill` 读 `<cwd>/.drust/skills/<name>/SKILL.md`（回退 `<cwd>/skills/...`），只读不执行；
     `memory` 读写 `<cwd>/.drust/MEMORY.md`（append-only 追加，`parallel_safe = false`）。
+  - `web_fetch`：只 GET、http/https、30s、重定向 ≤5、512 KiB 截断（`truncated`），HTML 去掉
+    script/style/nav/header/footer/aside 并解 8 个常见实体；错误分类
+    bad_url/http_error/timeout/too_large/unsupported_scheme。网络请求不经沙箱。
   - `jobs` 是**进程级**后台命令表（`OnceLock<Mutex<BTreeMap>>`）：start 立即返回 job id，
     output 可 `wait_ms` 轮询，kill 置取消标志后由持有 child 的任务 `child.kill()`；
     输出缓冲上限 256 KiB 且保留尾部。它不是事实来源——会话日志里只有 start/kill 的 tool.result。
@@ -624,8 +637,8 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
 
 `drust-headless::build_tools` 是唯一的装配点，顺序固定：
 
-1. **内置**：`drust-tools-builtin` 的十四个工具（shell/shell_persistent 与 jobs start 声明需要确认）；走 preset 时由
-   `tool-fs` / `tool-shell` / `tool-agent` 三个插件组分别注册，组可单独禁用。
+1. **内置**：`drust-tools-builtin` 的十六个工具（shell/shell_persistent 与 jobs start 声明需要确认）；走 preset 时由
+   `tool-fs` / `tool-shell` / `tool-agent` / `tool-web` 四个插件组分别注册，组可单独禁用。
 2. **MCP**（`config.mcp` 且 `<data_dir>/mcp.toml` 存在）：`drust-mcp` 拉起 stdio 服务器、
    握手、`tools/list`，每个上游工具适配成 `mcp__<server>__<tool>`（名字超 64 字符截断）。
    宿主、状态尾巴与重连见 §2.31（`drust mcp status` / `restart <NAME>`）。
@@ -647,16 +660,22 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
 | M0 ✅ | core + session + tools + llm + agent + cli(headless)、run/resume | 真实模型两轮对话落盘（loopback llama.cpp），fold 一致，事件序与关联合规，`resume` 不重写历史 |
 | M1 完成 | 续跑 ✅、trace/usage ✅、compaction ✅、自动标题 ✅、审批策略 ✅、用量汇总 ✅、会话搜索 ✅、MCP ✅、子代理 ✅、bundle 装配 ✅ | 长会话自动压缩；traces 只存 hash/计数；崩溃后 `drust run --resume` 续跑；`drust usage` / `drust search` 可查 |
 | M2 完成 | Tauri 桌面 + 复用 dsh-ui-reference 组件 | 桌面端能流式显示、能取消（文本流也即时停）、能回放、能改名/删除/搜索会话、能看累计用量、能审批、能看任务面板 |
-| M3 进行中 | 架构对齐（投影注册表 ✅、执行器 seam ✅、离线评测 ✅、提示词装配 ✅、生命周期 ✅、task.* 事件链 ✅、skill/memory/jobs 工具 ✅、团队并行 ✅、稳定系统提示 ✅、工具结果剪枝 ✅、提问事件 ✅、edit_file ✅）、Windows 沙箱 ✅ | `drust eval` 可离线回放；沙箱拒绝时工具 fail-closed |
+| M3 完成 | 架构对齐（投影注册表 ✅、执行器 seam ✅、离线评测 ✅、提示词装配 ✅、生命周期 ✅、task.* 事件链 ✅、skill/memory/jobs 工具 ✅、团队并行 ✅、稳定系统提示 ✅、工具结果剪枝 ✅、提问事件 ✅、edit_file ✅）、Windows 沙箱 ✅ | `drust eval` 可离线回放；沙箱拒绝时工具 fail-closed |
+| M4 完成 | DSH 对齐 B1–B10：多 provider、插件化收尾（预设唯一接线）、插件契约、工具调用 veto、MCP 管理面、子代理进度、fork、web_fetch、工作区 diff、计划任务 | `cargo tree -p drust-headless` 只剩 core/agent/runtime；删 preset 行可降级运行；665 测试全绿；打包 exe 十场景 CDP e2e 通过 |
 
 ## 7. 数据目录
 
 ```
-~/.drust/            # 或 $DRUST_HOME
+~/.drust/            # 或 $DRUST_HOME；桌面包里是 dist/DeepRusting/data
   sessions/*.jsonl
   traces/<run_id>.jsonl
   usage/usage.jsonl
-  plugins.toml
+  settings.json        # 桌面端：baseUrl/model/apiKey/sandbox/planMode/asyncAgents…
+  mcp.toml             # 可选：MCP server 清单与 startup = warn|fail
+  plugins.toml         # 可选：用户层 bundle 补丁
+  presets/<name>.toml  # 可选：用户预设，与内置层叠
+  schedules.json       # 桌面端：计划任务
+  schedule-fires.jsonl # 桌面端：到点执行记录，用于对账
 ```
 与 Python 版的 `~/.dpro` 完全独立：schema 各自演化，不互读。
 
@@ -668,7 +687,7 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
   （`tsc -b && vite build`）产出 `ui/dist`，`frontendDist` 指向它并在编译期嵌入。
   `ui/src/bridge/*` 有两套实现——`file://` 下走 mock，Tauri 下走 `invoke` / `Channel`——
   组件里没有 `if (window.__TAURI__)` 分支。`ui/node_modules`、`ui/dist` 不入库。
-- 只暴露十六个窄语义命令，全部是"会话/设置/窗口"级别的动作，没有一个能跑任意命令：
+- 只暴露二十个窄语义命令，全部是"会话/设置/窗口"级别的动作，没有一个能跑任意命令：
   | 命令 | 作用 |
   |---|---|
   | `settings_get` / `settings_set` | 读生效值 / 写 `settings.json` 并重建配置 |
@@ -678,6 +697,7 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
   | `session_rename` | **追加一条 `session.title` 事件**（header 不可变，改名也是事实） |
   | `session_delete` | 删 `sessions/<id>.jsonl`；锁文件还在就拒绝（"正在被写入"） |
   | `usage_summary` / `session_search` | 转发 `drust_telemetry::summarize` / `drust_headless::search_sessions` |
+  | `schedule_list` / `schedule_create` / `schedule_toggle` / `schedule_delete` | 计划任务：列/建/启停/删（`<data>/schedules.json`，ticker 30s） |
   | `approval_decide` | 把窗口里的允许/拒绝交回正在等待的 `TauriApprover` |
   | `question_answer` | 把「需要你回答」的文本/选项/Esc 交回 `TauriAsker`（超时由 Rust 侧兜底） |
   | `window_control`（minimize / toggle-maximize / close） | 只动本窗口，不知道任何会话 |
@@ -699,7 +719,9 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
   `icons/mark.svg` 是同几何的应用内 20px logo，`icons/icon.*` 是磁贴版
   （1024² 底 `#0E0F12`、圆角 22%），`build-icons.py` 一条命令重建全部尺寸
   （含 7 帧 ICO：16/24/32/48/64/128/256）。顶栏的 `#i-mark` 与它是同一份几何。
-- 设置弹窗可编辑：API 地址 / 模型 / 系统提示词 / API Key（只回显"已配置/未配置"，不回填明文）。
+- 设置弹窗可编辑：API 地址 / 模型 / 系统提示词 / API Key（只回显"已配置/未配置"，不回填明文）/
+  文件与命令权限（只读·工作区可写·完全访问）/ 执行命令前是否确认 / 异步委派 / 计划模式；
+  底部是计划任务面板与累计用量。
   来自环境变量的字段带徽标，保存时**根本不发送**这些字段，所以不会把 env 值写进 `settings.json`。
 - 停止按钮独立于发送按钮（运行中发送按钮变停止），Esc 同样触发 `turn_abort`；
   中止后对话里插一条中性的"已停止（用户中止本轮）"，状态回到 idle。
@@ -732,10 +754,11 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
   **不占布局宽度**、不压窄对话（`#main` 仍是满宽）。顶栏 `#inspectorToggle` 与 Ctrl+J 折叠/展开，
   状态记在 `localStorage["dr.inspector"]`。可见性由内容决定：
   `open && (hasEnv || hasSession || hasJobs || hasSubagents)`，空会话时整块不出现。
-  四节都是可折叠小节（`<button.inspector-heading>` + chevron + 右侧值 + 计数徽章，
+  五节都是可折叠小节（`<button.inspector-heading>` + chevron + 右侧值 + 计数徽章，
   `data-open=false` 时 `.inspector-part{display:none}`，chevron 转 -90°）：环境（标题右侧就是 cwd，
   点击复制；正文模型/接口/数据目录/执行模式/界面）、会话（状态/id/消息/工具/上下文/待办）、
   子智能体（`projections.tasks` 每个 `task.state` 一行，点一行用 `session_load` 打开子会话）、
+  工作区改动（`projections.workspace`：文件数 + 逐文件状态/增删行 + 合计）、
   后台任务（运行中带 spinner + 最近四条完成记录，失败标红）。全部数值来自内存 blocks/projections，
   不发额外 IPC。
 - `frontendDist` 是**编译期嵌入**的：改完 `ui/src/**` 要先 `npm run build`，再 `cargo build`，
@@ -748,8 +771,8 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
   用 `Runtime.evaluate` 填输入框并点发送，用 `Page.captureScreenshot` 留证，
   最后打印每一步的 title/model/status/token 与 JS 侧全部 error。
   合成键鼠（`SendKeys` / `SetCursorPos`）打不进 WebView2，别再试了。
-- 截图留在 `apps/desktop/shots/`：e2e 九场景（normal/approval/abort/rename/search/
-  settings/usage/tasks/team）全部由 release 二进制采集；审批被拒、任务面板与子代理树也在其中。
+- 截图留在 `apps/desktop/shots/`：e2e 十场景（normal/approval/abort/rename/search/
+  settings/usage/tasks/team/question）全部由 release 二进制采集；审批被拒、任务面板与子代理树也在其中。
 - **草稿会话不是会话**：新建会话在前端只是个 `draft-<ms>` 占位对象（`bridge.js` 的
   `draftSession`），真正的 `session-<uuid>` 要等第一轮提交时由 Rust 侧建出来。
   所以 `send()` 必须把 draft 当作"没有会话"，给 `turn_submit` 传 `sessionId: null`，

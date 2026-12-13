@@ -1,0 +1,107 @@
+# 与 DeepSeek Harness（DSH）的对齐：判断、取舍与落地
+
+这份文档记录「为什么我们的架构长这样」中来自 DSH 的部分。它不是对齐进度表（进度在 [TODOS.md](../TODOS.md)），
+而是**取舍结论**：哪些抄了、哪些刻意不抄、每条的触发条件是什么。
+
+判断标准只有四条：
+
+1. 用户可见收益；
+2. 是否与「Rust 原生 + 单进程桌面」冲突；
+3. 是否在为「多前端 / 多租户 / 运行时热装插件」付账（我们暂时不需要）；
+4. 以后再加会不会返工。
+
+## 1. 一句话结论
+
+主干已对齐：日志即事实、`fold` 纯函数、投影注册表、执行器 seam、沙箱三档、审批 fail-closed、
+`ToolEffect`、子代理继承沙箱/审批、jobs、skill/memory、usage/trace、离线评测、运行时插件化。
+
+四项领先：预算（步数/token/时长/成本）、幂等键 + 崩溃续跑、usage 账本与 `drust usage`、模型侧 `team` 工具。
+
+## 2. 抄了的部分（以及落在哪）
+
+| 机制 | 落点 | 说明 |
+|---|---|---|
+| 日志即事实、单一写入口 | `drust-session::writer` | 单写者 + 锁 + validate + fsync；不重写历史 |
+| `fold` 纯函数投影 | `drust-session::fold` | 不读时钟、不做 IO；同一日志同一视图 |
+| 投影注册表 | `drust-projection` | 10 个内置投影，UI 拿整值快照 |
+| 插件契约 + bundle 层叠 | `drust-kernel` | `id/requires/optional_requires/provides/schema/apply`；TOML merge_patch 分层 |
+| 显式生命周期 | `drust-kernel::ctx::Scope` | 登记式 `effect` + 逆序 `dispose`，比 fiber 树可测 |
+| 运行时装配即插件 | `drust-runtime` + `drust-presets` | 预设文件是唯一接线处；8 个 runtime 工厂 |
+| 执行器 seam | `drust-agent::executor` | 分批/并行/超时/截断在 executor，loop 只是状态机 |
+| 工具效应 | `drust-tools::ToolEffect` | 工具不写日志，由 loop 写 `todo.written` 等 |
+| 审批 fail-closed | `drust-agent::approval` | 无 UI 时拒绝；超时 `unavailable` |
+| 工具结果剪枝 | `drust-agent::prune_tool_results` | 8192 / 4096 / 1024，只改请求不改日志 |
+| 稳定系统提示 | `drust-prompt` | 易变内容（cwd/时间/待办）作为每轮 runtime context，保住 prefix cache |
+| 子代理与团队 | `drust-team` | 同进程、独立会话、深度上限、继承沙箱/审批、进度广播 |
+| 工作区 diff | `drust-workspace` | 每轮前后 git 快照 → `workspace.changed` |
+| MCP 管理面 | `drust-mcp` + `drust mcp status/restart` | host 常驻、状态可查、下一轮生效 |
+
+## 3. 刻意不抄的部分（写清原因，免得下次再讨论）
+
+- **cordis 的隐式 fiber 树**：Rust 里显式 `Scope` + `Drop` 更可控、更好测。
+- **整行覆盖的 patch 语义**：merge_patch 能局部改配置，是优势不是妥协。
+- **65+ 种事件 + `surfaceOp` 区间替换**：事件是事实层，够用就好；我们 38 种覆盖全部现值投影。
+- **Typert 双端 RPC / API gateway / remoteAccess**：单进程桌面用 Tauri `Channel` 已是最短路径；
+  将来做 Web 端时另立 HTTP 层，不要现在背双端 RPC。
+- **profile / .env 分层 / HMR / 插件市场**：为「一个安装跑很多配置」付的账；我们一个用户一个桌面。
+- **SQLite 持久化 / 投影缓存 / FTS5**：先测量再优化，第二后端出现前不抽象。
+- **PTC `run_code`（内嵌 JS 运行时）/ workflow / Office / exec-host**：要么重复，要么形态不符。
+- **跨会话查询/控制工具**：人用 CLI `drust search` 即可；给模型开跨会话读是隐私面。
+- **team 任务板（CAS + DAG）**：单用户桌面，编排收益小于复杂度。
+
+## 4. 两轮对齐的落地记录
+
+### 4.1 A1–A8（功能与装配，已完成）
+
+| 项 | 落点 | 验收 |
+|---|---|---|
+| A1 `edit_file` | `drust-tools-builtin/src/fs.rs` | 唯一匹配；0/多次命中报错并回显行号；CRLF 原样 |
+| A2 `ask_user_question` | `question.requested/answered` + `questions` 投影 + 桌面弹框 | `drust-agent/tests/question.rs`、e2e `question` |
+| A3 稳定系统提示 | `drust_prompt::render_runtime_context` | 系统提示逐字节稳定 |
+| A4 工具结果剪枝 | `drust_agent::prune_tool_results` | 压缩触发后、选区间前运行 |
+| A5 运行时插件化 | `drust-runtime` + `drust-presets` | `tests/assemble.rs` |
+| A6 持久 shell | `drust-tools-builtin/src/persistent_shell.rs` | 哨兵行、超时重建、沙箱下拒绝 |
+| A7 异步委派 | `drust-team/src/runtime.rs` | `tests/async_team.rs`、e2e `tools=19` |
+| A8 权限默认 | 桌面默认 `workspace-write` | e2e 全场景 |
+
+### 4.2 B1–B10（对齐工作单，已完成）
+
+工作单原文已删除（任务全部关闭），结论保留在这里：
+
+| 任务 | 落点 |
+|---|---|
+| B1 多 provider 注册表 | `drust-llm-deepseek`、`drust-llm-anthropic`、`ProviderRegistry`、`--provider` |
+| B2 插件化收尾 | 预设文件是唯一接线处；headless 只剩 turn driver |
+| B3 插件契约 | 可选依赖、能力声明、自研 JSON-Schema 子集校验、`build_report()` |
+| B4 事件总线 | 工具调用 veto（审批之后、执行之前），`hook.denied` |
+| B5 MCP 管理面 | `McpHost` 常驻、`startup=warn|fail`、`drust mcp status/restart` |
+| B6 子代理进度 | `AgentProgress` 广播 + `TurnEvent::SubagentProgress` + `list_agents progress=` |
+| B7 fork | `fork_at` + `session.forked` + `drust fork` |
+| B8 `web_fetch` | 只 GET、30s、重定向 ≤5、512 KiB 截断、HTML 去噪 |
+| B9 工作区 diff | `drust-workspace` + `workspace.changed` + 桌面卡片 |
+| B10 计划任务 | 桌面 ticker + `origin=schedule` + `schedule.fired` |
+
+## 5. 仍然开放的差距
+
+不再维护「DSH 有什么我们缺什么」的全量清单——它会立刻过时。判断新差距时用这四条验收标准：
+
+1. **插件化**：`Runtime::build(config)` 是唯一装配入口；删任意一个插件行不改代码仍能降级运行。
+2. **契约**：第三方注册 hook 能 veto 一次工具调用，日志出现 `hook.denied`。
+3. **能力**：换模型只改预设；新增 MCP server 不重启进程（下一轮生效）。
+4. **观测**：桌面能看到每个插件行的状态（active/failed/停用），`Kernel::plugin_schemas()` 有消费者。
+
+尚未做的架构项（按需再做，不要提前）：
+
+- 插件设置页：`plugin_schemas()` 的消费者还没写；
+- 单插件热更：`dispose` 目前是整内核粒度；
+- 第二存储后端（云形态）与跨设备同步；
+- PTC 执行器：没有真实 token 成本压力前不写第二个实现。
+
+## 6. 证据位置
+
+- 装配入口：`crates/drust-runtime/src/plugin.rs`；`crates/drust-headless/src/run.rs` 只剩入口职责
+- 插件契约：`crates/drust-kernel/src/plugin.rs`；生命周期：`crates/drust-kernel/src/ctx.rs`；bundle：`crates/drust-kernel/src/bundle.rs`
+- 工具：`crates/drust-tools-builtin/src/lib.rs`（16 个）；执行器：`crates/drust-agent/src/executor.rs`
+- 事件：`crates/drust-session/src/event.rs`（38 种）；投影：`crates/drust-projection/src/builtin.rs`（10 个）
+- 提示词：`crates/drust-prompt/src/lib.rs` + `crates/drust-runtime/src/prompt.rs`
+- 会话：`crates/drust-session/src/{writer,reader,fold,fork}.rs`
