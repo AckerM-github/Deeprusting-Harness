@@ -29,12 +29,13 @@ pub mod tools;
 pub use error::PresetError;
 pub use host::ToolHost;
 pub use preset::{builtin_names, load, load_with, Preset, PresetOptions};
-pub use tools::{FsTools, NoopPlugin, ShellTools};
+pub use tools::{FsTools, NoopPlugin, ShellTools, WebTools};
 
 /// Plugin factories for the presets this crate ships.
 ///
-/// "fs" builds [`FsTools`], "shell" builds [`ShellTools`], and "noop" builds
-/// a [`NoopPlugin`] with id `tool-noop` that registers nothing. A factory
+/// "fs" builds [`FsTools`], "shell" builds [`ShellTools`], "web_fetch" builds
+/// [`WebTools`], and "noop" builds a [`NoopPlugin`] with id `tool-noop` that
+/// registers nothing. A factory
 /// rejects a configuration it cannot parse; the failure carries the plugin id
 /// and surfaces as [`PresetError::Kernel`] (or, for a user layer,
 /// [`PresetError::Toml`] with the offending file's path).

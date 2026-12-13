@@ -1,5 +1,5 @@
 //! The tools every session starts with: file access, a shell, todos,
-//! deliverables, directory inspection, skills, and memory.
+//! deliverables, directory inspection, skills, memory, and the web.
 
 mod fs;
 mod goal;
@@ -12,6 +12,7 @@ mod present;
 mod shell;
 mod skill;
 mod todo;
+mod web_fetch;
 mod workdir;
 
 mod ask_user;
@@ -27,6 +28,7 @@ pub use present::Present;
 pub use shell::Shell;
 pub use skill::Skill;
 pub use todo::TodoWrite;
+pub use web_fetch::WebFetch;
 pub use workdir::WorkingDirectory;
 
 use std::sync::Arc;
@@ -51,6 +53,7 @@ pub fn register_builtin(registry: &mut Registry) -> Result<()> {
         Arc::new(AskUserQuestion),
         Arc::new(ExitPlanMode),
         Arc::new(Goal),
+        Arc::new(WebFetch),
     ])
 }
 
@@ -82,11 +85,12 @@ mod tests {
                 "shell_persistent",
                 "skill",
                 "todo_write",
+                "web_fetch",
                 "working_directory",
                 "write_file",
             ]
         );
-        assert_eq!(registry.specs().len(), 15);
+        assert_eq!(registry.specs().len(), 16);
         // Both new tools are addressable, not merely listed.
         assert!(registry.get("exit_plan_mode").is_some());
         assert!(registry.get("goal").is_some());

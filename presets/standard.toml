@@ -34,3 +34,11 @@ enabled = true
 # its default of declaring that a human must approve the call. That is only a
 # declaration: whether anyone is actually asked is the approval *policy* of the
 # host (the CLI's --approval flag, or the desktop's approver).
+
+# Network access is useful but not required to work on a local checkout, so the
+# row stays non-critical: a host without the "web_fetch" factory warns and skips
+# it instead of failing to assemble the preset.
+[[plugins]]
+id = "tool-web"
+plugin = "web_fetch"
+critical = false

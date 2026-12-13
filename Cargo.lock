@@ -535,6 +535,7 @@ dependencies = [
  "async-trait",
  "drust-sandbox",
  "drust-tools",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",

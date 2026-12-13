@@ -40,12 +40,16 @@ fn standard_registers_every_builtin_tool() {
             "shell_persistent",
             "skill",
             "todo_write",
+            "web_fetch",
             "working_directory",
             "write_file"
         ]
     );
     // The standard preset asks for the shell to run ahead of the file tools.
-    assert_eq!(preset.ids(), ["tool-shell", "tool-fs", "tool-agent"]);
+    assert_eq!(
+        preset.ids(),
+        ["tool-shell", "tool-fs", "tool-agent", "tool-web"]
+    );
 }
 
 #[test]
@@ -69,6 +73,7 @@ fn standard_tool_specs_have_schemas_and_a_stable_order() {
             "shell_persistent",
             "skill",
             "todo_write",
+            "web_fetch",
             "working_directory",
             "write_file"
         ]
@@ -138,7 +143,10 @@ enabled = false
     );
     assert!(tools.contains(&"read_file".to_string()));
     // The row itself survives so ordering hints stay addressable.
-    assert_eq!(preset.ids(), ["tool-shell", "tool-fs", "tool-agent"]);
+    assert_eq!(
+        preset.ids(),
+        ["tool-shell", "tool-fs", "tool-agent", "tool-web"]
+    );
 }
 
 #[test]
@@ -393,7 +401,7 @@ critical = true
 #[test]
 fn factory_registry_exposes_the_builtin_factories() {
     let registry = factory_registry();
-    for name in ["agent", "fs", "shell", "noop"] {
+    for name in ["agent", "fs", "shell", "web_fetch", "noop"] {
         assert!(registry.contains(name), "missing factory {name}");
     }
 }
@@ -409,7 +417,7 @@ fn builtin_presets_are_parseable_bundles() {
             .iter()
             .map(|entry| entry.id.as_str())
             .collect::<Vec<_>>(),
-        ["tool-fs", "tool-agent", "tool-shell"]
+        ["tool-fs", "tool-agent", "tool-shell", "tool-web"]
     );
     let minimal = drust_kernel::Bundle::parse(include_str!("../../../presets/minimal.toml"))
         .expect("minimal.toml parses as a bundle");
@@ -522,4 +530,25 @@ async fn preset_tools_registry_is_a_snapshot() {
     let again = preset.tools();
     assert!(again.get("read_file").is_some());
     assert_eq!(again.len(), 3);
+}
+
+#[test]
+fn standard_preset_registers_web_fetch() {
+    let preset = load_standard(None);
+    // The row is non-critical, but the standard preset still lists it.
+    assert!(preset.ids().contains(&"tool-web"));
+    let specs = preset.tool_specs();
+    let spec = specs
+        .iter()
+        .find(|spec| spec.name == "web_fetch")
+        .expect("the standard preset registers web_fetch");
+    assert_eq!(spec.schema["required"], json!(["url"]));
+    assert_eq!(
+        spec.schema["properties"]["max_chars"]["type"],
+        json!("integer")
+    );
+    assert_eq!(
+        spec.schema["properties"]["max_chars"]["default"],
+        json!(20000)
+    );
 }

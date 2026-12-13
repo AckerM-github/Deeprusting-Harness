@@ -6,7 +6,7 @@ use drust_kernel::{Ctx, KernelError, Plugin, Registry as FactoryRegistry, Result
 use drust_tools::{Result as ToolResult, Tool, ToolContext, ToolOutcome};
 use drust_tools_builtin::{
     AskUserQuestion, EditFile, Jobs, ListDir, Memory, PersistentShell, Present, ReadFile, Shell,
-    Skill, TodoWrite, WorkingDirectory, WriteFile,
+    Skill, TodoWrite, WebFetch, WorkingDirectory, WriteFile,
 };
 use serde_json::{json, Value};
 
@@ -18,6 +18,8 @@ const FS_PLUGIN_ID: &str = "tool-fs";
 const SHELL_PLUGIN_ID: &str = "tool-shell";
 /// Plugin id of the agent bookkeeping tool group.
 const AGENT_PLUGIN_ID: &str = "tool-agent";
+/// Plugin id of the web tool group.
+const WEB_PLUGIN_ID: &str = "tool-web";
 /// Plugin id the `noop` factory builds.
 const NOOP_PLUGIN_ID: &str = "tool-noop";
 
@@ -232,6 +234,62 @@ impl Plugin for AgentTools {
     }
 }
 
+/// The web tool group (`tool-web`): the `web_fetch` tool.
+///
+/// Fetching reaches other machines, so the group is a separate, non-critical
+/// row: a preset can drop it without touching the file or shell tools.
+///
+/// Configuration (the `[plugins.config]` table of the bundle row):
+///
+/// - `enabled` (boolean, default `true`): set to `false` to register no tools.
+pub struct WebTools {
+    enabled: bool,
+}
+
+impl WebTools {
+    /// The default web tool group.
+    pub fn new() -> Self {
+        Self { enabled: true }
+    }
+}
+
+impl Default for WebTools {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Plugin for WebTools {
+    fn id(&self) -> &'static str {
+        WEB_PLUGIN_ID
+    }
+
+    fn schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "properties": {
+                "enabled": {
+                    "type": "boolean",
+                    "description": "Register the web fetch tool. False disables the whole group."
+                }
+            },
+            "additionalProperties": false
+        }))
+    }
+
+    fn apply(&self, ctx: &Ctx, _config: &Value) -> KernelResult<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let host = ctx.require::<ToolHost>()?;
+        register(
+            &host,
+            WEB_PLUGIN_ID,
+            vec![Arc::new(WebFetch) as Arc<dyn Tool>],
+        )
+    }
+}
+
 /// A plugin that registers nothing.
 ///
 /// Tests use it to exercise ordering, patching, and id validation without
@@ -263,6 +321,7 @@ pub(crate) fn factory_registry() -> FactoryRegistry {
     registry.register("fs", Arc::new(fs_factory));
     registry.register("shell", Arc::new(shell_factory));
     registry.register("agent", Arc::new(agent_factory));
+    registry.register("web_fetch", Arc::new(web_fetch_factory));
     registry.register("noop", Arc::new(noop_factory));
     registry
 }
@@ -286,6 +345,12 @@ fn shell_factory(config: &Value) -> KernelResult<Box<dyn Plugin>> {
 fn agent_factory(config: &Value) -> KernelResult<Box<dyn Plugin>> {
     Ok(Box::new(AgentTools {
         enabled: agent_config(config)?,
+    }))
+}
+
+fn web_fetch_factory(config: &Value) -> KernelResult<Box<dyn Plugin>> {
+    Ok(Box::new(WebTools {
+        enabled: web_config(config)?,
     }))
 }
 
@@ -437,16 +502,24 @@ fn fs_config(config: &Value) -> KernelResult<FsConfig> {
 }
 
 fn agent_config(config: &Value) -> KernelResult<bool> {
+    enabled_config(config, AGENT_PLUGIN_ID)
+}
+
+fn web_config(config: &Value) -> KernelResult<bool> {
+    enabled_config(config, WEB_PLUGIN_ID)
+}
+
+fn enabled_config(config: &Value, plugin: &'static str) -> KernelResult<bool> {
     let mut enabled = true;
-    let Some(fields) = config_fields(config, AGENT_PLUGIN_ID)? else {
+    let Some(fields) = config_fields(config, plugin)? else {
         return Ok(enabled);
     };
     for (key, value) in fields {
         match key.as_str() {
-            "enabled" => enabled = boolean_field(AGENT_PLUGIN_ID, key, value)?,
+            "enabled" => enabled = boolean_field(plugin, key, value)?,
             other => {
                 return Err(config_error(
-                    AGENT_PLUGIN_ID,
+                    plugin,
                     format!("unknown configuration field {other:?}"),
                 ))
             }
