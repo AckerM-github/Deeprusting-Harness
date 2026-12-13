@@ -4,6 +4,11 @@
 //! to go through `Arc<T>` services, so a plugin can never pull a service it did
 //! not declare interest in by string.
 //!
+//! A second, string-keyed table carries arbitrary JSON values. It exists so
+//! third-party plugins can share `serde_json::Value` services without
+//! exporting a Rust type through a shared crate; see [`Ctx::provide_raw`] and
+//! [`Ctx::get_raw`].
+//!
 //! Every context also owns a [`Scope`]. Cleanup callbacks registered through
 //! [`Ctx::effect`] run in reverse registration order when the scope is
 //! disposed, which is what makes plugin unmount and hot reload possible: a
@@ -16,6 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
+use serde_json::Value;
 
 use crate::error::{KernelError, Result};
 
@@ -25,9 +31,15 @@ type Service = Arc<dyn Any + Send + Sync>;
 type Effect = Box<dyn FnOnce() + Send + 'static>;
 
 /// Shared service table behind every context handle.
+///
+/// Two tables share one lifetime: typed services keyed by [`TypeId`]
+/// (written by [`Ctx::provide`]) and named raw JSON values keyed by string
+/// (written by [`Ctx::provide_raw`]). The namespaces are separate, so a raw
+/// name can never shadow a typed service and both kinds coexist.
 #[derive(Default)]
 pub struct Services {
     map: RwLock<HashMap<TypeId, Service>>,
+    raw: RwLock<HashMap<String, Value>>,
 }
 
 impl Services {
@@ -52,6 +64,27 @@ impl Services {
         stored.downcast::<T>().ok()
     }
 
+    /// Store a named raw value.
+    ///
+    /// A later call with the same name replaces the previous value (the last
+    /// writer wins). The table is untyped, so the kernel cannot check that two
+    /// plugins agree on the shape behind a name.
+    pub fn provide_raw(&self, name: &str, value: Value) {
+        self.raw.write().insert(name.to_string(), value);
+    }
+
+    /// Fetch a named raw value, or `None`.
+    pub fn get_raw(&self, name: &str) -> Option<Value> {
+        self.raw.read().get(name).cloned()
+    }
+
+    /// Names of the raw services currently registered, sorted.
+    pub fn raw_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.raw.read().keys().cloned().collect();
+        names.sort();
+        names
+    }
+
     /// Remove every registered service.
     ///
     /// Disposing a kernel calls this after the plugin cleanups have run, which
@@ -59,8 +92,10 @@ impl Services {
     /// moved out of the lock before they are dropped so a service destructor
     /// can never deadlock against this table.
     pub fn clear(&self) {
-        let removed = std::mem::take(&mut *self.map.write());
-        drop(removed);
+        let typed = std::mem::take(&mut *self.map.write());
+        let raw = std::mem::take(&mut *self.raw.write());
+        drop(typed);
+        drop(raw);
     }
 }
 
@@ -241,5 +276,24 @@ impl Ctx {
     /// Whether a service is registered.
     pub fn has<T: Send + Sync + 'static>(&self) -> bool {
         self.services.get::<T>().is_some()
+    }
+
+    /// Register a named raw service.
+    ///
+    /// Raw services let plugins share arbitrary JSON values under a string key
+    /// without exporting a Rust type. They live in a separate table from the
+    /// typed services written by [`Ctx::provide`], so the two never collide.
+    pub fn provide_raw(&self, name: &str, value: Value) {
+        self.services.provide_raw(name, value);
+    }
+
+    /// Fetch a named raw service, or `None`.
+    ///
+    /// The value is cloned out of the table so a caller cannot mutate the
+    /// shared entry in place; re-provide it through [`Ctx::provide_raw`] to
+    /// publish a new value. Raw values are expected to be small configuration
+    /// or state snapshots, which is why cloning is acceptable.
+    pub fn get_raw(&self, name: &str) -> Option<Value> {
+        self.services.get_raw(name)
     }
 }

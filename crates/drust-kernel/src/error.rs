@@ -34,6 +34,25 @@ pub enum KernelError {
         /// Type name of the missing service.
         service: &'static str,
     },
+    /// A plugin configuration does not match the schema the plugin declared.
+    #[error("plugin {plugin} has invalid config at {pointer}: {message}")]
+    Config {
+        /// Plugin whose configuration is invalid.
+        plugin: String,
+        /// JSON Pointer into the mounted configuration, for example
+        /// `/plugins/0/config/approval`.
+        pointer: String,
+        /// Human-readable reason from the schema subset validator.
+        message: String,
+    },
+    /// A non-fail-fast build could not apply a single plugin.
+    #[error("no plugin was applied ({failed} failed, {skipped} skipped)")]
+    NothingApplied {
+        /// Plugins whose `apply` failed.
+        failed: usize,
+        /// Plugins skipped for missing optional requirements.
+        skipped: usize,
+    },
     /// An explicit ordering hint names a plugin that is not mounted.
     #[error("plugin {plugin} orders against unknown plugin {target}")]
     UnknownOrderTarget {

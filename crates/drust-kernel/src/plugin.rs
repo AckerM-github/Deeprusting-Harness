@@ -1,8 +1,8 @@
 //! What a plugin is.
 //!
-//! A plugin has four pieces, mirroring DSH: an id, a dependency list, a config
-//! schema (kept as a JSON Schema for now), and an `apply` that registers
-//! services, tools, or hooks through the context.
+//! A plugin has five pieces, mirroring DSH: an id, a hard dependency list, an
+//! optional dependency list, a config schema (kept as a JSON Schema for now),
+//! and an `apply` that registers services, tools, or hooks through the context.
 
 use serde_json::Value;
 
@@ -15,7 +15,36 @@ pub trait Plugin: Send + Sync {
     fn id(&self) -> &'static str;
 
     /// Ids that must be applied before this one.
+    ///
+    /// A missing hard requirement aborts the build; use
+    /// [`Plugin::optional_requires`] for a dependency the plugin can work
+    /// without.
     fn requires(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Service names this plugin can use if something provides them.
+    ///
+    /// A name is met when another active plugin lists it in
+    /// [`Plugin::provides`], or when it is the id of an active plugin. When a
+    /// name is not met, the kernel skips this plugin and records the missing
+    /// names in the [`BuildReport`](crate::BuildReport) instead of failing the
+    /// build.
+    ///
+    /// A satisfied optional requirement also orders the provider before this
+    /// plugin, exactly like a hard requirement.
+    fn optional_requires(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Service names this plugin registers once it is applied.
+    ///
+    /// The kernel matches other plugins' optional requirements against these
+    /// names, and hosts can use them for diagnostics and settings pages. The
+    /// names are declarative: they do not have to be registered through
+    /// [`Ctx::provide_raw`](crate::Ctx::provide_raw), though that is the usual
+    /// way to share a raw service.
+    fn provides(&self) -> &'static [&'static str] {
         &[]
     }
 

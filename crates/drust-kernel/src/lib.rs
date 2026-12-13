@@ -10,10 +10,13 @@ mod ctx;
 mod error;
 mod kernel;
 mod plugin;
+mod validate;
 
 pub use bundle::{assemble, Assembly, Bundle, BundleEntry, Factory, PluginKind, Registry};
 pub use config::{merge_patch, ConfigLayers};
 pub use ctx::{Ctx, Scope, Services};
 pub use error::{BundleError, KernelError, Result};
-pub use kernel::{build, valid_plugin_id, Builder, Kernel};
+pub use kernel::{
+    build, valid_plugin_id, BuildReport, Builder, Kernel, PluginFailure, SkippedPlugin,
+};
 pub use plugin::{Mounted, Plugin};

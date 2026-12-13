@@ -8,6 +8,7 @@ use serde_json::Value;
 use crate::ctx::{Ctx, Scope, Services};
 use crate::error::{KernelError, Result};
 use crate::plugin::Mounted;
+use crate::validate;
 
 /// A kernel with every plugin applied.
 pub struct Kernel {
@@ -15,14 +16,14 @@ pub struct Kernel {
     // table they may use is still alive.
     scope: Scope,
     services: Arc<Services>,
-    applied: Vec<&'static str>,
+    report: BuildReport,
     schemas: Vec<(&'static str, Option<Value>)>,
 }
 
 impl std::fmt::Debug for Kernel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Kernel")
-            .field("applied", &self.applied)
+            .field("applied", &self.applied())
             .finish_non_exhaustive()
     }
 }
@@ -53,7 +54,17 @@ impl Kernel {
 
     /// Ids in the order they were applied.
     pub fn applied(&self) -> &[&'static str] {
-        &self.applied
+        &self.report.applied
+    }
+
+    /// Outcome of the build: applied, skipped, and failed plugins.
+    ///
+    /// This is the durable consumer of
+    /// [`Plugin::optional_requires`](crate::Plugin::optional_requires) and
+    /// [`Builder::fail_fast`]: a host can render exactly what ran, what was
+    /// left out, and why, without re-deriving it from logs.
+    pub fn build_report(&self) -> &BuildReport {
+        &self.report
     }
 
     /// Configuration schemas of the applied plugins, in application order.
@@ -80,6 +91,35 @@ impl Kernel {
     }
 }
 
+/// A plugin left out of the kernel because an optional requirement is missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedPlugin {
+    /// Id of the skipped plugin.
+    pub id: &'static str,
+    /// Optional requirement names no active plugin provides.
+    pub missing: Vec<&'static str>,
+}
+
+/// A plugin whose `apply` failed while the build continued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginFailure {
+    /// Id of the plugin that failed.
+    pub id: &'static str,
+    /// Display form of the error `apply` returned.
+    pub error: String,
+}
+
+/// What one build did with the plugins it was given.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuildReport {
+    /// Ids in the order they were applied.
+    pub applied: Vec<&'static str>,
+    /// Plugins skipped for missing optional requirements.
+    pub skipped: Vec<SkippedPlugin>,
+    /// Plugin failures tolerated by [`Builder::fail_fast`].
+    pub failed: Vec<PluginFailure>,
+}
+
 /// An explicit ordering constraint attached to one mounted plugin.
 #[derive(Clone, Copy)]
 struct OrderHint {
@@ -92,10 +132,22 @@ struct OrderHint {
 }
 
 /// Collects plugins, then resolves them in dependency order.
-#[derive(Default)]
 pub struct Builder {
     entries: Vec<Mounted>,
     hints: Vec<OrderHint>,
+    validate_config: bool,
+    fail_fast: bool,
+}
+
+impl Default for Builder {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            hints: Vec::new(),
+            validate_config: false,
+            fail_fast: true,
+        }
+    }
 }
 
 impl Builder {
@@ -136,29 +188,179 @@ impl Builder {
         self
     }
 
-    /// Validate, order, and apply everything.
+    /// Validate every mounted config against its plugin's `schema` before
+    /// applying anything.
+    ///
+    /// Defaults to off so existing builds keep their behavior. When on, the
+    /// first invalid configuration aborts the build with
+    /// [`KernelError::Config`], naming the plugin and a JSON Pointer such as
+    /// `/plugins/0/config/approval`.
+    ///
+    /// Only the subset described in the `validate` module is enforced; schema
+    /// keywords outside it are ignored.
+    pub fn validate_config(mut self, validate: bool) -> Self {
+        self.validate_config = validate;
+        self
+    }
+
+    /// Choose whether the first `apply` failure aborts the build.
+    ///
+    /// Defaults to on. With it off, a failing plugin is recorded in the
+    /// [`BuildReport`] and the remaining plugins still apply; [`Builder::build`]
+    /// then only fails when no plugin applied at all.
+    pub fn fail_fast(mut self, fail_fast: bool) -> Self {
+        self.fail_fast = fail_fast;
+        self
+    }
+
+    /// Build the kernel.
+    ///
+    /// With the default `fail_fast(true)`, the first `apply` failure aborts the
+    /// build. With `fail_fast(false)`, failures are recorded in the report and
+    /// the build only fails when no plugin applied at all.
+    ///
+    /// Plugins whose optional requirements are missing are skipped, never
+    /// failed; [`Kernel::build_report`] on the returned kernel lists them.
     pub fn build(self) -> Result<Kernel> {
-        let mut by_id: HashMap<&'static str, usize> = HashMap::new();
-        for (index, entry) in self.entries.iter().enumerate() {
+        self.assemble().0
+    }
+
+    /// Build the kernel and return its report even when the build fails.
+    ///
+    /// This is the error-preserving form of [`Builder::build`]: a host that
+    /// wants to show why a plugin was skipped or failed can inspect the report
+    /// next to the error. The kernel is the same value `build` would return.
+    pub fn build_report(self) -> (Result<Kernel>, BuildReport) {
+        self.assemble()
+    }
+
+    fn assemble(self) -> (Result<Kernel>, BuildReport) {
+        let Builder {
+            entries,
+            hints,
+            validate_config,
+            fail_fast,
+        } = self;
+        let mut report = BuildReport::default();
+
+        let mut mounted: HashMap<&'static str, usize> = HashMap::new();
+        for (index, entry) in entries.iter().enumerate() {
             let id = entry.plugin.id();
-            if by_id.insert(id, index).is_some() {
-                return Err(KernelError::Duplicate(id.to_string()));
+            if mounted.insert(id, index).is_some() {
+                return (Err(KernelError::Duplicate(id.to_string())), report);
             }
         }
 
-        // Every requirement must be mounted.
-        for entry in &self.entries {
+        if validate_config {
+            for (index, entry) in entries.iter().enumerate() {
+                let Some(schema) = entry.plugin.schema() else {
+                    continue;
+                };
+                let Some(error) = validate::validate(&schema, &entry.config) else {
+                    continue;
+                };
+                let pointer = format!("/plugins/{index}/config{}", error.pointer);
+                return (
+                    Err(KernelError::Config {
+                        plugin: entry.plugin.id().to_string(),
+                        pointer,
+                        message: error.message,
+                    }),
+                    report,
+                );
+            }
+        }
+
+        // Optional requirements are matched by service name: a name is met
+        // when another active plugin declares it in `provides`, or when it is
+        // the id of an active plugin. A plugin whose optional requirements are
+        // unmet is skipped and stops providing its own services, so iterate
+        // until the active set stops shrinking.
+        let mut active = vec![true; entries.len()];
+        loop {
+            let provided: HashSet<&'static str> = entries
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| active[*index])
+                .flat_map(|(_, entry)| entry.plugin.provides().iter().copied())
+                .collect();
+            let active_ids: HashSet<&'static str> = entries
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| active[*index])
+                .map(|(_, entry)| entry.plugin.id())
+                .collect();
+            let mut changed = false;
+            for (index, entry) in entries.iter().enumerate() {
+                if !active[index] {
+                    continue;
+                }
+                let missing: Vec<&'static str> = entry
+                    .plugin
+                    .optional_requires()
+                    .iter()
+                    .copied()
+                    .filter(|name| !provided.contains(name) && !active_ids.contains(name))
+                    .collect();
+                if !missing.is_empty() {
+                    active[index] = false;
+                    report.skipped.push(SkippedPlugin {
+                        id: entry.plugin.id(),
+                        missing,
+                    });
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // An ordering hint at a skipped plugin is dropped instead of failing:
+        // the plugin was mounted, its optional requirements simply were not
+        // met. A hint at a target that was never mounted still fails below.
+        let active_ids: HashSet<&'static str> = entries
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| active[*index])
+            .map(|(_, entry)| entry.plugin.id())
+            .collect();
+        let known_target =
+            |target: &'static str| active_ids.contains(target) || !mounted.contains_key(target);
+        let hints: Vec<OrderHint> = hints
+            .into_iter()
+            .filter(|hint| active_ids.contains(hint.plugin))
+            .filter(|hint| hint.before.is_none_or(known_target))
+            .filter(|hint| hint.after.is_none_or(known_target))
+            .collect();
+
+        let entries: Vec<Mounted> = entries
+            .into_iter()
+            .zip(active)
+            .filter_map(|(entry, active)| active.then_some(entry))
+            .collect();
+        let mut by_id: HashMap<&'static str, usize> = HashMap::with_capacity(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            by_id.insert(entry.plugin.id(), index);
+        }
+        for entry in &entries {
             for requirement in entry.plugin.requires() {
                 if !by_id.contains_key(requirement) {
-                    return Err(KernelError::UnknownRequirement {
-                        plugin: entry.plugin.id().to_string(),
-                        missing: (*requirement).to_string(),
-                    });
+                    return (
+                        Err(KernelError::UnknownRequirement {
+                            plugin: entry.plugin.id().to_string(),
+                            missing: (*requirement).to_string(),
+                        }),
+                        report,
+                    );
                 }
             }
         }
 
-        let order = resolve_order(&self.entries, &by_id, &self.hints)?;
+        let order = match resolve_order(&entries, &by_id, &hints) {
+            Ok(order) => order,
+            Err(error) => return (Err(error), report),
+        };
         let services = Arc::new(Services::new());
         // One scope for the whole build: every plugin handle shares it, so
         // the cleanups are registered in global order and disposal can run
@@ -170,28 +372,54 @@ impl Builder {
         let mut schemas = Vec::with_capacity(order.len());
 
         for index in order {
-            let entry = &self.entries[index];
+            let entry = &entries[index];
             let id = entry.plugin.id();
             let schema = entry.plugin.schema();
             let ctx = Ctx::with_scope(services.clone(), id, scope.clone());
             tracing::debug!(plugin = id, "applying plugin");
-            entry
-                .plugin
-                .apply(&ctx, &entry.config)
-                .map_err(|source| KernelError::Apply {
-                    id: id.to_string(),
-                    source: Box::new(ApplyFailure(source.to_string())),
-                })?;
-            applied.push(id);
-            schemas.push((id, schema));
+            match entry.plugin.apply(&ctx, &entry.config) {
+                Ok(()) => {
+                    applied.push(id);
+                    schemas.push((id, schema));
+                }
+                Err(source) => {
+                    if fail_fast {
+                        report.applied = applied;
+                        return (
+                            Err(KernelError::Apply {
+                                id: id.to_string(),
+                                source: Box::new(ApplyFailure(source.to_string())),
+                            }),
+                            report,
+                        );
+                    }
+                    tracing::warn!(plugin = id, error = %source, "plugin failed; continuing");
+                    report.failed.push(PluginFailure {
+                        id,
+                        error: source.to_string(),
+                    });
+                }
+            }
         }
 
-        Ok(Kernel {
+        if !fail_fast && applied.is_empty() && !entries.is_empty() {
+            return (
+                Err(KernelError::NothingApplied {
+                    failed: report.failed.len(),
+                    skipped: report.skipped.len(),
+                }),
+                report,
+            );
+        }
+
+        report.applied = applied;
+        let kernel = Kernel {
             scope,
             services,
-            applied,
+            report: report.clone(),
             schemas,
-        })
+        };
+        (Ok(kernel), report)
     }
 }
 
@@ -233,6 +461,29 @@ fn resolve_order(
                         missing: (*requirement).to_string(),
                     })?;
             dependencies[index].push(*dependency);
+        }
+    }
+
+    // A satisfied optional requirement orders the provider before the plugin
+    // that needs it, just like a hard requirement does. Missing optional
+    // requirements were already handled by skipping, so they never reach this
+    // sort.
+    let mut providers: HashMap<&'static str, usize> = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        for name in entry.plugin.provides() {
+            providers.entry(*name).or_insert(index);
+        }
+    }
+    for (index, entry) in entries.iter().enumerate() {
+        for requirement in entry.plugin.optional_requires() {
+            let provider = providers
+                .get(*requirement)
+                .or_else(|| by_id.get(*requirement));
+            if let Some(&dependency) = provider {
+                if dependency != index {
+                    dependencies[index].push(dependency);
+                }
+            }
         }
     }
     for hint in hints {
@@ -318,9 +569,6 @@ pub fn valid_plugin_id(id: &str) -> bool {
         && !id.starts_with('-')
         && !id.ends_with('-')
 }
-
-#[allow(dead_code)]
-fn unused(_: HashSet<&'static str>) {}
 
 #[cfg(test)]
 mod tests {
