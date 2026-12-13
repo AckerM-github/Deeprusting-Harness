@@ -13,7 +13,7 @@ use drust_agent::{
     TitlePolicy,
 };
 use drust_kernel::KernelError;
-use drust_llm::LlmProvider;
+use drust_llm::{LlmError, LlmProvider, ProviderSpec};
 use drust_sandbox::SandboxMode;
 use drust_tools::ToolError;
 
@@ -86,8 +86,10 @@ pub struct RuntimeConfig {
     pub subagent_hooks: Option<drust_team::HooksFactory>,
     /// 每轮固定的附加上下文。
     pub turn_context: Option<String>,
-    /// 已构造好的 provider；provider 的构造留在调用方（headless / cli）。
+    /// 已构造好的 provider；给了它就不看 provider_spec（实例优先）。
     pub provider: Option<Arc<dyn LlmProvider>>,
+    /// 声明式的 provider 选择；没有现成实例时由装配阶段按它构造 provider。
+    pub provider_spec: Option<ProviderSpec>,
     /// 当前会话 id；注册 subagent 工具时必须提供。
     pub session_id: Option<String>,
 }
@@ -120,6 +122,7 @@ impl RuntimeConfig {
             subagent_hooks: None,
             turn_context: None,
             provider: None,
+            provider_spec: None,
             session_id: None,
         }
     }
@@ -134,6 +137,12 @@ impl RuntimeConfig {
     /// 注入已构造好的 provider。
     pub fn with_provider(mut self, provider: Arc<dyn LlmProvider>) -> Self {
         self.provider = Some(provider);
+        self
+    }
+
+    /// 注入声明式的 provider 选择；装配时按内置注册表构造 provider。
+    pub fn with_provider_spec(mut self, spec: ProviderSpec) -> Self {
+        self.provider_spec = Some(spec);
         self
     }
 
@@ -188,6 +197,7 @@ impl fmt::Debug for RuntimeConfig {
                 "provider",
                 &self.provider.as_ref().map(|provider| provider.name()),
             )
+            .field("provider_spec", &self.provider_spec)
             .field("session_id", &self.session_id)
             .finish()
     }
@@ -196,9 +206,12 @@ impl fmt::Debug for RuntimeConfig {
 /// 装配运行时可能失败的所有原因。
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
-    /// 没有注入 provider。
-    #[error("missing llm provider: call RuntimeConfig::with_provider first")]
+    /// 既没有注入 provider，也没有给 provider spec。
+    #[error("missing llm provider: call RuntimeConfig::with_provider or with_provider_spec first")]
     MissingProvider,
+    /// provider 构造失败（未知 kind、缺 api key、HTTP 客户端建不起来等）。
+    #[error("provider failed: {0}")]
+    Provider(#[from] LlmError),
     /// 开了 subagents 却没有给会话 id。
     #[error("missing session id: subagent tools need the current session id")]
     MissingSessionId,

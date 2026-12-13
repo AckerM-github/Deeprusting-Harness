@@ -8,9 +8,10 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use drust_agent::{AgentLoop, RunHooks};
 use drust_core::{now_ms, SessionId};
-use drust_llm::LlmProvider;
 use drust_session::{fold, read_session, GoalState};
-use drust_session::{Origin, RunStatus, SessionHeader, SessionWriter};
+use drust_session::{
+    EventIds, EventKind, ModelSelectedData, Origin, RunStatus, SessionHeader, SessionWriter,
+};
 
 use crate::config::HeadlessConfig;
 use crate::error::{HeadlessError, Result};
@@ -230,7 +231,16 @@ fn open_writer(config: &HeadlessConfig, session: Option<&str>) -> Result<Session
                 "standard",
                 Origin::Headless,
             );
-            Ok(SessionWriter::create(&dir, header)?)
+            let mut writer = SessionWriter::create(&dir, header)?;
+            // 新会话把这次选中的 wire 记进日志：只记 kind 与 model，key 不上盘。
+            writer.append(
+                EventIds::default(),
+                EventKind::ModelSelected(ModelSelectedData {
+                    provider: config.provider.trim().to_string(),
+                    model: config.default_model().to_string(),
+                }),
+            )?;
+            Ok(writer)
         }
     }
 }
@@ -286,14 +296,12 @@ async fn build_agent(
     session_id: &str,
     observer: Option<Arc<dyn RunHooks>>,
 ) -> Result<AgentLoop> {
-    let provider = Arc::new(config.provider()?);
     let model = config.default_model().to_string();
-    let provider_name = provider.name().to_string();
-    let provider_dyn: Arc<dyn LlmProvider> = provider.clone();
-    let runtime_config = config.runtime_config(provider_dyn, session_id);
+    let runtime_config = config.runtime_config(config.provider(), session_id);
     let runtime = drust_runtime::assemble(&runtime_config)
         .await
         .map_err(runtime_error)?;
+    let provider_name = runtime.provider.name().to_string();
     let telemetry: Arc<dyn RunHooks> = Arc::new(
         TelemetryHooks::new(
             OutputHooks::new(config.mode),
@@ -339,6 +347,7 @@ fn runtime_error(error: drust_runtime::RuntimeError) -> HeadlessError {
     use drust_runtime::RuntimeError;
     match error {
         RuntimeError::Preset(message) => HeadlessError::Preset(message),
+        RuntimeError::Provider(error) => HeadlessError::Provider(error),
         RuntimeError::Mcp(message) => HeadlessError::Mcp(message),
         RuntimeError::Tools(error) => HeadlessError::Tools(error),
         RuntimeError::Io(error) => HeadlessError::Io(error),

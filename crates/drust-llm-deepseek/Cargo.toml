@@ -1,0 +1,17 @@
+[package]
+name = "drust-llm-deepseek"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DeepSeek provider: the OpenAI-compatible wire behind a deepseek registry kind"
+
+[dependencies]
+drust-llm = { workspace = true }
+drust-llm-openai = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+drust-core = { workspace = true }
+drust-session = { workspace = true }

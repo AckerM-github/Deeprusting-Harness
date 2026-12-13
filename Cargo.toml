@@ -14,6 +14,8 @@ drust-session = { path = "crates/drust-session" }
 drust-kernel = { path = "crates/drust-kernel" }
 drust-llm = { path = "crates/drust-llm" }
 drust-llm-openai = { path = "crates/drust-llm-openai" }
+drust-llm-deepseek = { path = "crates/drust-llm-deepseek" }
+drust-llm-anthropic = { path = "crates/drust-llm-anthropic" }
 drust-tools = { path = "crates/drust-tools" }
 drust-tools-builtin = { path = "crates/drust-tools-builtin" }
 drust-agent = { path = "crates/drust-agent" }

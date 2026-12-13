@@ -23,6 +23,24 @@ const HELLO_BODY: &str = concat!(
     "data: [DONE]\n\n"
 );
 
+/// One canned streaming reply in the Anthropic Messages wire shape: the start
+/// frame carries the input usage, the delta frame carries the text, and the
+/// finish frames carry the stop reason and the output usage.
+const ANTHROPIC_BODY: &str = concat!(
+    "event: message_start\n",
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"test-model\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\n",
+    "event: content_block_start\n",
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+    "event: content_block_delta\n",
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi from anthropic\"}}\n\n",
+    "event: content_block_stop\n",
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+    "event: message_delta\n",
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":3}}\n\n",
+    "event: message_stop\n",
+    "data: {\"type\":\"message_stop\"}\n\n"
+);
+
 struct FakeServer {
     base_url: String,
     requests: Arc<Mutex<Vec<String>>>,
@@ -92,6 +110,7 @@ fn content_length(head: &str) -> Option<usize> {
 fn config(root: &Path, base_url: &str) -> HeadlessConfig {
     HeadlessConfig {
         data_dir: root.to_path_buf(),
+        provider: "deepseek".to_string(),
         model: "test-model".to_string(),
         base_url: Some(base_url.to_string()),
         api_key: Some("test-key".to_string()),
@@ -140,8 +159,10 @@ async fn a_turn_writes_the_log_the_trace_and_the_usage_ledger() {
     assert!(session.exists(), "session log written");
     let lines = read_lines(session);
     assert!(lines[0].contains("\"type\":\"session\""));
-    assert_eq!(lines.len(), 11, "header plus ten events: {lines:#?}");
-    assert!(lines[10].contains("\"type\":\"run.finished\""));
+    assert_eq!(lines.len(), 12, "header plus eleven events: {lines:#?}");
+    assert!(lines[1].contains("\"type\":\"model.selected\""));
+    assert!(lines[1].contains("\"provider\":\"deepseek\""));
+    assert!(lines[11].contains("\"type\":\"run.finished\""));
 
     let trace = dir
         .path()
@@ -191,7 +212,11 @@ async fn a_named_session_accumulates_turns_in_one_file() {
     assert_eq!(second.session_path, first.session_path);
 
     let lines = read_lines(Path::new(&first.session_path));
-    assert_eq!(lines.len(), 21, "header plus ten events per turn");
+    assert_eq!(
+        lines.len(),
+        22,
+        "header plus eleven events, then ten per later turn"
+    );
     let sessions = list_sessions(&config.data_dir).expect("list");
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].messages, 4);
@@ -425,4 +450,114 @@ async fn a_session_without_a_goal_runs_only_one_turn() {
         .count();
     assert_eq!(runs, 1, "no goal means no automatic continuation");
     assert_eq!(server.request_bodies().await.len(), 1);
+}
+
+/// The provider/model pair the log recorded as selected.
+fn selected_model(lines: &[String]) -> (String, String) {
+    for line in lines {
+        let event: serde_json::Value = serde_json::from_str(line).expect("log json");
+        if event["type"] == "model.selected" {
+            return (
+                event["data"]["provider"]
+                    .as_str()
+                    .expect("selected provider")
+                    .to_string(),
+                event["data"]["model"]
+                    .as_str()
+                    .expect("selected model")
+                    .to_string(),
+            );
+        }
+    }
+    panic!("no model.selected event in {lines:#?}");
+}
+
+/// The registry turns two fields -- the kind and the endpoint -- into a
+/// different wire. Everything else about the turn stays the same.
+#[tokio::test]
+async fn the_provider_kind_selects_the_wire_and_appears_in_the_log() {
+    let deepseek_dir = tempfile::tempdir().expect("tempdir");
+    let deepseek_server = FakeServer::start(HELLO_BODY).await;
+    let deepseek_config = config(deepseek_dir.path(), &deepseek_server.base_url);
+    let deepseek = run_turn(&deepseek_config, "say hello", None)
+        .await
+        .expect("deepseek turn");
+    assert_eq!(deepseek.text, "hello world");
+
+    // The same config, switching only the kind and the endpoint.
+    let anthropic_dir = tempfile::tempdir().expect("tempdir");
+    let anthropic_server = FakeServer::start(ANTHROPIC_BODY).await;
+    let mut anthropic_config = config(anthropic_dir.path(), &anthropic_server.base_url);
+    anthropic_config.provider = "anthropic".to_string();
+    let anthropic = run_turn(&anthropic_config, "say hello", None)
+        .await
+        .expect("anthropic turn");
+    assert_eq!(anthropic.text, "hi from anthropic");
+    assert_eq!(anthropic.input_tokens, 7);
+    assert_eq!(anthropic.output_tokens, 3);
+
+    // Each kind spoke its own wire.
+    let deepseek_requests = deepseek_server.request_bodies().await;
+    assert!(
+        deepseek_requests[0].starts_with("POST /v1/chat/completions"),
+        "deepseek used the chat completions path: {}",
+        deepseek_requests[0]
+    );
+    let anthropic_requests = anthropic_server.request_bodies().await;
+    assert!(
+        anthropic_requests[0].starts_with("POST /v1/messages"),
+        "anthropic used the messages path: {}",
+        anthropic_requests[0]
+    );
+    assert!(
+        anthropic_requests[0].contains("x-api-key: test-key"),
+        "anthropic sent its key header"
+    );
+
+    // The log names the kind, never the key.
+    let deepseek_lines = read_lines(Path::new(&deepseek.session_path));
+    assert_eq!(
+        selected_model(&deepseek_lines),
+        ("deepseek".to_string(), "test-model".to_string())
+    );
+    let anthropic_lines = read_lines(Path::new(&anthropic.session_path));
+    assert_eq!(
+        selected_model(&anthropic_lines),
+        ("anthropic".to_string(), "test-model".to_string())
+    );
+    for line in deepseek_lines.iter().chain(anthropic_lines.iter()) {
+        assert!(!line.contains("test-key"), "the key never reaches the log");
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_provider_kind_is_refused_with_the_known_kinds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = FakeServer::start(HELLO_BODY).await;
+    let mut config = config(dir.path(), &server.base_url);
+    config.provider = "mystery".to_string();
+
+    let error = run_turn(&config, "hello", None)
+        .await
+        .expect_err("unknown kind");
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("mystery"),
+        "the bad kind is named: {rendered}"
+    );
+    assert!(
+        rendered.contains("known kinds"),
+        "the known kinds are listed: {rendered}"
+    );
+    assert!(
+        rendered.contains("deepseek"),
+        "deepseek is known: {rendered}"
+    );
+    assert!(
+        rendered.contains("anthropic"),
+        "anthropic is known: {rendered}"
+    );
+    assert!(matches!(error, HeadlessError::Provider(_)));
+    assert!(server.request_bodies().await.is_empty(), "nothing is sent");
+    assert!(!dir.path().join("sessions").exists(), "nothing is written");
 }

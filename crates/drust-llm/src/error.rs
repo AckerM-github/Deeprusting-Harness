@@ -26,4 +26,12 @@ pub enum LlmError {
     /// The consumer dropped the event receiver, so streaming stopped.
     #[error("model stream cancelled")]
     Cancelled,
+    /// No provider is registered under the requested spec kind.
+    #[error("unknown provider kind {kind:?}: known kinds are {}", known.join(", "))]
+    UnknownProvider {
+        /// The requested kind, exactly as it appeared in the spec.
+        kind: String,
+        /// Every kind that is registered, sorted.
+        known: Vec<String>,
+    },
 }

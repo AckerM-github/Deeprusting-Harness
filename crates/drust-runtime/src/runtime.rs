@@ -13,8 +13,8 @@ use drust_tools::Registry;
 
 use crate::config::{RuntimeConfig, RuntimeError};
 use crate::plugin::{
-    LlmService, PolicyPlugin, PolicyService, PromptPlugin, PromptService, ProviderPlugin,
-    ToolsPlugin, ToolsService,
+    default_provider_registry, LlmService, PolicyPlugin, PolicyService, PromptPlugin,
+    PromptService, ProviderPlugin, ToolsPlugin, ToolsService,
 };
 
 /// 装配好的运行时：headless 直接把它铺到 [`drust_agent::AgentLoop`] 上。
@@ -112,10 +112,7 @@ impl Runtime {
 /// 能力准备（preset、MCP、subagent、沙箱、提示词）都在插件工厂里完成，这里
 /// 只有「挂载」与「读服务」两步，没有任何手写分支。
 pub async fn assemble(config: &RuntimeConfig) -> Result<Runtime, RuntimeError> {
-    let provider = config
-        .provider
-        .clone()
-        .ok_or(RuntimeError::MissingProvider)?;
+    let provider = resolve_provider(config)?;
     let tools = ToolsPlugin::build(config, &provider).await?;
     let policy = PolicyPlugin::build(config)?;
     let prompt = PromptPlugin::build(config);
@@ -126,4 +123,21 @@ pub async fn assemble(config: &RuntimeConfig) -> Result<Runtime, RuntimeError> {
         .mount(Mounted::bare(prompt))
         .build()?;
     Runtime::from_kernel(&kernel)
+}
+
+/// 取 provider：已构造好的实例优先，否则按 spec 用内置注册表构造。
+///
+/// 两条路径都没有时报 [RuntimeError::MissingProvider]；未知 kind 会以
+/// [RuntimeError::Provider] 透出注册表的已知列表，调用方不需要自己维护。
+fn resolve_provider(config: &RuntimeConfig) -> Result<Arc<dyn LlmProvider>, RuntimeError> {
+    if let Some(provider) = config.provider.clone() {
+        return Ok(provider);
+    }
+    let spec = config
+        .provider_spec
+        .as_ref()
+        .ok_or(RuntimeError::MissingProvider)?;
+    default_provider_registry()
+        .build(spec)
+        .map_err(RuntimeError::Provider)
 }

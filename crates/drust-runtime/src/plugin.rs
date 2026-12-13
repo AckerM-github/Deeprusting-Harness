@@ -11,7 +11,9 @@ use drust_agent::{
 };
 use drust_core::SessionId;
 use drust_kernel::{Ctx, Plugin};
-use drust_llm::LlmProvider;
+use drust_llm::{LlmProvider, ProviderRegistry, ProviderSpec};
+use drust_llm_anthropic::AnthropicFactory;
+use drust_llm_deepseek::DeepSeekFactory;
 use drust_sandbox::{Sandbox, SandboxMode};
 use drust_team::{ParentInfo, SubagentHost, TeamRuntime};
 use drust_tools::Registry;
@@ -79,6 +81,25 @@ impl ProviderPlugin {
     pub fn new(provider: Arc<dyn LlmProvider>) -> Self {
         Self { provider }
     }
+
+    /// 从声明式 spec 构造：选哪种 wire 由注册表决定，插件本身只持有结果。
+    pub fn from_spec(
+        spec: &ProviderSpec,
+        registry: &ProviderRegistry,
+    ) -> Result<Self, RuntimeError> {
+        let provider = registry.build(spec).map_err(RuntimeError::Provider)?;
+        Ok(Self::new(provider))
+    }
+}
+
+/// 内置 provider 注册表：deepseek 与 anthropic。
+///
+/// headless、cli 与 desktop 共用这张表，所以切换 provider 只改配置；新增一种
+/// provider 也只需要在这里注册，未知 kind 的报错会自动带上完整的已知列表。
+pub fn default_provider_registry() -> ProviderRegistry {
+    ProviderRegistry::new()
+        .with(Arc::new(AnthropicFactory::new()))
+        .with(Arc::new(DeepSeekFactory::new()))
 }
 
 impl Plugin for ProviderPlugin {

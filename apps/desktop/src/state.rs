@@ -199,6 +199,10 @@ fn build_config(
 ) -> Result<HeadlessConfig, String> {
     Ok(HeadlessConfig {
         data_dir: data_dir.to_path_buf(),
+        // The window has no provider picker yet; the env var is the escape
+        // hatch, and the default keeps the deepseek wire that always worked.
+        provider: crate::settings::env_value("DRUST_PROVIDER")
+            .unwrap_or_else(|| "deepseek".to_string()),
         model: settings
             .model
             .clone()

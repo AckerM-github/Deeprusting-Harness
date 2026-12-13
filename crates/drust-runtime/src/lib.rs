@@ -24,12 +24,14 @@ mod runtime;
 mod tz;
 
 pub use config::{ApprovalMode, RuntimeConfig, RuntimeError, APPROVAL_TIMEOUT};
+// provider 的声明式选择与注册表；embedder 直接构造 spec 交给 runtime。
+pub use drust_llm::{ProviderRegistry, ProviderSpec};
 /// 子会话 hooks 工厂的类型别名，供 embedder 构造 `RuntimeConfig` 时使用。
 pub use drust_team::HooksFactory;
 pub use plugin::{
-    LlmService, PolicyPlugin, PolicyService, PromptPlugin, PromptService, ProviderPlugin,
-    ToolsPlugin, ToolsService, POLICY_PLUGIN_ID, PROMPT_PLUGIN_ID, PROVIDER_PLUGIN_ID,
-    TOOLS_PLUGIN_ID,
+    default_provider_registry, LlmService, PolicyPlugin, PolicyService, PromptPlugin,
+    PromptService, ProviderPlugin, ToolsPlugin, ToolsService, POLICY_PLUGIN_ID, PROMPT_PLUGIN_ID,
+    PROVIDER_PLUGIN_ID, TOOLS_PLUGIN_ID,
 };
 pub use prompt::DEFAULT_PERSONA;
 pub use runtime::{assemble, Runtime};

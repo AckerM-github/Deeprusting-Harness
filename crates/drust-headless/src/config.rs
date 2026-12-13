@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use drust_agent::{Approver, BudgetLimits, CompactionPolicy, DenyAll};
+use drust_llm::ProviderSpec;
 use drust_sandbox::SandboxMode;
 
 use crate::error::{HeadlessError, Result};
@@ -43,9 +44,15 @@ pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 pub struct HeadlessConfig {
     /// Root data directory.
     pub data_dir: PathBuf,
+    /// Provider registry kind, such as deepseek or anthropic.
+    ///
+    /// This is the only field that selects a wire format; everything else in
+    /// the configuration is provider-neutral. See
+    /// drust_runtime::default_provider_registry for the registered kinds.
+    pub provider: String,
     /// Model id sent to the provider.
     pub model: String,
-    /// OpenAI-compatible base URL.
+    /// Endpoint override; each provider kind has its own default.
     pub base_url: Option<String>,
     /// Bearer token.
     pub api_key: Option<String>,
@@ -99,6 +106,7 @@ impl std::fmt::Debug for HeadlessConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HeadlessConfig")
             .field("data_dir", &self.data_dir)
+            .field("provider", &self.provider)
             .field("model", &self.model)
             .field("base_url", &self.base_url)
             .field("system", &self.system)
@@ -128,6 +136,7 @@ impl HeadlessConfig {
     pub fn from_env() -> Result<Self> {
         Ok(Self {
             data_dir: crate::paths::data_dir()?,
+            provider: std::env::var("DRUST_PROVIDER").unwrap_or_else(|_| "deepseek".to_string()),
             model: std::env::var("DRUST_MODEL").unwrap_or_else(|_| "deepseek-chat".to_string()),
             base_url: std::env::var("DRUST_BASE_URL").ok(),
             api_key: std::env::var("DRUST_API_KEY").ok(),
@@ -161,19 +170,26 @@ impl HeadlessConfig {
         self.sessions_dir().join(format!("{id}.jsonl"))
     }
 
-    /// Build the provider. A local server usually has no key, so an empty key
-    /// becomes a placeholder only when a base URL was given explicitly.
-    pub fn provider(&self) -> Result<drust_llm_openai::OpenAiProvider> {
-        let mut config =
-            drust_llm_openai::OpenAiConfig::deepseek(self.api_key.clone().unwrap_or_default());
+    /// Build the declarative provider selection for this configuration.
+    ///
+    /// The kind comes from --provider / DRUST_PROVIDER; the registry decides
+    /// which wire format that means. A local server usually has no key, so an
+    /// empty key becomes a placeholder only when a base URL was given
+    /// explicitly. Whether the kind is actually known is checked by check().
+    pub fn provider(&self) -> ProviderSpec {
+        let mut spec = ProviderSpec::new(self.provider.trim(), self.model.clone());
         if let Some(url) = &self.base_url {
-            config.base_url = url.clone();
-            if config.api_key.is_empty() {
-                config.api_key = "not-needed".to_string();
-            }
+            spec = spec.with_base_url(url.clone());
+            let key = self.api_key.clone().unwrap_or_default();
+            spec = spec.with_api_key(if key.is_empty() {
+                "not-needed".to_string()
+            } else {
+                key
+            });
+        } else if let Some(key) = self.api_key.clone() {
+            spec = spec.with_api_key(key);
         }
-        config.model = self.model.clone();
-        Ok(drust_llm_openai::OpenAiProvider::new(config)?)
+        spec
     }
 
     /// The model used when the caller did not pick one.
@@ -214,14 +230,15 @@ impl HeadlessConfig {
     /// 全部由 drust-runtime 的插件决定，headless 不再重复这些决策。
     pub fn runtime_config(
         &self,
-        provider: Arc<dyn drust_llm::LlmProvider>,
+        provider: ProviderSpec,
         session_id: &str,
     ) -> drust_runtime::RuntimeConfig {
         // 子会话各建一份遥测 hooks：同一账本、按父会话归因，计价表与父会话一致。
         let data_dir = self.data_dir.clone();
         let mode = self.mode;
         let parent = session_id.to_string();
-        let provider_name = drust_llm::LlmProvider::name(provider.as_ref()).to_string();
+        // provider 名字与注册表 kind 一致，所以遥测里的 provider 就是 --provider 的值。
+        let provider_name = provider.kind.clone();
         let model = self.model.clone();
         let price = self.price_table();
         let subagent_hooks: drust_runtime::HooksFactory =
@@ -264,7 +281,8 @@ impl HeadlessConfig {
             prune: drust_agent::PrunePolicy::default(),
             auto_title: self.auto_title.then(drust_agent::TitlePolicy::default),
             turn_context: None,
-            provider: Some(provider),
+            provider: None,
+            provider_spec: Some(provider),
             session_id: Some(session_id.to_string()),
         }
     }
@@ -296,12 +314,19 @@ impl HeadlessConfig {
     }
 
     /// Reject a configuration with no reachable provider settings.
+    ///
+    /// The kind is validated against the built-in registry here, before any
+    /// session file is created, so a typo like --provider openai fails fast
+    /// with the list of known kinds instead of after a partial turn.
     pub fn check(&self) -> Result<()> {
         if self.base_url.is_none() && self.api_key.as_deref().unwrap_or("").is_empty() {
             return Err(HeadlessError::Provider(drust_llm::LlmError::Protocol(
                 "missing API key: set DRUST_API_KEY or DRUST_BASE_URL".to_string(),
             )));
         }
+        drust_runtime::default_provider_registry()
+            .validate(&self.provider())
+            .map_err(HeadlessError::Provider)?;
         Ok(())
     }
 }

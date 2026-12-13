@@ -1,0 +1,169 @@
+//! HTTP transport for the Anthropic Messages API.
+
+use async_trait::async_trait;
+use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest};
+use futures::StreamExt;
+use tokio::sync::mpsc;
+
+use crate::config::{AnthropicConfig, ANTHROPIC_VERSION};
+use crate::sse::SseState;
+use crate::wire::build_body;
+
+/// Maximum number of characters of an error body echoed back to the caller.
+const MAX_ERROR_BODY_CHARS: usize = 2000;
+
+/// Streaming provider for the Anthropic Messages API.
+#[derive(Debug, Clone)]
+pub struct AnthropicProvider {
+    client: reqwest::Client,
+    config: AnthropicConfig,
+}
+
+impl AnthropicProvider {
+    /// Build a provider from explicit settings.
+    ///
+    /// Fails when the API key or base URL is empty, or when the HTTP client
+    /// cannot be constructed.
+    pub fn new(config: AnthropicConfig) -> Result<Self, LlmError> {
+        let api_key = config.api_key.trim().to_string();
+        if api_key.is_empty() {
+            return Err(LlmError::Protocol("missing API key".to_string()));
+        }
+        let base_url = normalize_base_url(&config.base_url)?;
+        let client = reqwest::Client::builder()
+            .build()
+            .map_err(|err| LlmError::Transport(format!("failed to build HTTP client: {err}")))?;
+        Ok(Self {
+            client,
+            config: AnthropicConfig {
+                base_url,
+                api_key,
+                model: config.model,
+            },
+        })
+    }
+
+    /// The full Messages API URL.
+    fn messages_url(&self) -> String {
+        format!("{}/v1/messages", self.config.base_url)
+    }
+}
+
+/// Trim the origin and tolerate a caller that already included /v1.
+fn normalize_base_url(base_url: &str) -> Result<String, LlmError> {
+    let base_url = base_url.trim().trim_end_matches('/');
+    let base_url = base_url.strip_suffix("/v1").unwrap_or(base_url);
+    let base_url = base_url.trim_end_matches('/');
+    if base_url.is_empty() {
+        return Err(LlmError::Protocol("missing base URL".to_string()));
+    }
+    Ok(base_url.to_string())
+}
+
+#[async_trait]
+impl LlmProvider for AnthropicProvider {
+    fn name(&self) -> &str {
+        "anthropic"
+    }
+
+    async fn stream(
+        &self,
+        mut request: ModelRequest,
+        tx: mpsc::Sender<LlmEvent>,
+    ) -> Result<ModelReply, LlmError> {
+        if request.model.trim().is_empty() {
+            request.model = self.config.model.clone();
+        }
+
+        let url = self.messages_url();
+        let body = build_body(&request);
+        let payload = serde_json::to_vec(&body)
+            .map_err(|err| LlmError::Decode(format!("failed to encode request body: {err}")))?;
+        let response = self
+            .client
+            .post(&url)
+            .header("x-api-key", &self.config.api_key)
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(payload)
+            .send()
+            .await
+            .map_err(|err| LlmError::Transport(format!("request failed: {err}")))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let code = status.as_u16();
+            let body = response
+                .text()
+                .await
+                .map_err(|err| LlmError::Transport(format!("failed to read error body: {err}")))?;
+            return Err(LlmError::Status {
+                code,
+                body: truncate_error_body(&body),
+            });
+        }
+
+        let mut stream = response.bytes_stream();
+        let mut state = SseState::new();
+        let mut done_sent = false;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk
+                .map_err(|err| LlmError::Transport(format!("response stream error: {err}")))?;
+            for event in state.feed(&chunk) {
+                if matches!(event, LlmEvent::Done(_)) {
+                    done_sent = true;
+                }
+                send_event(&tx, event).await?;
+            }
+            if let Some(err) = state.take_error() {
+                return Err(err);
+            }
+        }
+
+        if !done_sent {
+            let finish_reason = state.finish_reason();
+            send_event(&tx, LlmEvent::Done(finish_reason)).await?;
+        }
+
+        Ok(state.into_reply())
+    }
+}
+
+/// Forward one event, translating a dropped receiver into LlmError::Cancelled.
+async fn send_event(tx: &mpsc::Sender<LlmEvent>, event: LlmEvent) -> Result<(), LlmError> {
+    tx.send(event).await.map_err(|_| LlmError::Cancelled)
+}
+
+/// Keep an error body short enough to sit in an error message.
+fn truncate_error_body(body: &str) -> String {
+    body.chars().take(MAX_ERROR_BODY_CHARS).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_base_url_is_normalized_and_v1_is_optional() {
+        assert_eq!(
+            normalize_base_url("https://api.anthropic.com/").expect("base"),
+            "https://api.anthropic.com"
+        );
+        assert_eq!(
+            normalize_base_url("https://api.anthropic.com/v1").expect("base"),
+            "https://api.anthropic.com"
+        );
+        assert!(normalize_base_url("  ").is_err());
+    }
+
+    #[test]
+    fn a_missing_key_is_rejected() {
+        let error = AnthropicProvider::new(AnthropicConfig {
+            base_url: "https://api.anthropic.com".to_string(),
+            api_key: String::new(),
+            model: "claude-test".to_string(),
+        })
+        .expect_err("missing key");
+        assert!(error.to_string().contains("missing API key"));
+    }
+}
