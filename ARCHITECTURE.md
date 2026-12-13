@@ -661,7 +661,7 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
 | M1 完成 | 续跑 ✅、trace/usage ✅、compaction ✅、自动标题 ✅、审批策略 ✅、用量汇总 ✅、会话搜索 ✅、MCP ✅、子代理 ✅、bundle 装配 ✅ | 长会话自动压缩；traces 只存 hash/计数；崩溃后 `drust run --resume` 续跑；`drust usage` / `drust search` 可查 |
 | M2 完成 | Tauri 桌面 + 复用 dsh-ui-reference 组件 | 桌面端能流式显示、能取消（文本流也即时停）、能回放、能改名/删除/搜索会话、能看累计用量、能审批、能看任务面板 |
 | M3 完成 | 架构对齐（投影注册表 ✅、执行器 seam ✅、离线评测 ✅、提示词装配 ✅、生命周期 ✅、task.* 事件链 ✅、skill/memory/jobs 工具 ✅、团队并行 ✅、稳定系统提示 ✅、工具结果剪枝 ✅、提问事件 ✅、edit_file ✅）、Windows 沙箱 ✅ | `drust eval` 可离线回放；沙箱拒绝时工具 fail-closed |
-| M4 完成 | DSH 对齐 B1–B10：多 provider、插件化收尾（预设唯一接线）、插件契约、工具调用 veto、MCP 管理面、子代理进度、fork、web_fetch、工作区 diff、计划任务 | `cargo tree -p drust-headless` 只剩 core/agent/runtime；删 preset 行可降级运行；665 测试全绿；打包 exe 十场景 CDP e2e 通过 |
+| M4 完成 | DSH 对齐 B1–B10：多 provider、插件化收尾（预设唯一接线）、插件契约、工具调用 veto、MCP 管理面、子代理进度、fork、web_fetch、工作区 diff、计划任务 | `cargo tree -p drust-headless` 只剩 core/agent/runtime；删 preset 行可降级运行；全部测试与桌面测试全绿；打包 exe 十场景 CDP e2e 通过 |
 
 ## 7. 数据目录
 
