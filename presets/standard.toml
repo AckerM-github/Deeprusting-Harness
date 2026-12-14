@@ -194,4 +194,6 @@ critical = true
 id = "runtime-mcp"
 plugin = "runtime-mcp"
 kind = "runtime"
-critical = true
+# MCP 是可选能力：这一行拥有 McpHost 连接、McpService 与 MCP 工具注册，删掉它
+# 就没有 MCP 服务与 MCP 工具，主循环与团队能力照常运行（B17 的下轮生效语义不变）。
+critical = false

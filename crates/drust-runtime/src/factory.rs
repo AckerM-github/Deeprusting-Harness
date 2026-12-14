@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use crate::config::{ApprovalMode, RuntimeConfig, RuntimeError, SandboxBackend};
 use crate::goal::{GoalPlugin, GoalRowConfig, GOAL_PLUGIN_ID};
-use crate::mcp::{McpPlugin, McpRuntime, McpService};
+use crate::mcp::McpPlugin;
 use crate::plugin::{
     AgentPlugin, ApprovalPlugin, ApprovalService, AskerPlugin, AskerService, AutoTitlePlugin,
     AutoTitleService, CompactionPlugin, CompactionService, ProjectionPlugin, PromptPlugin,
@@ -172,10 +172,17 @@ where
     })
 }
 
-/// tools 行的可选配置。
+/// tools 行目前没有行配置：MCP 的连接开关已随所有权移到 runtime-mcp 行。
+/// 保留空结构体做 `deny_unknown_fields` 校验，旧配置里的 `mcp` 键会被明确拒绝，
+/// 而不是悄悄失效。
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct ToolsRowConfig {
+struct ToolsRowConfig {}
+
+/// MCP 行的可选配置：`mcp = false` 在本行覆盖 [RuntimeConfig::mcp]。
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct McpRowConfig {
     mcp: Option<bool>,
 }
 
@@ -415,14 +422,13 @@ impl RuntimeFactory for ToolsFactory {
         TOOLS_PLUGIN_ID
     }
 
-    async fn build(&self, env: &BuildEnv, config: &Value) -> Result<Box<dyn Plugin>, RuntimeError> {
-        let row: ToolsRowConfig = row_config(TOOLS_PLUGIN_ID, config)?;
-        let mut config = env.config.clone();
-        if let Some(mcp) = row.mcp {
-            config.mcp = mcp;
-        }
-        let tools = ToolsPlugin::build(&config).await?;
-        Ok(Box::new(tools))
+    async fn build(
+        &self,
+        _env: &BuildEnv,
+        config: &Value,
+    ) -> Result<Box<dyn Plugin>, RuntimeError> {
+        let _: ToolsRowConfig = row_config(TOOLS_PLUGIN_ID, config)?;
+        Ok(Box::new(ToolsPlugin))
     }
 }
 
@@ -665,16 +671,15 @@ impl RuntimeFactory for McpFactory {
         MCP_PLUGIN_ID
     }
 
-    async fn build(
-        &self,
-        _env: &BuildEnv,
-        _config: &Value,
-    ) -> Result<Box<dyn Plugin>, RuntimeError> {
-        // 真正的 host 由 runtime-tools 行连接并 provide；本行只是兜底：
-        // 单独挂 runtime-mcp 时也能拿到一个 server_count=0 的空服务，
-        // 而 apply 不会覆盖已有的 McpService。
-        let empty = McpService(Arc::new(McpRuntime::empty()));
-        Ok(Box::new(McpPlugin::build(empty)))
+    async fn build(&self, env: &BuildEnv, config: &Value) -> Result<Box<dyn Plugin>, RuntimeError> {
+        // MCP 的连接、工具收集、工具注册与服务提供都归本行：不再有“tools 行
+        // 连好、mcp 行只挂空服务兜底”的第二条路径。
+        let row: McpRowConfig = row_config(MCP_PLUGIN_ID, config)?;
+        let mut config = env.config.clone();
+        if let Some(mcp) = row.mcp {
+            config.mcp = mcp;
+        }
+        Ok(Box::new(McpPlugin::build(&config).await?))
     }
 }
 

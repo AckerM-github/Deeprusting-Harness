@@ -1,4 +1,4 @@
-//! MCP host：连接 server、暴露状态、手动重启，并把工具注册进 registry。
+//! MCP 宿主插件：连接 server、暴露状态、手动重启，并把工具注册进共享工具宿主。
 //!
 //! 连接必须在调用方最终的 tokio 运行时上完成：`StdioTransport` 连接后没有
 //! 后台任务，所有往返读写都在工具调用时 inline `await`，若在临时运行时里
@@ -6,16 +6,21 @@
 //!
 //! 生命周期边界：工具表是每轮装配的一次性快照，所以 `mcp.toml` 的改动与
 //! [`McpRuntime::restart`] 都在**下一轮**生效；in-turn 动态增删明确不做。
+//!
+//! 归属：`runtime-mcp` 行是唯一连接 MCP、提供 [`McpService`] 并往 [ToolHost]
+//! 注册 MCP 工具的地方；`runtime-tools` 只收口共享工具表。删掉该行就没有 MCP
+//! 能力（服务与工具都不存在），不会退化成空实现。
 
 use std::sync::Arc;
 
 use drust_kernel::{Ctx, Plugin};
 use drust_mcp::{McpHost, McpServerStatus, McpSettings, StateChange};
+use drust_presets::{ToolHost, HOST_PLUGIN_ID};
 use drust_tools::Registry;
 use serde_json::Value;
 
 use crate::config::{RuntimeConfig, RuntimeError};
-use crate::plugin::MCP_PLUGIN_ID;
+use crate::plugin::{apply_error, MCP_PLUGIN_ID};
 
 /// MCP 宿主：一个进程里只建一次，状态与重连对调用方可见。
 pub struct McpRuntime {
@@ -62,8 +67,8 @@ impl McpRuntime {
         })
     }
 
-    /// 不连接任何 server 的空 runtime；装配层拿不到配置时用它兜底。
-    pub fn empty() -> Self {
+    /// 不连接任何 server 的空 runtime；`mcp.toml` 不存在或 MCP 被关闭时使用。
+    fn empty() -> Self {
         Self {
             host: None,
             settings: McpSettings::default(),
@@ -136,15 +141,33 @@ pub struct McpService(
     pub Arc<McpRuntime>,
 );
 
-/// MCP 插件：把宿主放进 kernel 服务表。
+/// MCP 插件：拥有连好的宿主，把工具注册进共享 [ToolHost]，并提供 [McpService]。
+///
+/// 连接与工具收集在构造阶段完成（`build` 是 async 的），`apply` 只做同步的
+/// 注册与 provide；工具表是本次装配的快照，下一轮重新装配才看到 `mcp.toml`
+/// 的改动或重启结果（B17）。
 pub struct McpPlugin {
     service: McpService,
+    /// 构造期从就绪 server 收集到的 MCP 工具；apply 时注册进共享工具宿主。
+    tools: Registry,
 }
 
 impl McpPlugin {
-    /// 用已经连接好的宿主构建插件。
-    pub fn build(mcp: McpService) -> Self {
-        Self { service: mcp }
+    /// 按配置连接所有 MCP server 并收集就绪 server 的工具。
+    ///
+    /// `config.mcp = false` 或没有 `mcp.toml` 时得到空宿主（0 个 server）；
+    /// `startup = warn|fail` 与 stderr 截断由 [`McpRuntime::start`] 背后的
+    /// [McpHost] 负责。就绪 server 的工具在这里收集成快照，装配期间不再变化。
+    ///
+    /// # Errors
+    ///
+    /// `mcp.toml` 读不出来或解析失败时返回 [RuntimeError::Mcp]；连接失败的
+    /// server 按 B17 留在 host 状态里，不让整个装配失败。
+    pub async fn build(config: &RuntimeConfig) -> Result<Self, RuntimeError> {
+        let service = McpService(Arc::new(McpRuntime::start(config).await?));
+        let mut tools = Registry::new();
+        service.0.register_tools(&mut tools).await?;
+        Ok(Self { service, tools })
     }
 }
 
@@ -153,12 +176,96 @@ impl Plugin for McpPlugin {
         MCP_PLUGIN_ID
     }
 
+    fn requires(&self) -> &'static [&'static str] {
+        // 工具注册进共享宿主；宿主由 preset-host 插件提供。
+        &[HOST_PLUGIN_ID]
+    }
+
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
-        // `runtime-tools` 先 apply 并 provide 真正连好的 McpService；本行自带的
-        // 空宿主只是兜底（单独挂 runtime-mcp 行时），绝不能覆盖已有服务。
-        if !ctx.has::<McpService>() {
-            ctx.provide(self.service.clone());
+        let host = ctx.require::<ToolHost>()?;
+        // 先查冲突再注册：apply 中途失败时不在共享工具表里留下半套 MCP 工具。
+        {
+            let registry = host.registry();
+            for name in self.tools.names() {
+                if registry.get(name).is_some() {
+                    return Err(apply_error(
+                        MCP_PLUGIN_ID,
+                        format!("tool `{name}` is already registered"),
+                    ));
+                }
+            }
         }
+        for name in self.tools.names() {
+            if let Some(tool) = self.tools.get(name) {
+                host.registry()
+                    .register(tool)
+                    .map_err(|source| apply_error(MCP_PLUGIN_ID, source))?;
+            }
+        }
+        ctx.provide(self.service.clone());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! 插件把 MCP 工具注册进共享宿主并提供 McpService 的单元测试。
+
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use drust_kernel::{Kernel, Mounted};
+    use drust_presets::{HostPlugin, ToolHost};
+    use drust_tools::{Tool, ToolContext, ToolError, ToolOutcome};
+    use serde_json::{json, Value};
+
+    use super::*;
+
+    struct StubTool;
+
+    #[async_trait]
+    impl Tool for StubTool {
+        fn name(&self) -> &str {
+            "mcp__stub__echo"
+        }
+
+        fn description(&self) -> &str {
+            "a fake MCP tool"
+        }
+
+        fn schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        async fn call(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolOutcome, ToolError> {
+            Ok(ToolOutcome::ok("ok"))
+        }
+    }
+
+    /// apply 把收集到的 MCP 工具注册进共享 ToolHost，并 provide McpService。
+    #[tokio::test]
+    async fn mcp_plugin_registers_tools_into_the_shared_host_and_provides_the_service() {
+        let mut tools = Registry::new();
+        tools.register(Arc::new(StubTool)).expect("register stub");
+        let plugin = McpPlugin {
+            service: McpService(Arc::new(McpRuntime::empty())),
+            tools,
+        };
+
+        let kernel = Kernel::builder()
+            .mount(Mounted::bare(HostPlugin))
+            .mount(Mounted::bare(plugin))
+            .build()
+            .expect("kernel builds");
+
+        assert!(
+            kernel.get::<McpService>().is_some(),
+            "runtime-mcp provides the McpService"
+        );
+        let host = kernel.get::<ToolHost>().expect("shared tool host");
+        assert!(
+            host.registry().names().contains(&"mcp__stub__echo"),
+            "the MCP tool must reach the shared tool host"
+        );
     }
 }

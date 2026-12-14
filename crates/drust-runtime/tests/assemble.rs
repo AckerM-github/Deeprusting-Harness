@@ -15,6 +15,7 @@ use drust_runtime::{
     SANDBOX_PLUGIN_ID, TOOLS_PLUGIN_ID,
 };
 use drust_sandbox::SandboxMode;
+use drust_session::EventKind;
 
 /// 不需要真实网络的假 provider：任何请求都直接失败。
 struct FakeProvider;
@@ -181,7 +182,7 @@ async fn the_kernel_applies_plugins_in_dependency_order() {
     let dir = tempfile::tempdir().unwrap();
     let config = base_config(dir.path());
     let provider = config.provider.clone().unwrap();
-    let tools = ToolsPlugin::build(&config).await.unwrap();
+    let tools = ToolsPlugin;
     let prompt = PromptPlugin::build(&config);
     let approval = ApprovalPlugin::new(ApprovalService {
         policy: config.approval_policy(),
@@ -227,7 +228,7 @@ async fn dispose_clears_every_runtime_service() {
     let dir = tempfile::tempdir().unwrap();
     let config = base_config(dir.path());
     let provider = config.provider.clone().unwrap();
-    let tools = ToolsPlugin::build(&config).await.unwrap();
+    let tools = ToolsPlugin;
     let prompt = PromptPlugin::build(&config);
     let approval = ApprovalPlugin::new(ApprovalService {
         policy: config.approval_policy(),
@@ -424,5 +425,53 @@ async fn an_mcp_server_that_cannot_start_is_visible_but_does_not_fail_assembly()
         !matches!(status[0].state, drust_mcp::ServerState::Ready),
         "a missing binary must not be ready: {:?}",
         status[0].state
+    );
+}
+
+// MCP host 归 runtime-mcp 插件所有：启动期的状态转换由装配层写进会话日志。
+#[tokio::test]
+async fn mcp_state_transitions_are_written_to_the_session_log() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("mcp.toml"),
+        "startup = \"warn\"\n[[servers]]\nname = \"broken\"\ncommand = \"drust-no-such-binary-8f3a\"\n",
+    )
+    .unwrap();
+    let mut runtime = assemble(&base_config(dir.path())).await.unwrap();
+    let mcp = runtime.mcp_host().expect("runtime-mcp provides McpService");
+    assert_eq!(mcp.0.server_count(), 1);
+
+    let writer = runtime.take_session_writer().expect("session writer");
+    let session_id = writer.session_id().clone();
+    drop(writer);
+    let loaded = runtime
+        .session
+        .read(dir.path(), &session_id)
+        .expect("session readable");
+    let states: Vec<&str> = loaded
+        .events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::McpServer(data) => Some(data.state.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(states.contains(&"starting"), "states: {states:?}");
+    assert!(states.contains(&"failed"), "states: {states:?}");
+    let failed = loaded
+        .events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::McpServer(data) if data.state == "failed" => Some(data),
+            _ => None,
+        })
+        .expect("failed transition is logged");
+    assert_eq!(failed.server, "broken");
+    assert!(
+        failed
+            .detail
+            .as_deref()
+            .is_some_and(|detail| !detail.is_empty()),
+        "the failure reason is part of the mcp.server event"
     );
 }

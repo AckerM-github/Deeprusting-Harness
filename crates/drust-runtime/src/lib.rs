@@ -6,7 +6,8 @@
 //!
 //! - runtime-provider：提供 LlmService（provider 由候选注册表按 kind 构建，或由
 //!   宿主直接注入）；
-//! - runtime-tools：提供 ToolsService（preset / 内置 / MCP / subagent 工具）；
+//! - runtime-tools：提供 ToolsService（收口共享工具表；基础工具、MCP 工具与
+//!   委派工具分别由工具行、runtime-mcp、runtime-team 注册进同一张表）；
 //! - runtime-approval：提供 ApprovalService（审批策略）；
 //! - runtime-sandbox：提供 SandboxService（按后端与模式构造的沙箱）；
 //! - runtime-asker：提供 AskerService（可缺省，缺失时无人可问）；
@@ -21,7 +22,8 @@
 //! - runtime-agent：提供 AgentService（装配好的 AgentLoop，依赖上面四项能力）；
 //! - runtime-team：提供 TeamService 并注册 subagent/team 委派工具（可缺省）；
 //! - runtime-projection：提供 ProjectionService（结构化会话视图）；
-//! - runtime-mcp：提供 McpService（MCP 宿主；真正的连接在 runtime-tools 行）。
+//! - runtime-mcp：拥有 McpHost 连接与 McpService，并把 MCP 工具注册进共享
+//!   工具宿主（可缺省；删行即没有 MCP 能力，无空服务兜底）。
 //!
 //! 会话服务是必需能力，遥测与 MCP 是可选的：删掉 runtime-telemetry 行仍能跑，
 //! 删掉 runtime-session 行装配会报缺服务。

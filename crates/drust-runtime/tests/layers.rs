@@ -14,8 +14,8 @@ use drust_kernel::{Bundle, BundleError, KernelError};
 use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest, ToolCall, Usage};
 use drust_runtime::{
     Runtime, RuntimeConfig, RuntimeError, AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID,
-    AUTO_TITLE_PLUGIN_ID, COMPACTION_PLUGIN_ID, GOAL_PLUGIN_ID, PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID,
-    SESSION_PLUGIN_ID, TEAM_PLUGIN_ID, TELEMETRY_PLUGIN_ID,
+    AUTO_TITLE_PLUGIN_ID, COMPACTION_PLUGIN_ID, GOAL_PLUGIN_ID, MCP_PLUGIN_ID, PRUNE_PLUGIN_ID,
+    PTC_PLUGIN_ID, SANDBOX_PLUGIN_ID, SESSION_PLUGIN_ID, TEAM_PLUGIN_ID, TELEMETRY_PLUGIN_ID,
 };
 use drust_session::{FinishReason, RunStatus, TurnReason};
 
@@ -537,6 +537,154 @@ async fn removing_the_team_row_removes_delegation_tools() {
         assert!(!names.contains(&tool), "{tool} must be gone");
     }
     assert!(names.contains(&"read_file"));
+}
+
+/// 删掉 runtime-mcp 行：没有 McpService（也没有空实现兜底）、不读 mcp.toml，
+/// 主循环与团队能力照常；MCP 的缺失作为可选依赖显式记进装配报告。
+#[tokio::test]
+async fn removing_the_mcp_row_removes_the_service_and_keeps_the_rest_running() {
+    let dir = tempfile::tempdir().unwrap();
+    // 如果 MCP 仍归 runtime-tools 所有，这份损坏的 mcp.toml 会让装配失败；
+    // 删掉 MCP 行后装配必须根本不读它。
+    std::fs::write(dir.path().join("mcp.toml"), "[[servers]]\nname = 1\n").unwrap();
+    let bundle = without_row(standard_merged(dir.path()), MCP_PLUGIN_ID);
+    let mut config = scripted_config(dir.path());
+    config.subagents = true;
+    let mut runtime = Runtime::assemble_with(&config, &[bundle])
+        .await
+        .expect("without runtime-mcp still assembles");
+
+    assert!(runtime.mcp.is_none(), "no McpService when the row is gone");
+    assert!(
+        runtime.mcp_host().is_none(),
+        "there must be no empty McpService standing in for MCP"
+    );
+    assert!(runtime.team.is_some(), "team is independent of MCP");
+    assert!(runtime.tools.names().contains(&"read_file"));
+    let report = runtime.build_report();
+    assert!(
+        !report.applied.contains(&MCP_PLUGIN_ID),
+        "the MCP row did not apply: {:?}",
+        report.applied
+    );
+    let agent_missing = report
+        .missing_optional
+        .iter()
+        .find(|entry| entry.id == AGENT_PLUGIN_ID)
+        .expect("the agent reports its missing optional capabilities");
+    assert!(
+        agent_missing.missing.contains(&MCP_PLUGIN_ID),
+        "the missing MCP row must be reported explicitly: {}",
+        agent_missing.missing.join(", ")
+    );
+
+    let mut writer = runtime.take_session_writer().expect("session writer");
+    let result = runtime
+        .agent
+        .0
+        .clone()
+        .run(&mut writer, "hello")
+        .await
+        .expect("a turn must still run without MCP");
+    assert!(matches!(result.status, RunStatus::Completed));
+    assert_eq!(result.final_text, "ok");
+}
+
+/// standard.toml 里的 runtime-mcp 是非 critical 行：工厂缺失只跳过该行，
+/// 不会让整份预设装配失败，也不会留下假的 MCP 服务。
+#[tokio::test]
+async fn the_mcp_row_is_non_critical_when_its_factory_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bundle = standard_merged(dir.path());
+    let row = bundle
+        .plugins
+        .iter_mut()
+        .find(|row| row.id == MCP_PLUGIN_ID)
+        .expect("standard preset has a runtime-mcp row");
+    assert!(!row.critical, "MCP must stay an optional capability row");
+    row.plugin = "missing-mcp-factory".to_string();
+
+    let runtime = Runtime::assemble_with(&base_config(dir.path()), &[bundle])
+        .await
+        .expect("a non-critical MCP row with an unknown factory is skipped");
+    assert!(runtime.mcp_host().is_none());
+    assert!(!runtime.build_report().applied.contains(&MCP_PLUGIN_ID));
+    assert!(runtime.tools.names().contains(&"read_file"));
+}
+
+/// MCP 的连接开关随所有权移到 runtime-mcp 行：行配置 `mcp = false` 时不连接。
+#[tokio::test]
+async fn the_mcp_row_can_disable_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("mcp.toml"),
+        "startup = \"warn\"\n[[servers]]\nname = \"broken\"\ncommand = \"drust-no-such-binary-8f3a\"\n",
+    )
+    .unwrap();
+    let mut layers = standard_layers(dir.path());
+    layers.push(
+        Bundle::parse(
+            r#"
+[[plugins]]
+id = "runtime-mcp"
+plugin = "runtime-mcp"
+kind = "runtime"
+
+[plugins.config]
+mcp = false
+"#,
+        )
+        .expect("mcp override layer parses"),
+    );
+
+    let runtime = Runtime::assemble_with(&base_config(dir.path()), &layers)
+        .await
+        .expect("MCP can be disabled by its row");
+    let mcp = runtime
+        .mcp_host()
+        .expect("the row still installs the McpService");
+    assert_eq!(
+        mcp.0.server_count(),
+        0,
+        "mcp = false must not connect any server"
+    );
+    assert!(mcp.0.status().is_empty());
+}
+
+/// MCP 工具必须在 runtime-team、runtime-ptc 与 runtime-agent 取工具快照之前进入共享宿主。
+#[tokio::test]
+async fn the_mcp_row_applies_before_team_ptc_and_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = base_config(dir.path());
+    config.subagents = true;
+    let runtime = Runtime::build(&config).await.expect("standard runtime");
+    let applied = &runtime.build_report().applied;
+    let position = |id: &str| {
+        applied
+            .iter()
+            .position(|name| *name == id)
+            .unwrap_or_else(|| panic!("{id} was not applied: {applied:?}"))
+    };
+    assert!(
+        position(MCP_PLUGIN_ID) < position(TEAM_PLUGIN_ID),
+        "MCP tools must enter the tool host before the team snapshot: {applied:?}"
+    );
+    assert!(
+        position(MCP_PLUGIN_ID) < position(PTC_PLUGIN_ID),
+        "MCP tools must enter the tool host before the PTC executor snapshot: {applied:?}"
+    );
+    assert!(
+        position(MCP_PLUGIN_ID) < position(AGENT_PLUGIN_ID),
+        "MCP tools must enter the tool host before the agent snapshot: {applied:?}"
+    );
+    assert!(
+        position(PTC_PLUGIN_ID) < position(AGENT_PLUGIN_ID),
+        "the agent picks the PTC executor after it was built: {applied:?}"
+    );
+    assert!(
+        position(TEAM_PLUGIN_ID) < position(AGENT_PLUGIN_ID),
+        "the agent snapshots tools after the team registers delegation tools: {applied:?}"
+    );
 }
 
 /// 两个独立 runtime 各自拥有团队服务，不共享缓存。

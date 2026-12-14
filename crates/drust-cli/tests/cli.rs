@@ -444,6 +444,26 @@ fn mcp_status_reports_a_failed_server_without_failing_the_command() {
     assert!(body.contains("tools=0"), "{body}");
 }
 
+// 配置了但起不来的 server：restart 重新尝试后仍失败，先打出状态行再报错。
+#[test]
+fn mcp_restart_of_a_failing_server_reports_the_failure() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("mcp.toml"),
+        "startup = \"warn\"\n[[servers]]\nname = \"broken\"\ncommand = \"drust-no-such-binary-8f3a\"\n",
+    )
+    .expect("write mcp.toml");
+
+    let output = drust(&["mcp", "restart", "broken"], dir.path());
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stdout(&output).contains("broken"), "{}", stdout(&output));
+    assert!(
+        stderr(&output).contains("failed to restart"),
+        "{}",
+        stderr(&output)
+    );
+}
+
 // mcp.toml 里非法的 startup 取值被拒绝。
 #[test]
 fn mcp_status_rejects_an_unknown_startup_policy() {

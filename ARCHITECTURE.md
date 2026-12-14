@@ -279,20 +279,20 @@ headless 不再自己决定工具集、MCP、委派、沙箱、提示词，也�
 | 插件 | id | 依赖 | 提供 |
 |---|---|---|---|
 | ProviderPlugin | `runtime-provider` | — | `LlmService` |
-| ToolsPlugin | `runtime-tools` | provider + 工具宿主 | `ToolsService`（工具行 → MCP → 委派的最终收口） |
+| ToolsPlugin | `runtime-tools` | 工具宿主 | `ToolsService`（只收口共享工具表；工具行、MCP、委派分别注册） |
 | ApprovalPlugin | `runtime-approval` | — | `ApprovalService`（审批策略） |
 | SandboxPlugin | `runtime-sandbox` | — | `SandboxService`（后端可选：auto / path-guard / windows，fail-closed） |
 | AskerPlugin | `runtime-asker` | — | `AskerService`（可缺省：删行后无人可问） |
 | CompactionPlugin | `runtime-compaction` | — | `CompactionService`（可缺省：删行后关闭压缩） |
 | PrunePlugin | `runtime-prune` | — | `PruneService`（工具结果剪枝策略） |
 | AutoTitlePlugin | `runtime-auto-title` | — | `AutoTitleService`（可缺省：删行后关闭自动标题） |
-| TeamPlugin | `runtime-team` | provider/tools/approval/sandbox（可缺省） | `TeamService` + subagent/team 委派工具 |
+| TeamPlugin | `runtime-team` | provider/tools/approval/sandbox（可选 mcp） | `TeamService` + subagent/team 委派工具 |
 | PromptPlugin | `runtime-prompt` | — | `PromptService`（系统提示 + 每轮上下文） |
 | SessionPlugin | `runtime-session` | — | `SessionService`（会话打开、读取、折叠） |
 | TelemetryPlugin | `runtime-telemetry` | — | `TelemetryService`（遥测 + observer fanout） |
-| AgentPlugin | `runtime-agent` | provider/tools/prompt/approval/sandbox/prune（可选 telemetry/asker/compaction/auto-title） | `AgentService`（`Arc<dyn Agent>`） |
+| AgentPlugin | `runtime-agent` | provider/tools/prompt/approval/sandbox/prune（可选 telemetry/asker/compaction/auto-title/team/mcp） | `AgentService`（`Arc<dyn Agent>`） |
 | ProjectionPlugin | `runtime-projection` | — | `ProjectionService` |
-| McpPlugin | `runtime-mcp` | — | `McpService`（真正的连接在 tools 行） |
+| McpPlugin | `runtime-mcp` | 工具宿主（可缺省行） | `McpService` + MCP 工具注册进共享 `ToolHost` |
 
 `Runtime::build(&RuntimeConfig)` / `assemble(&RuntimeConfig)` 只做「provider 兜底 → 按行序调用工厂 →
 `Kernel` 排序 apply → 从服务表读回 `Runtime`」。装配顺序由 `requires()` 拓扑排序保证，写错顺序会被
@@ -549,10 +549,15 @@ MCP 不再是「启动时一次性握手」：`drust-mcp` 的 `McpHost` 为每�
 
 `mcp.toml` 顶层新增可选 `startup = "warn" | "fail"`：缺省 `warn`（连接失败的 server 记
 `Failed` 后跳过，装配继续），`fail` 让装配在第一个失败处停下；其它值在解析时报
-`McpError::Config` 并带上出错位置（toml 的行列）。`drust-runtime` 的 `runtime-tools` 行读
-配置、按策略建 `McpRuntime`（`Arc<McpHost>` + 解析后的 settings），注册工具后把
-`McpService` 放进服务表；`runtime-mcp` 行只兜底一个 `server_count = 0` 的空宿主，`apply`
-不会覆盖已有服务。`Runtime::mcp_host()` 是调用方拿 `McpService` 的地方。
+`McpError::Config` 并带上出错位置（toml 的行列）。`drust-runtime` 的 `runtime-mcp` 行读
+配置、按策略建 `McpRuntime`（`Arc<McpHost>` + 解析后的 settings），连接期收集就绪
+server 的工具，`apply` 时注册进共享 `ToolHost` 并把 `McpService` 放进服务表。
+`runtime-mcp` 是非 critical 行：删掉它就没有 `McpService` 与 MCP 工具（不存在空宿主
+兜底）；行存在但没有 `mcp.toml` 或 MCP 被关闭时得到 `server_count = 0` 的空宿主。
+`runtime-tools` 只收口共享工具表，不再连接 MCP；MCP 工具在 `runtime-team`、
+`runtime-ptc`（执行器的工具快照）与 `runtime-agent` 取工具快照之前进入 `ToolHost`
+（`optional_requires` 声明的可选依赖边）。
+`Runtime::mcp_host()` 是调用方拿 `McpService` 的地方。
 
 管理面是进程外的：`drust mcp status` 直接读 `<data_dir>/mcp.toml`、起 host、每个 server
 打印一行 `name  state  tools=N  started_at=…`（失败行追加 reason 与 stderr 尾巴，`--json`
@@ -693,7 +698,9 @@ applied/skipped/failed（`PluginReport`），运行时行没有 schema。桌面 
 `load(data_dir, name)` 返回 `Preset`：`rows()`（合并后的声明式行）、`tool_rows()`、`ids()`。
 工具行由 `drust_presets::build_tool_plugin(plugin, config)` 构建后直接挂到 `drust_runtime`
 的主 kernel 上；`ToolHost` 由主 kernel 先挂载的 `HostPlugin` 提供，每个工具插件都通过
-`requires` 依赖它，`runtime-tools` 在所有工具行之后收口并合入 MCP/subagent 工具。
+`requires` 依赖它；`runtime-tools` 在所有工具行之后收口共享工具表。MCP 工具由
+`runtime-mcp` 注册、委派工具由 `runtime-team` 注册，三者写进同一张 `ToolHost`，
+且发生在 `runtime-agent` / `runtime-team` / `runtime-ptc` 取工具快照之前。
 用户层 TOML 解析失败时错误统一投影成 `PresetError::Toml { path, message }` 并**带上文件路径**；
 插件配置/内核错误由 runtime 在装配后经 `locate_failure_in_layers` 映射回具体文件与行号。
 

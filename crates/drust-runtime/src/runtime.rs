@@ -62,7 +62,7 @@ pub struct Runtime {
     pub telemetry: Option<TelemetryService>,
     /// 投影服务：把折叠后的会话渲染成结构化视图。
     pub projection: ProjectionService,
-    /// MCP 服务：已连接的 host，状态与手动重连都从这里走。
+    /// MCP 服务：`runtime-mcp` 行拥有并提供的 host；删掉该行后为 `None`。
     pub mcp: Option<McpService>,
     /// 团队服务：runtime-team 行成功启用时存在；删行/关闭委派时为 None。
     pub team: Option<TeamService>,
@@ -246,7 +246,10 @@ impl Runtime {
         self.telemetry.as_ref().map(|telemetry| telemetry.hooks())
     }
 
-    /// 装配期连好的 MCP 宿主；没有 mcp.toml 时是 server_count=0 的空 host。
+    /// 装配期由 `runtime-mcp` 行连好的 MCP 宿主。
+    ///
+    /// 行存在但没有 `mcp.toml`（或 MCP 被关闭）时得到 server_count=0 的空宿主；
+    /// 整行被删掉时返回 `None`——没有 MCP 能力，也不是空实现冒充。
     pub fn mcp_host(&self) -> Option<McpService> {
         self.mcp.clone()
     }

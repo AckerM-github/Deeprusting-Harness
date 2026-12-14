@@ -24,7 +24,6 @@ use serde_json::{json, Value};
 
 use crate::config::SandboxBackend;
 use crate::config::{RuntimeConfig, RuntimeError};
-use crate::mcp::{McpRuntime, McpService};
 use crate::projection::ProjectionService;
 use crate::prompt;
 use crate::session::SessionService;
@@ -230,28 +229,13 @@ impl Plugin for ProviderPlugin {
     }
 }
 
-/// 工具插件：在主 kernel 上收口共享工具表并合入 MCP 工具。
+/// 工具插件：把共享工具宿主收口成 [ToolsService]。
 ///
-/// 基础工具由工具行先注册进 [ToolHost]；本插件在 apply 阶段（工具行已全部应用）
-/// 把 MCP 工具补进同一张表，并把共享宿主作为 [ToolsService] 交给后续插件。
-/// 委派工具由 runtime-team 插件负责，不再由本插件拥有。
-pub struct ToolsPlugin {
-    /// MCP 宿主；ToolsPlugin 是真正连接 MCP 的地方，所以也由它提供
-    /// McpService，runtime-mcp 行只做兜底。
-    mcp: McpService,
-    /// 构造期连接 MCP 时拿到的工具；apply 时再合入共享工具表。
-    mcp_tools: Registry,
-}
-
-impl ToolsPlugin {
-    /// 连接 MCP 并收集 MCP 工具；基础工具不在这里构造。
-    pub async fn build(config: &RuntimeConfig) -> Result<Self, RuntimeError> {
-        let mcp = McpService(Arc::new(McpRuntime::start(config).await?));
-        let mut mcp_tools = Registry::new();
-        mcp.0.register_tools(&mut mcp_tools).await?;
-        Ok(Self { mcp, mcp_tools })
-    }
-}
+/// 三类工具各有归属：基础工具由工具行注册、MCP 工具由 runtime-mcp 注册、委派
+/// 工具由 runtime-team 注册，全部写进同一张 [ToolHost]。本插件不拥有任何工具，
+/// 只把共享宿主作为 [ToolsService] 交给后续插件；MCP 的连接与工具收集归
+/// runtime-mcp 行。
+pub struct ToolsPlugin;
 
 impl Plugin for ToolsPlugin {
     fn id(&self) -> &'static str {
@@ -259,20 +243,12 @@ impl Plugin for ToolsPlugin {
     }
 
     fn requires(&self) -> &'static [&'static str] {
-        &[PROVIDER_PLUGIN_ID, HOST_PLUGIN_ID]
+        &[HOST_PLUGIN_ID]
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
         let host = ctx.require::<ToolHost>()?;
-        for name in self.mcp_tools.names() {
-            if let Some(tool) = self.mcp_tools.get(name) {
-                host.registry()
-                    .register(tool)
-                    .map_err(|source| apply_error(TOOLS_PLUGIN_ID, source))?;
-            }
-        }
         ctx.provide(ToolsService((*host).clone()));
-        ctx.provide(self.mcp.clone());
         Ok(())
     }
 }
@@ -335,6 +311,12 @@ impl Plugin for TeamPlugin {
         ]
     }
 
+    fn optional_requires(&self) -> &'static [&'static str] {
+        // MCP 工具必须先进入共享工具宿主，子代理 host 才能取到完整工具快照；
+        // 删掉 runtime-mcp 行时只是少一组工具，不阻塞团队能力。
+        &[MCP_PLUGIN_ID]
+    }
+
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
         let Some(parent) = self.parent.clone() else {
             return Ok(());
@@ -387,8 +369,11 @@ impl Plugin for TeamPlugin {
     }
 }
 
-// 把收口阶段的工具/团队装配错误统一包成带插件 id 的 Apply 失败。
-fn apply_error(plugin: &'static str, error: impl std::fmt::Display) -> drust_kernel::KernelError {
+// 把收口阶段的工具/团队/MCP 装配错误统一包成带插件 id 的 Apply 失败。
+pub(crate) fn apply_error(
+    plugin: &'static str,
+    error: impl std::fmt::Display,
+) -> drust_kernel::KernelError {
     drust_kernel::KernelError::Apply {
         id: plugin.to_string(),
         source: Box::new(ApplySource(error.to_string())),
@@ -439,8 +424,9 @@ impl Plugin for PtcPlugin {
     }
 
     fn optional_requires(&self) -> &'static [&'static str] {
-        // 团队工具由 runtime-team 在收口工具表之后注册；先于它应用会漏掉这些工具。
-        &[TEAM_PLUGIN_ID]
+        // 团队工具由 runtime-team 注册、MCP 工具由 runtime-mcp 注册；执行器在
+        // apply 时对共享工具表取快照，先于它们应用会漏掉这两类工具。
+        &[TEAM_PLUGIN_ID, MCP_PLUGIN_ID]
     }
 
     fn provides(&self) -> &'static [&'static str] {
@@ -825,6 +811,7 @@ impl Plugin for AgentPlugin {
             AUTO_TITLE_PLUGIN_ID,
             TEAM_PLUGIN_ID,
             PTC_PLUGIN_ID,
+            MCP_PLUGIN_ID,
         ]
     }
 

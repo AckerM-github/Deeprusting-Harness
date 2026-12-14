@@ -587,7 +587,10 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Mcp { command } => {
-            // 管理面是进程外的：直接读 mcp.toml、起 host、打印状态，不建会话。
+            // 管理面是进程外的：`drust mcp` 不装配 runtime、不建会话，只按 mcp.toml
+            // 临时起一个 host 打印状态或做一次重启。运行中的会话由 `runtime-mcp`
+            // 插件持有自己的 McpHost（McpService），进程退出后两者不共享状态；这里
+            // 保留直接读配置起 host，语义与 McpRuntime::start/restart 一致。
             let path = config.data_dir.join("mcp.toml");
             match command {
                 McpCommand::Status { json } => {
