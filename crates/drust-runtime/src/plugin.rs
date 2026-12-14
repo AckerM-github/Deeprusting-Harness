@@ -1,5 +1,5 @@
-//! 能力插件：provider / tools / policy / prompt / session / telemetry / projection /
-//! agent。
+//! 能力插件：provider / tools / 审批 / 沙箱 / 提问 / 压缩 / 剪枝 / 自动标题 /
+//! prompt / session / telemetry / projection / agent。
 //!
 //! 每个插件在构造时完成自己的准备工作（可能失败），在 `Plugin::apply` 里只
 //! 做一件事：把准备好的结果放进 kernel 服务表。这样 `apply` 永远不会失败，
@@ -21,6 +21,7 @@ use drust_team::{ParentInfo, ProgressTx, SubagentHost, TeamRuntime};
 use drust_tools::Registry;
 use serde_json::Value;
 
+use crate::config::SandboxBackend;
 use crate::config::{RuntimeConfig, RuntimeError};
 use crate::mcp::{McpRuntime, McpService};
 use crate::projection::ProjectionService;
@@ -34,8 +35,18 @@ pub const PROVIDER_PLUGIN_ID: &str = "runtime-provider";
 pub const AGENT_PLUGIN_ID: &str = "runtime-agent";
 /// 工具插件的 id。
 pub const TOOLS_PLUGIN_ID: &str = "runtime-tools";
-/// 策略插件的 id。
-pub const POLICY_PLUGIN_ID: &str = "runtime-policy";
+/// 审批插件的 id。
+pub const APPROVAL_PLUGIN_ID: &str = "runtime-approval";
+/// 沙箱插件的 id。
+pub const SANDBOX_PLUGIN_ID: &str = "runtime-sandbox";
+/// 提问插件的 id。
+pub const ASKER_PLUGIN_ID: &str = "runtime-asker";
+/// 压缩插件的 id。
+pub const COMPACTION_PLUGIN_ID: &str = "runtime-compaction";
+/// 剪枝插件的 id。
+pub const PRUNE_PLUGIN_ID: &str = "runtime-prune";
+/// 自动标题插件的 id。
+pub const AUTO_TITLE_PLUGIN_ID: &str = "runtime-auto-title";
 /// 提示词插件的 id。
 pub const PROMPT_PLUGIN_ID: &str = "runtime-prompt";
 /// 会话插件的 id。
@@ -71,21 +82,46 @@ pub struct ToolsService(
     pub Registry,
 );
 
-/// 类型化服务：运行策略。
+/// 类型化服务：审批策略。
 #[derive(Clone)]
-pub struct PolicyService {
-    /// 审批策略。
-    pub approval: ApprovalPolicy,
-    /// 沙箱；`None` 表示完全放行。
+pub struct ApprovalService {
+    /// 可执行的审批策略。
+    pub policy: ApprovalPolicy,
+}
+
+/// 类型化服务：sandbox 后端；`None` 表示完全放行。
+#[derive(Clone)]
+pub struct SandboxService {
+    /// 已按模式与后端构造好的沙箱。
     pub sandbox: Option<Arc<dyn Sandbox>>,
+}
+
+/// 类型化服务：向用户提问的通道；`None` 表示无人可问（fail-closed）。
+#[derive(Clone)]
+pub struct AskerService {
     /// 提问通道。
     pub asker: Option<SharedQuestionAsker>,
+}
+
+/// 类型化服务：上下文压缩策略；`None` 表示关闭。
+#[derive(Clone)]
+pub struct CompactionService {
     /// 压缩策略。
-    pub compaction: Option<CompactionPolicy>,
-    /// 工具结果裁剪策略。
-    pub prune: PrunePolicy,
+    pub policy: Option<CompactionPolicy>,
+}
+
+/// 类型化服务：工具结果剪枝策略。
+#[derive(Clone)]
+pub struct PruneService {
+    /// 剪枝策略。
+    pub policy: PrunePolicy,
+}
+
+/// 类型化服务：自动标题策略；`None` 表示关闭。
+#[derive(Clone)]
+pub struct AutoTitleService {
     /// 自动标题策略。
-    pub auto_title: Option<TitlePolicy>,
+    pub policy: Option<TitlePolicy>,
 }
 
 /// 类型化服务：提示词。
@@ -191,7 +227,7 @@ impl ToolsPlugin {
             .with_max_depth(2)
             // 子 agent 必须和父 agent 一样受沙箱与审批约束，否则可以用委派绕过。
             .with_approval(config.approval_policy());
-            if let Some(sandbox) = build_sandbox(&config.sandbox)? {
+            if let Some(sandbox) = build_sandbox(&config.sandbox, SandboxBackend::Auto)? {
                 host = host.with_sandbox(sandbox);
             }
             if let Some(factory) = hooks {
@@ -245,38 +281,140 @@ impl Plugin for ToolsPlugin {
     }
 }
 
-/// 策略插件：审批、沙箱、提问、压缩、裁剪、自动标题。
-pub struct PolicyPlugin {
-    policy: PolicyService,
+/// 审批插件：把声明式审批档位放进服务表。
+pub struct ApprovalPlugin {
+    service: ApprovalService,
 }
 
-impl PolicyPlugin {
-    /// 按配置构建策略；沙箱创建失败会在这里报错。
-    pub fn build(config: &RuntimeConfig) -> Result<Self, RuntimeError> {
-        Ok(Self {
-            policy: PolicyService {
-                approval: config.approval_policy(),
-                sandbox: build_sandbox(&config.sandbox)?,
-                asker: config.asker.clone(),
-                compaction: config.compaction,
-                prune: config.prune,
-                auto_title: config.auto_title,
-            },
-        })
+impl ApprovalPlugin {
+    /// 用已构造好的审批服务创建插件。
+    pub fn new(service: ApprovalService) -> Self {
+        Self { service }
     }
 }
 
-impl Plugin for PolicyPlugin {
+impl Plugin for ApprovalPlugin {
     fn id(&self) -> &'static str {
-        POLICY_PLUGIN_ID
-    }
-
-    fn requires(&self) -> &'static [&'static str] {
-        &[TOOLS_PLUGIN_ID]
+        APPROVAL_PLUGIN_ID
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
-        ctx.provide(self.policy.clone());
+        ctx.provide(self.service.clone());
+        Ok(())
+    }
+}
+
+/// 沙箱插件：把按后端选好的沙箱放进服务表。
+pub struct SandboxPlugin {
+    service: SandboxService,
+}
+
+impl SandboxPlugin {
+    /// 用已构造好的沙箱服务创建插件。
+    pub fn new(service: SandboxService) -> Self {
+        Self { service }
+    }
+}
+
+impl Plugin for SandboxPlugin {
+    fn id(&self) -> &'static str {
+        SANDBOX_PLUGIN_ID
+    }
+
+    fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
+        ctx.provide(self.service.clone());
+        Ok(())
+    }
+}
+
+/// 提问插件：把提问通道放进服务表。
+pub struct AskerPlugin {
+    service: AskerService,
+}
+
+impl AskerPlugin {
+    /// 用已构造好的提问服务创建插件。
+    pub fn new(service: AskerService) -> Self {
+        Self { service }
+    }
+}
+
+impl Plugin for AskerPlugin {
+    fn id(&self) -> &'static str {
+        ASKER_PLUGIN_ID
+    }
+
+    fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
+        ctx.provide(self.service.clone());
+        Ok(())
+    }
+}
+
+/// 压缩插件：把压缩策略放进服务表。
+pub struct CompactionPlugin {
+    service: CompactionService,
+}
+
+impl CompactionPlugin {
+    /// 用已构造好的压缩服务创建插件。
+    pub fn new(service: CompactionService) -> Self {
+        Self { service }
+    }
+}
+
+impl Plugin for CompactionPlugin {
+    fn id(&self) -> &'static str {
+        COMPACTION_PLUGIN_ID
+    }
+
+    fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
+        ctx.provide(self.service.clone());
+        Ok(())
+    }
+}
+
+/// 剪枝插件：把工具结果剪枝策略放进服务表。
+pub struct PrunePlugin {
+    service: PruneService,
+}
+
+impl PrunePlugin {
+    /// 用已构造好的剪枝服务创建插件。
+    pub fn new(service: PruneService) -> Self {
+        Self { service }
+    }
+}
+
+impl Plugin for PrunePlugin {
+    fn id(&self) -> &'static str {
+        PRUNE_PLUGIN_ID
+    }
+
+    fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
+        ctx.provide(self.service.clone());
+        Ok(())
+    }
+}
+
+/// 自动标题插件：把标题策略放进服务表。
+pub struct AutoTitlePlugin {
+    service: AutoTitleService,
+}
+
+impl AutoTitlePlugin {
+    /// 用已构造好的标题服务创建插件。
+    pub fn new(service: AutoTitleService) -> Self {
+        Self { service }
+    }
+}
+
+impl Plugin for AutoTitlePlugin {
+    fn id(&self) -> &'static str {
+        AUTO_TITLE_PLUGIN_ID
+    }
+
+    fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
+        ctx.provide(self.service.clone());
         Ok(())
     }
 }
@@ -360,8 +498,20 @@ impl AgentPlugin {
     fn assemble(&self, ctx: &Ctx) -> drust_kernel::Result<Arc<dyn Agent>> {
         let provider = ctx.require::<LlmService>()?.0.clone();
         let tools = ctx.require::<ToolsService>()?.0.clone();
-        let policy = (*ctx.require::<PolicyService>()?).clone();
         let prompt = (*ctx.require::<PromptService>()?).clone();
+        let approval = ctx.require::<ApprovalService>()?.policy.clone();
+        let sandbox = ctx.require::<SandboxService>()?.sandbox.clone();
+        let prune = ctx.require::<PruneService>()?.policy;
+        // 下面三行是可缺省能力：行被删掉时按约定降级为关闭/无人可问，而不是报错。
+        let asker = ctx
+            .get::<AskerService>()
+            .and_then(|service| service.asker.clone());
+        let compaction = ctx
+            .get::<CompactionService>()
+            .and_then(|service| service.policy);
+        let auto_title = ctx
+            .get::<AutoTitleService>()
+            .and_then(|service| service.policy);
         // 遥测行存在时由它统一 fan-out 内置遥测与调用方 observer；行被删掉时
         // 只剩 observer 本身，流式/嵌入观察者不能因此丢失。
         let hooks = ctx
@@ -388,15 +538,15 @@ impl AgentPlugin {
         spec.system = prompt.system;
         spec.limits = self.limits;
         spec.turn_context = prompt.turn_context;
-        spec.approval = Some(policy.approval);
-        spec.prune = Some(policy.prune);
+        spec.approval = Some(approval);
+        spec.prune = Some(prune);
         spec.event_bus = self.event_bus.clone();
         spec.hooks = hooks;
         spec.plan_mode = self.plan_mode;
-        spec.compaction = policy.compaction;
-        spec.auto_title = policy.auto_title;
-        spec.sandbox = policy.sandbox;
-        spec.question_asker = policy.asker;
+        spec.compaction = compaction;
+        spec.auto_title = auto_title;
+        spec.sandbox = sandbox;
+        spec.question_asker = asker;
         spec.executor = executor;
         Ok(self.factory.build(spec))
     }
@@ -411,13 +561,20 @@ impl Plugin for AgentPlugin {
         &[
             PROVIDER_PLUGIN_ID,
             TOOLS_PLUGIN_ID,
-            POLICY_PLUGIN_ID,
             PROMPT_PLUGIN_ID,
+            APPROVAL_PLUGIN_ID,
+            SANDBOX_PLUGIN_ID,
+            PRUNE_PLUGIN_ID,
         ]
     }
 
     fn optional_requires(&self) -> &'static [&'static str] {
-        &[TELEMETRY_PLUGIN_ID]
+        &[
+            TELEMETRY_PLUGIN_ID,
+            ASKER_PLUGIN_ID,
+            COMPACTION_PLUGIN_ID,
+            AUTO_TITLE_PLUGIN_ID,
+        ]
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
@@ -496,26 +653,54 @@ impl Plugin for ProjectionPlugin {
     }
 }
 
-/// 构建沙箱，除非模式是完全放行。
+/// 按模式与后端构建沙箱；`DangerFullAccess` 返回 `None`。
 ///
-/// `DangerFullAccess` 保持不受限的启动路径，默认行为与没有沙箱时完全一致；
-/// Windows 用受限 token + Job Object；其它平台退回路径级后备（读写按工作区
-/// 判定，子进程一律拒绝），宁可失败也不静默放行。
-pub(crate) fn build_sandbox(mode: &SandboxMode) -> Result<Option<Arc<dyn Sandbox>>, RuntimeError> {
+/// `PathGuard` 只做路径判定并拒绝启动子进程；`Windows` 在非 Windows 平台明确报错。
+/// 构造失败一律 fail-closed，绝不静默降级为无沙箱。
+pub(crate) fn build_sandbox(
+    mode: &SandboxMode,
+    backend: SandboxBackend,
+) -> Result<Option<Arc<dyn Sandbox>>, RuntimeError> {
     if matches!(mode, SandboxMode::DangerFullAccess) {
         return Ok(None);
     }
-    #[cfg(windows)]
+    match backend {
+        SandboxBackend::PathGuard => Ok(Some(Arc::new(
+            drust_sandbox::PathGuardSandbox::new(mode.clone())
+                .map_err(|error| RuntimeError::Sandbox(error.to_string()))?,
+        ))),
+        SandboxBackend::Windows => build_windows_sandbox(mode),
+        SandboxBackend::Auto => {
+            #[cfg(windows)]
+            {
+                build_windows_sandbox(mode)
+            }
+            #[cfg(not(windows))]
+            {
+                Ok(Some(Arc::new(
+                    drust_sandbox::PathGuardSandbox::new(mode.clone())
+                        .map_err(|error| RuntimeError::Sandbox(error.to_string()))?,
+                )))
+            }
+        }
+    }
+}
+
+// 只有 Windows 平台有这个后端；其它平台返回明确错误而不是静默退回路径守卫。
+#[cfg(windows)]
+fn build_windows_sandbox(mode: &SandboxMode) -> Result<Option<Arc<dyn Sandbox>>, RuntimeError> {
     let sandbox: Arc<dyn Sandbox> = Arc::new(
         drust_sandbox_windows::WindowsSandbox::new(mode.clone())
             .map_err(|error| RuntimeError::Sandbox(error.to_string()))?,
     );
-    #[cfg(not(windows))]
-    let sandbox: Arc<dyn Sandbox> = Arc::new(
-        drust_sandbox::PathGuardSandbox::new(mode.clone())
-            .map_err(|error| RuntimeError::Sandbox(error.to_string()))?,
-    );
     Ok(Some(sandbox))
+}
+
+#[cfg(not(windows))]
+fn build_windows_sandbox(_mode: &SandboxMode) -> Result<Option<Arc<dyn Sandbox>>, RuntimeError> {
+    Err(RuntimeError::Sandbox(
+        "the windows sandbox backend is not available on this platform".to_string(),
+    ))
 }
 
 /// 进程级的异步委派运行时表，按父会话 id 复用。

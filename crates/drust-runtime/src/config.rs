@@ -54,6 +54,23 @@ pub enum OutputMode {
     Quiet,
 }
 
+/// 沙箱后端选择。
+///
+/// `Auto` 按平台选（Windows 用受限令牌 + Job Object，其它平台用路径守卫）；
+/// `PathGuard` / `Windows` 由 `runtime-sandbox` 行显式指定。无论选哪个后端，
+/// 构造失败或平台不支持都会返回错误，绝不静默降级为无沙箱。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SandboxBackend {
+    /// 按平台自动选择。
+    #[default]
+    Auto,
+    /// 纯路径守卫：只做路径策略检查，拒绝启动子进程。
+    PathGuard,
+    /// Windows 受限令牌 + Job Object；非 Windows 平台会明确报错。
+    Windows,
+}
+
 /// 装配一个 [`crate::Runtime`] 所需的全部输入。
 ///
 /// 所有字段都是声明；真正创建沙箱、注册工具、连接 MCP 的动作发生在

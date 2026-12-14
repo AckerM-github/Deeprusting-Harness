@@ -17,8 +17,10 @@ use crate::config::{RuntimeConfig, RuntimeError};
 use crate::factory::{provider_from_row, BuildEnv, FactoryRegistry};
 use crate::mcp::McpService;
 use crate::plugin::{
-    default_provider_registry, AgentService, LlmService, PolicyService, PromptService,
-    ToolsService, AGENT_PLUGIN_ID, PROVIDER_PLUGIN_ID, TELEMETRY_PLUGIN_ID,
+    default_provider_registry, AgentService, ApprovalService, AskerService, AutoTitleService,
+    CompactionService, LlmService, PromptService, PruneService, SandboxService, ToolsService,
+    AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID,
+    TELEMETRY_PLUGIN_ID,
 };
 use crate::projection::ProjectionService;
 use crate::session::{FsSessionStore, SessionService};
@@ -121,12 +123,28 @@ impl Runtime {
                 service: "ToolsService",
                 row: crate::plugin::TOOLS_PLUGIN_ID,
             })?;
-        let policy = kernel
-            .get::<PolicyService>()
+        let approval = kernel
+            .get::<ApprovalService>()
             .ok_or(RuntimeError::MissingService {
-                service: "PolicyService",
-                row: crate::plugin::POLICY_PLUGIN_ID,
+                service: "ApprovalService",
+                row: APPROVAL_PLUGIN_ID,
             })?;
+        let sandbox = kernel
+            .get::<SandboxService>()
+            .ok_or(RuntimeError::MissingService {
+                service: "SandboxService",
+                row: SANDBOX_PLUGIN_ID,
+            })?;
+        let prune = kernel
+            .get::<PruneService>()
+            .ok_or(RuntimeError::MissingService {
+                service: "PruneService",
+                row: PRUNE_PLUGIN_ID,
+            })?;
+        // 可缺省能力：行被删掉时按约定降级（无人可问 / 关闭压缩 / 关闭自动标题）。
+        let asker = kernel.get::<AskerService>();
+        let compaction = kernel.get::<CompactionService>();
+        let auto_title = kernel.get::<AutoTitleService>();
         let prompt = kernel
             .get::<PromptService>()
             .ok_or(RuntimeError::MissingService {
@@ -179,12 +197,12 @@ impl Runtime {
             agent: (*agent).clone(),
             provider: llm.0.clone(),
             tools: tools.0.clone(),
-            approval: policy.approval.clone(),
-            sandbox: policy.sandbox.clone(),
-            asker: policy.asker.clone(),
-            compaction: policy.compaction,
-            prune: policy.prune,
-            auto_title: policy.auto_title,
+            approval: approval.policy.clone(),
+            sandbox: sandbox.sandbox.clone(),
+            asker: asker.and_then(|service| service.asker.clone()),
+            compaction: compaction.and_then(|service| service.policy),
+            prune: prune.policy,
+            auto_title: auto_title.and_then(|service| service.policy),
             system: prompt.system.clone(),
             turn_context: prompt.turn_context.clone(),
             session: (*session).clone(),

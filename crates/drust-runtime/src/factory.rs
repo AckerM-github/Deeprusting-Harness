@@ -18,12 +18,15 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::config::{ApprovalMode, RuntimeConfig, RuntimeError};
+use crate::config::{ApprovalMode, RuntimeConfig, RuntimeError, SandboxBackend};
 use crate::mcp::{McpPlugin, McpRuntime, McpService};
 use crate::plugin::{
-    AgentPlugin, PolicyPlugin, ProjectionPlugin, PromptPlugin, ProviderPlugin, SessionPlugin,
-    TelemetryPlugin, ToolsPlugin, AGENT_PLUGIN_ID, MCP_PLUGIN_ID, POLICY_PLUGIN_ID,
-    PROJECTION_PLUGIN_ID, PROMPT_PLUGIN_ID, PROVIDER_PLUGIN_ID, SESSION_PLUGIN_ID,
+    AgentPlugin, ApprovalPlugin, ApprovalService, AskerPlugin, AskerService, AutoTitlePlugin,
+    AutoTitleService, CompactionPlugin, CompactionService, ProjectionPlugin, PromptPlugin,
+    ProviderPlugin, PrunePlugin, PruneService, SandboxPlugin, SandboxService, SessionPlugin,
+    TelemetryPlugin, ToolsPlugin, AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID,
+    AUTO_TITLE_PLUGIN_ID, COMPACTION_PLUGIN_ID, MCP_PLUGIN_ID, PROJECTION_PLUGIN_ID,
+    PROMPT_PLUGIN_ID, PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID, SESSION_PLUGIN_ID,
     TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID,
 };
 use crate::projection::ProjectionService;
@@ -107,14 +110,19 @@ impl FactoryRegistry {
         self.factories.keys().copied().collect()
     }
 
-    /// 内置工厂表：provider / tools / policy / prompt / session / telemetry /
-    /// projection / mcp / agent。
+    /// 内置工厂表：provider / tools / 审批 / 沙箱 / 提问 / 压缩 / 剪枝 /
+    /// 自动标题 / prompt / session / telemetry / projection / mcp / agent。
     pub fn default_registry() -> Self {
         let mut registry = Self::new();
         registry
             .register(ProviderFactory)
             .register(ToolsFactory)
-            .register(PolicyFactory)
+            .register(ApprovalFactory)
+            .register(SandboxFactory)
+            .register(AskerFactory)
+            .register(CompactionFactory)
+            .register(PruneFactory)
+            .register(AutoTitleFactory)
             .register(PromptFactory)
             .register(SessionFactory)
             .register(TelemetryFactory)
@@ -166,12 +174,39 @@ struct ToolsRowConfig {
     mcp: Option<bool>,
 }
 
-/// policy 行的可选配置。
+/// approval 行的可选配置。
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct PolicyRowConfig {
+struct ApprovalRowConfig {
     approval: Option<ApprovalMode>,
 }
+
+/// sandbox 行的可选配置：后端选择。
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SandboxRowConfig {
+    backend: Option<SandboxBackend>,
+}
+
+/// asker 行目前没有行配置。
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct AskerRowConfig {}
+
+/// compaction 行目前没有行配置：压缩策略来自 [RuntimeConfig::compaction]。
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct CompactionRowConfig {}
+
+/// prune 行目前没有行配置：剪枝策略来自 [RuntimeConfig::prune]。
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct PruneRowConfig {}
+
+/// auto-title 行目前没有行配置：标题策略来自 [RuntimeConfig::auto_title]。
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct AutoTitleRowConfig {}
 
 /// prompt 行的可选配置。
 #[derive(Debug, Default, Deserialize)]
@@ -357,21 +392,105 @@ impl RuntimeFactory for ToolsFactory {
     }
 }
 
-struct PolicyFactory;
+struct ApprovalFactory;
 
 #[async_trait]
-impl RuntimeFactory for PolicyFactory {
+impl RuntimeFactory for ApprovalFactory {
     fn id(&self) -> &'static str {
-        POLICY_PLUGIN_ID
+        APPROVAL_PLUGIN_ID
     }
 
     async fn build(&self, env: &BuildEnv, config: &Value) -> Result<Box<dyn Plugin>, RuntimeError> {
-        let row: PolicyRowConfig = row_config(POLICY_PLUGIN_ID, config)?;
+        let row: ApprovalRowConfig = row_config(APPROVAL_PLUGIN_ID, config)?;
         let mut config = env.config.clone();
         if let Some(approval) = row.approval {
             config.approval = approval;
         }
-        Ok(Box::new(PolicyPlugin::build(&config)?))
+        Ok(Box::new(ApprovalPlugin::new(ApprovalService {
+            policy: config.approval_policy(),
+        })))
+    }
+}
+
+struct SandboxFactory;
+
+#[async_trait]
+impl RuntimeFactory for SandboxFactory {
+    fn id(&self) -> &'static str {
+        SANDBOX_PLUGIN_ID
+    }
+
+    async fn build(&self, env: &BuildEnv, config: &Value) -> Result<Box<dyn Plugin>, RuntimeError> {
+        let row: SandboxRowConfig = row_config(SANDBOX_PLUGIN_ID, config)?;
+        let sandbox = crate::plugin::build_sandbox(
+            &env.config.sandbox,
+            row.backend.unwrap_or(SandboxBackend::Auto),
+        )?;
+        Ok(Box::new(SandboxPlugin::new(SandboxService { sandbox })))
+    }
+}
+
+struct AskerFactory;
+
+#[async_trait]
+impl RuntimeFactory for AskerFactory {
+    fn id(&self) -> &'static str {
+        ASKER_PLUGIN_ID
+    }
+
+    async fn build(&self, env: &BuildEnv, config: &Value) -> Result<Box<dyn Plugin>, RuntimeError> {
+        let _: AskerRowConfig = row_config(ASKER_PLUGIN_ID, config)?;
+        Ok(Box::new(AskerPlugin::new(AskerService {
+            asker: env.config.asker.clone(),
+        })))
+    }
+}
+
+struct CompactionFactory;
+
+#[async_trait]
+impl RuntimeFactory for CompactionFactory {
+    fn id(&self) -> &'static str {
+        COMPACTION_PLUGIN_ID
+    }
+
+    async fn build(&self, env: &BuildEnv, config: &Value) -> Result<Box<dyn Plugin>, RuntimeError> {
+        let _: CompactionRowConfig = row_config(COMPACTION_PLUGIN_ID, config)?;
+        Ok(Box::new(CompactionPlugin::new(CompactionService {
+            policy: env.config.compaction,
+        })))
+    }
+}
+
+struct PruneFactory;
+
+#[async_trait]
+impl RuntimeFactory for PruneFactory {
+    fn id(&self) -> &'static str {
+        PRUNE_PLUGIN_ID
+    }
+
+    async fn build(&self, env: &BuildEnv, config: &Value) -> Result<Box<dyn Plugin>, RuntimeError> {
+        let _: PruneRowConfig = row_config(PRUNE_PLUGIN_ID, config)?;
+        Ok(Box::new(PrunePlugin::new(PruneService {
+            policy: env.config.prune,
+        })))
+    }
+}
+
+struct AutoTitleFactory;
+
+#[async_trait]
+impl RuntimeFactory for AutoTitleFactory {
+    fn id(&self) -> &'static str {
+        AUTO_TITLE_PLUGIN_ID
+    }
+
+    async fn build(&self, env: &BuildEnv, config: &Value) -> Result<Box<dyn Plugin>, RuntimeError> {
+        let _: AutoTitleRowConfig = row_config(AUTO_TITLE_PLUGIN_ID, config)?;
+        Ok(Box::new(AutoTitlePlugin::new(AutoTitleService {
+            policy: env.config.auto_title,
+        })))
     }
 }
 

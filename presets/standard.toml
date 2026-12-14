@@ -69,10 +69,42 @@ kind = "runtime"
 critical = true
 
 [[plugins]]
-id = "runtime-policy"
-plugin = "runtime-policy"
+id = "runtime-approval"
+plugin = "runtime-approval"
 kind = "runtime"
 critical = true
+
+[[plugins]]
+id = "runtime-sandbox"
+plugin = "runtime-sandbox"
+kind = "runtime"
+critical = true
+
+# 下面三行是可缺省的上下文策略：行被删掉时按约定降级（无人可问 / 关闭压缩 /
+# 关闭自动标题），不会拖垮整轮运行。
+[[plugins]]
+id = "runtime-asker"
+plugin = "runtime-asker"
+kind = "runtime"
+critical = false
+
+[[plugins]]
+id = "runtime-compaction"
+plugin = "runtime-compaction"
+kind = "runtime"
+critical = false
+
+[[plugins]]
+id = "runtime-prune"
+plugin = "runtime-prune"
+kind = "runtime"
+critical = true
+
+[[plugins]]
+id = "runtime-auto-title"
+plugin = "runtime-auto-title"
+kind = "runtime"
+critical = false
 
 [[plugins]]
 id = "runtime-prompt"

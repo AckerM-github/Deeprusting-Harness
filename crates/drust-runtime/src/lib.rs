@@ -6,7 +6,12 @@
 //!
 //! - runtime-provider：提供 LlmService（provider 由调用方构造好后传进来）；
 //! - runtime-tools：提供 ToolsService（preset / 内置 / MCP / subagent 工具）；
-//! - runtime-policy：提供 PolicyService（审批、沙箱、提问、压缩、裁剪、自动标题）；
+//! - runtime-approval：提供 ApprovalService（审批策略）；
+//! - runtime-sandbox：提供 SandboxService（按后端与模式构造的沙箱）；
+//! - runtime-asker：提供 AskerService（可缺省，缺失时无人可问）；
+//! - runtime-compaction：提供 CompactionService（可缺省，缺失时关闭压缩）；
+//! - runtime-prune：提供 PruneService（工具结果剪枝策略）；
+//! - runtime-auto-title：提供 AutoTitleService（可缺省，缺失时关闭自动标题）；
 //! - runtime-prompt：提供 PromptService（系统提示与每轮上下文）；
 //! - runtime-session：提供 SessionService（会话打开、读取、折叠）；
 //! - runtime-telemetry：提供 TelemetryService（遥测 + 调用方 observer 的 fanout）；
@@ -37,7 +42,9 @@ mod telemetry;
 mod tz;
 mod workspace;
 
-pub use config::{ApprovalMode, OutputMode, RuntimeConfig, RuntimeError, APPROVAL_TIMEOUT};
+pub use config::{
+    ApprovalMode, OutputMode, RuntimeConfig, RuntimeError, SandboxBackend, APPROVAL_TIMEOUT,
+};
 // provider 的声明式选择与注册表；embedder 直接构造 spec 交给 runtime。
 pub use drust_llm::{ProviderRegistry, ProviderSpec};
 /// 子会话 hooks 工厂的类型别名，供 embedder 构造 RuntimeConfig 时使用。
@@ -46,10 +53,13 @@ pub use factory::{BuildEnv, FactoryRegistry, RuntimeFactory};
 pub use hooks::{FanoutHooks, OutputHooks};
 pub use mcp::{McpPlugin, McpRuntime, McpService};
 pub use plugin::{
-    default_provider_registry, AgentPlugin, AgentService, LlmService, PolicyPlugin, PolicyService,
-    ProjectionPlugin, PromptPlugin, PromptService, ProviderPlugin, SessionPlugin, TelemetryPlugin,
-    ToolsPlugin, ToolsService, AGENT_PLUGIN_ID, MCP_PLUGIN_ID, POLICY_PLUGIN_ID,
-    PROJECTION_PLUGIN_ID, PROMPT_PLUGIN_ID, PROVIDER_PLUGIN_ID, SESSION_PLUGIN_ID,
+    default_provider_registry, AgentPlugin, AgentService, ApprovalPlugin, ApprovalService,
+    AskerPlugin, AskerService, AutoTitlePlugin, AutoTitleService, CompactionPlugin,
+    CompactionService, LlmService, ProjectionPlugin, PromptPlugin, PromptService, ProviderPlugin,
+    PrunePlugin, PruneService, SandboxPlugin, SandboxService, SessionPlugin, TelemetryPlugin,
+    ToolsPlugin, ToolsService, AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID,
+    AUTO_TITLE_PLUGIN_ID, COMPACTION_PLUGIN_ID, MCP_PLUGIN_ID, PROJECTION_PLUGIN_ID,
+    PROMPT_PLUGIN_ID, PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID, SESSION_PLUGIN_ID,
     TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID,
 };
 pub use projection::ProjectionService;

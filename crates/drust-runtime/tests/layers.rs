@@ -9,11 +9,13 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use drust_agent::{ApprovalPolicy, BudgetLimits};
-use drust_kernel::{Bundle, BundleError};
+use drust_agent::{ApprovalPolicy, BudgetLimits, CompactionPolicy, NoUser, TitlePolicy};
+use drust_kernel::{Bundle, BundleError, KernelError};
 use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest, ToolCall, Usage};
 use drust_runtime::{
-    Runtime, RuntimeConfig, RuntimeError, AGENT_PLUGIN_ID, SESSION_PLUGIN_ID, TELEMETRY_PLUGIN_ID,
+    Runtime, RuntimeConfig, RuntimeError, AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID,
+    AUTO_TITLE_PLUGIN_ID, COMPACTION_PLUGIN_ID, PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID,
+    SESSION_PLUGIN_ID, TELEMETRY_PLUGIN_ID,
 };
 use drust_session::{FinishReason, RunStatus, TurnReason};
 
@@ -182,7 +184,7 @@ async fn the_standard_layers_leave_the_approval_at_allow() {
     assert!(matches!(runtime.approval, ApprovalPolicy::Allow));
 }
 
-/// 追加层按 id 打补丁：runtime-policy 行的 config 改掉审批档位。
+/// 追加层按 id 打补丁：runtime-approval 行的 config 改掉审批档位。
 #[tokio::test]
 async fn a_later_layer_patches_the_policy_row() {
     let dir = tempfile::tempdir().unwrap();
@@ -191,15 +193,15 @@ async fn a_later_layer_patches_the_policy_row() {
         Bundle::parse(
             r#"
 [[plugins]]
-id = "runtime-policy"
-plugin = "runtime-policy"
+id = "runtime-approval"
+plugin = "runtime-approval"
 kind = "runtime"
 
 [plugins.config]
 approval = "deny"
 "#,
         )
-        .expect("policy override layer parses"),
+        .expect("approval override layer parses"),
     );
 
     let runtime = Runtime::assemble_with(&base_config(dir.path()), &layers)
@@ -422,4 +424,133 @@ async fn removing_the_session_row_reports_missing_session_service() {
         }
         other => panic!("unexpected error: {other}"),
     }
+}
+
+/// 删掉可缺省的上下文策略行：对应能力按约定降级为关闭/无人可问，其余照常运行。
+#[tokio::test]
+async fn removing_optional_policy_rows_degrades_explicitly() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = base_config(dir.path());
+    config.asker = Some(Arc::new(NoUser));
+    config.compaction = Some(CompactionPolicy::default());
+    config.auto_title = Some(TitlePolicy::default());
+
+    let full = Runtime::build(&config).await.expect("all rows assemble");
+    assert!(full.asker.is_some());
+    assert!(full.compaction.is_some());
+    assert!(full.auto_title.is_some());
+    drop(full);
+
+    let dir = tempfile::tempdir().unwrap();
+    let merged = standard_merged(dir.path());
+    let without_asker =
+        Runtime::assemble_with(&config, &[without_row(merged.clone(), ASKER_PLUGIN_ID)])
+            .await
+            .expect("missing asker row degrades");
+    assert!(
+        without_asker.asker.is_none(),
+        "no asker means nobody to ask"
+    );
+
+    let without_compaction = Runtime::assemble_with(
+        &config,
+        &[without_row(merged.clone(), COMPACTION_PLUGIN_ID)],
+    )
+    .await
+    .expect("missing compaction row degrades");
+    assert!(without_compaction.compaction.is_none());
+
+    let without_title =
+        Runtime::assemble_with(&config, &[without_row(merged, AUTO_TITLE_PLUGIN_ID)])
+            .await
+            .expect("missing auto-title row degrades");
+    assert!(without_title.auto_title.is_none());
+}
+
+/// 删掉 agent 必需的策略行：kernel 明确报哪个插件缺哪个依赖，不能静默降级。
+#[tokio::test]
+async fn removing_a_required_policy_row_fails_with_a_missing_requirement() {
+    let dir = tempfile::tempdir().unwrap();
+    let merged = standard_merged(dir.path());
+    for missing in [APPROVAL_PLUGIN_ID, SANDBOX_PLUGIN_ID, PRUNE_PLUGIN_ID] {
+        let bundle = without_row(merged.clone(), missing);
+        let error = Runtime::assemble_with(&base_config(dir.path()), &[bundle])
+            .await
+            .expect_err("an agent without its required capability must fail");
+        match error {
+            RuntimeError::Kernel(KernelError::UnknownRequirement {
+                plugin,
+                missing: row,
+            }) => {
+                assert_eq!(plugin, AGENT_PLUGIN_ID);
+                assert_eq!(row, missing);
+            }
+            other => panic!("unexpected error for {missing}: {other}"),
+        }
+    }
+}
+
+/// sandbox 行配置可以显式选后端；非 Windows 上选 windows 后端必须报错，绝不静默放行。
+#[tokio::test]
+async fn the_sandbox_row_can_select_the_path_guard_backend() {
+    use drust_sandbox::SandboxMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut layers = standard_layers(dir.path());
+    layers.push(
+        Bundle::parse(
+            r#"
+[[plugins]]
+id = "runtime-sandbox"
+plugin = "runtime-sandbox"
+kind = "runtime"
+
+[plugins.config]
+backend = "path-guard"
+"#,
+        )
+        .expect("sandbox override layer parses"),
+    );
+    let mut config = base_config(dir.path());
+    config.sandbox = SandboxMode::WorkspaceWrite {
+        root: dir.path().to_path_buf(),
+    };
+
+    let runtime = Runtime::assemble_with(&config, &layers)
+        .await
+        .expect("path guard backend assembles");
+    let sandbox = runtime.sandbox.expect("workspace-write installs a sandbox");
+    assert_eq!(sandbox.name(), "path-guard");
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn selecting_the_windows_backend_off_windows_is_an_explicit_error() {
+    use drust_sandbox::SandboxMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut layers = standard_layers(dir.path());
+    layers.push(
+        Bundle::parse(
+            r#"
+[[plugins]]
+id = "runtime-sandbox"
+plugin = "runtime-sandbox"
+kind = "runtime"
+
+[plugins.config]
+backend = "windows"
+"#,
+        )
+        .expect("sandbox override layer parses"),
+    );
+    let mut config = base_config(dir.path());
+    config.sandbox = SandboxMode::WorkspaceWrite {
+        root: dir.path().to_path_buf(),
+    };
+
+    let error = Runtime::assemble_with(&config, &layers)
+        .await
+        .expect_err("windows backend is unavailable off windows");
+    assert!(matches!(error, RuntimeError::Sandbox(_)), "{error}");
 }

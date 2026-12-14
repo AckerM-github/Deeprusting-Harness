@@ -280,11 +280,16 @@ headless 不再自己决定工具集、MCP、委派、沙箱、提示词，也�
 |---|---|---|---|
 | ProviderPlugin | `runtime-provider` | — | `LlmService` |
 | ToolsPlugin | `runtime-tools` | provider | `ToolsService`（preset/内置 → MCP → 委派） |
-| PolicyPlugin | `runtime-policy` | tools | `PolicyService`（审批/沙箱/提问/压缩/裁剪/标题） |
+| ApprovalPlugin | `runtime-approval` | — | `ApprovalService`（审批策略） |
+| SandboxPlugin | `runtime-sandbox` | — | `SandboxService`（后端可选：auto / path-guard / windows，fail-closed） |
+| AskerPlugin | `runtime-asker` | — | `AskerService`（可缺省：删行后无人可问） |
+| CompactionPlugin | `runtime-compaction` | — | `CompactionService`（可缺省：删行后关闭压缩） |
+| PrunePlugin | `runtime-prune` | — | `PruneService`（工具结果剪枝策略） |
+| AutoTitlePlugin | `runtime-auto-title` | — | `AutoTitleService`（可缺省：删行后关闭自动标题） |
 | PromptPlugin | `runtime-prompt` | — | `PromptService`（系统提示 + 每轮上下文） |
 | SessionPlugin | `runtime-session` | — | `SessionService`（会话打开、读取、折叠） |
 | TelemetryPlugin | `runtime-telemetry` | — | `TelemetryService`（遥测 + observer fanout） |
-| AgentPlugin | `runtime-agent` | provider/tools/policy/prompt（可选 telemetry） | `AgentService`（`Arc<dyn Agent>`） |
+| AgentPlugin | `runtime-agent` | provider/tools/prompt/approval/sandbox/prune（可选 telemetry/asker/compaction/auto-title） | `AgentService`（`Arc<dyn Agent>`） |
 | ProjectionPlugin | `runtime-projection` | — | `ProjectionService` |
 | McpPlugin | `runtime-mcp` | — | `McpService`（真正的连接在 tools 行） |
 

@@ -8,9 +8,11 @@ use drust_agent::{ApprovalPolicy, CompactionPolicy, PrunePolicy, TitlePolicy};
 use drust_kernel::{Kernel, KernelError, Mounted};
 use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest};
 use drust_runtime::{
-    assemble, ApprovalMode, LlmService, PolicyPlugin, PolicyService, PromptPlugin, PromptService,
-    ProviderPlugin, RuntimeConfig, RuntimeError, ToolsPlugin, ToolsService, APPROVAL_TIMEOUT,
-    POLICY_PLUGIN_ID, PROMPT_PLUGIN_ID, PROVIDER_PLUGIN_ID, TOOLS_PLUGIN_ID,
+    assemble, AgentPlugin, AgentService, ApprovalMode, ApprovalPlugin, ApprovalService, LlmService,
+    PromptPlugin, PromptService, ProviderPlugin, PrunePlugin, PruneService, RuntimeConfig,
+    RuntimeError, SandboxPlugin, SandboxService, ToolsPlugin, ToolsService, AGENT_PLUGIN_ID,
+    APPROVAL_PLUGIN_ID, APPROVAL_TIMEOUT, PROMPT_PLUGIN_ID, PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID,
+    SANDBOX_PLUGIN_ID, TOOLS_PLUGIN_ID,
 };
 use drust_sandbox::SandboxMode;
 
@@ -158,21 +160,16 @@ async fn approval_modes_map_to_the_expected_policies() {
 async fn a_plugin_with_a_missing_requirement_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let config = base_config(dir.path());
-    let provider = config.provider.clone().unwrap();
-    let policy = PolicyPlugin::build(&config).unwrap();
-    let prompt = PromptPlugin::build(&config);
 
     let error = Kernel::builder()
-        .mount(Mounted::bare(ProviderPlugin::new(provider)))
-        .mount(Mounted::bare(policy))
-        .mount(Mounted::bare(prompt))
+        .mount(Mounted::bare(AgentPlugin::build(&config)))
         .build()
         .unwrap_err();
 
     match error {
         KernelError::UnknownRequirement { plugin, missing } => {
-            assert_eq!(plugin, POLICY_PLUGIN_ID);
-            assert_eq!(missing, TOOLS_PLUGIN_ID);
+            assert_eq!(plugin, AGENT_PLUGIN_ID);
+            assert_eq!(missing, PROVIDER_PLUGIN_ID);
         }
         other => panic!("unexpected kernel error: {other}"),
     }
@@ -185,13 +182,23 @@ async fn the_kernel_applies_plugins_in_dependency_order() {
     let config = base_config(dir.path());
     let provider = config.provider.clone().unwrap();
     let tools = ToolsPlugin::build(&config, &provider).await.unwrap();
-    let policy = PolicyPlugin::build(&config).unwrap();
     let prompt = PromptPlugin::build(&config);
+    let approval = ApprovalPlugin::new(ApprovalService {
+        policy: config.approval_policy(),
+    });
+    let sandbox = SandboxPlugin::new(SandboxService { sandbox: None });
+    let prune = PrunePlugin::new(PruneService {
+        policy: config.prune,
+    });
+    let agent = AgentPlugin::build(&config);
 
     // 故意把挂载顺序打乱：依赖顺序必须由 requires 决定，而不是由挂载顺序。
     let kernel = Kernel::builder()
-        .mount(Mounted::bare(policy))
+        .mount(Mounted::bare(agent))
         .mount(Mounted::bare(prompt))
+        .mount(Mounted::bare(prune))
+        .mount(Mounted::bare(sandbox))
+        .mount(Mounted::bare(approval))
         .mount(Mounted::bare(tools))
         .mount(Mounted::bare(ProviderPlugin::new(provider)))
         .build()
@@ -203,8 +210,11 @@ async fn the_kernel_applies_plugins_in_dependency_order() {
         vec![
             PROVIDER_PLUGIN_ID,
             TOOLS_PLUGIN_ID,
-            POLICY_PLUGIN_ID,
             PROMPT_PLUGIN_ID,
+            APPROVAL_PLUGIN_ID,
+            SANDBOX_PLUGIN_ID,
+            PRUNE_PLUGIN_ID,
+            AGENT_PLUGIN_ID,
         ]
     );
 }
@@ -216,28 +226,44 @@ async fn dispose_clears_every_runtime_service() {
     let config = base_config(dir.path());
     let provider = config.provider.clone().unwrap();
     let tools = ToolsPlugin::build(&config, &provider).await.unwrap();
-    let policy = PolicyPlugin::build(&config).unwrap();
     let prompt = PromptPlugin::build(&config);
+    let approval = ApprovalPlugin::new(ApprovalService {
+        policy: config.approval_policy(),
+    });
+    let sandbox = SandboxPlugin::new(SandboxService { sandbox: None });
+    let prune = PrunePlugin::new(PruneService {
+        policy: config.prune,
+    });
+    let agent = AgentPlugin::build(&config);
 
     let mut kernel = Kernel::builder()
         .mount(Mounted::bare(ProviderPlugin::new(provider)))
         .mount(Mounted::bare(tools))
-        .mount(Mounted::bare(policy))
+        .mount(Mounted::bare(approval))
+        .mount(Mounted::bare(sandbox))
+        .mount(Mounted::bare(prune))
+        .mount(Mounted::bare(agent))
         .mount(Mounted::bare(prompt))
         .build()
         .unwrap();
 
     assert!(kernel.get::<LlmService>().is_some());
     assert!(kernel.services().get::<ToolsService>().is_some());
-    assert!(kernel.get::<PolicyService>().is_some());
+    assert!(kernel.get::<ApprovalService>().is_some());
+    assert!(kernel.get::<SandboxService>().is_some());
+    assert!(kernel.get::<PruneService>().is_some());
     assert!(kernel.get::<PromptService>().is_some());
+    assert!(kernel.get::<AgentService>().is_some());
 
     kernel.dispose();
 
     assert!(kernel.get::<LlmService>().is_none());
     assert!(kernel.services().get::<ToolsService>().is_none());
-    assert!(kernel.get::<PolicyService>().is_none());
+    assert!(kernel.get::<ApprovalService>().is_none());
+    assert!(kernel.get::<SandboxService>().is_none());
+    assert!(kernel.get::<PruneService>().is_none());
     assert!(kernel.get::<PromptService>().is_none());
+    assert!(kernel.get::<AgentService>().is_none());
 }
 
 // 打开 subagents 后工具集恰好多出 subagent 与 team 两个，名字与数量都校验。
