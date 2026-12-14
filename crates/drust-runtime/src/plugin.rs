@@ -15,13 +15,14 @@ use drust_agent::{
 use drust_core::SessionId;
 use drust_kernel::{Ctx, Plugin};
 use drust_llm::{LlmProvider, ProviderRegistry, ProviderSpec};
+use drust_plugin_schema::runtime_row_schema;
 use drust_presets::{ToolHost, HOST_PLUGIN_ID};
 use drust_ptc::{CodeRunner, PtcExecutor, RunCodeTool};
 use drust_sandbox::{Sandbox, SandboxMode};
 use drust_schedule::ScheduleService;
 use drust_team::{ParentInfo, SubagentHost, TeamService};
 use drust_tools::Registry;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::config::SandboxBackend;
 use crate::config::{RuntimeConfig, RuntimeError};
@@ -67,6 +68,14 @@ pub const MCP_PLUGIN_ID: &str = "runtime-mcp";
 pub const PTC_PLUGIN_ID: &str = "runtime-ptc";
 /// 调度插件的 id。
 pub const SCHEDULE_PLUGIN_ID: &str = "runtime-schedule";
+
+/// 取 runtime 行在共享 schema 目录里的配置 schema。
+///
+/// 所有静态 runtime 插件都从这里暴露 schema，插件页清单（drust-presets）读的是
+/// 同一份目录；未登记的 runtime 行在装配期会被显式拒绝，而不是拿到 None。
+fn row_schema(plugin: &'static str) -> Option<Value> {
+    runtime_row_schema(plugin)
+}
 
 /// 类型化服务：当前 provider。
 #[derive(Clone)]
@@ -223,7 +232,11 @@ impl Plugin for ProviderPlugin {
     }
 
     fn schema(&self) -> Option<Value> {
-        self.schema.clone()
+        // 从候选工厂构建时用候选声明的 schema（含 const kind）；注入实例没有 spec，
+        // 用共享目录里的 provider 行 schema 兜底，保证这一行始终可被插件页编辑。
+        self.schema
+            .clone()
+            .or_else(|| row_schema(PROVIDER_PLUGIN_ID))
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
@@ -243,6 +256,10 @@ pub struct ToolsPlugin;
 impl Plugin for ToolsPlugin {
     fn id(&self) -> &'static str {
         TOOLS_PLUGIN_ID
+    }
+
+    fn schema(&self) -> Option<Value> {
+        row_schema(TOOLS_PLUGIN_ID)
     }
 
     fn requires(&self) -> &'static [&'static str] {
@@ -303,6 +320,10 @@ impl TeamPlugin {
 impl Plugin for TeamPlugin {
     fn id(&self) -> &'static str {
         TEAM_PLUGIN_ID
+    }
+
+    fn schema(&self) -> Option<Value> {
+        row_schema(TEAM_PLUGIN_ID)
     }
 
     fn requires(&self) -> &'static [&'static str] {
@@ -437,25 +458,7 @@ impl Plugin for PtcPlugin {
     }
 
     fn schema(&self) -> Option<Value> {
-        Some(json!({
-            "type": "object",
-            "properties": {
-                "enabled": {
-                    "type": "boolean",
-                    "description": "Enable PTC even when the host did not request it with --ptc."
-                },
-                "backend": {
-                    "type": "string",
-                    "description": "CodeRunner backend name, for example node."
-                },
-                "timeout_ms": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Time limit for one run_code program in milliseconds."
-                }
-            },
-            "additionalProperties": false
-        }))
+        row_schema(PTC_PLUGIN_ID)
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
@@ -502,6 +505,10 @@ impl Plugin for ApprovalPlugin {
         APPROVAL_PLUGIN_ID
     }
 
+    fn schema(&self) -> Option<Value> {
+        row_schema(APPROVAL_PLUGIN_ID)
+    }
+
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
         ctx.provide(self.service.clone());
         Ok(())
@@ -523,6 +530,10 @@ impl SandboxPlugin {
 impl Plugin for SandboxPlugin {
     fn id(&self) -> &'static str {
         SANDBOX_PLUGIN_ID
+    }
+
+    fn schema(&self) -> Option<Value> {
+        row_schema(SANDBOX_PLUGIN_ID)
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
@@ -548,6 +559,10 @@ impl Plugin for AskerPlugin {
         ASKER_PLUGIN_ID
     }
 
+    fn schema(&self) -> Option<Value> {
+        row_schema(ASKER_PLUGIN_ID)
+    }
+
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
         ctx.provide(self.service.clone());
         Ok(())
@@ -569,6 +584,10 @@ impl CompactionPlugin {
 impl Plugin for CompactionPlugin {
     fn id(&self) -> &'static str {
         COMPACTION_PLUGIN_ID
+    }
+
+    fn schema(&self) -> Option<Value> {
+        row_schema(COMPACTION_PLUGIN_ID)
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
@@ -594,6 +613,10 @@ impl Plugin for PrunePlugin {
         PRUNE_PLUGIN_ID
     }
 
+    fn schema(&self) -> Option<Value> {
+        row_schema(PRUNE_PLUGIN_ID)
+    }
+
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
         ctx.provide(self.service.clone());
         Ok(())
@@ -615,6 +638,10 @@ impl AutoTitlePlugin {
 impl Plugin for AutoTitlePlugin {
     fn id(&self) -> &'static str {
         AUTO_TITLE_PLUGIN_ID
+    }
+
+    fn schema(&self) -> Option<Value> {
+        row_schema(AUTO_TITLE_PLUGIN_ID)
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
@@ -644,16 +671,7 @@ impl Plugin for WorkspacePlugin {
     }
 
     fn schema(&self) -> Option<Value> {
-        Some(serde_json::json!({
-            "type": "object",
-            "properties": {
-                "workspace_diff": {
-                    "type": "boolean",
-                    "description": "覆盖 RuntimeConfig::workspace_diff；false 时本轮不产生 workspace.changed 事件。"
-                }
-            },
-            "additionalProperties": false
-        }))
+        row_schema(WORKSPACE_PLUGIN_ID)
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
@@ -700,6 +718,10 @@ impl PromptPlugin {
 impl Plugin for PromptPlugin {
     fn id(&self) -> &'static str {
         PROMPT_PLUGIN_ID
+    }
+
+    fn schema(&self) -> Option<Value> {
+        row_schema(PROMPT_PLUGIN_ID)
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
@@ -795,6 +817,10 @@ impl Plugin for AgentPlugin {
         AGENT_PLUGIN_ID
     }
 
+    fn schema(&self) -> Option<Value> {
+        row_schema(AGENT_PLUGIN_ID)
+    }
+
     fn requires(&self) -> &'static [&'static str] {
         &[
             PROVIDER_PLUGIN_ID,
@@ -842,6 +868,10 @@ impl Plugin for SessionPlugin {
         SESSION_PLUGIN_ID
     }
 
+    fn schema(&self) -> Option<Value> {
+        row_schema(SESSION_PLUGIN_ID)
+    }
+
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
         ctx.provide(self.service.clone());
         Ok(())
@@ -865,6 +895,10 @@ impl Plugin for TelemetryPlugin {
         TELEMETRY_PLUGIN_ID
     }
 
+    fn schema(&self) -> Option<Value> {
+        row_schema(TELEMETRY_PLUGIN_ID)
+    }
+
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
         ctx.provide(self.service.clone());
         Ok(())
@@ -886,6 +920,10 @@ impl ProjectionPlugin {
 impl Plugin for ProjectionPlugin {
     fn id(&self) -> &'static str {
         PROJECTION_PLUGIN_ID
+    }
+
+    fn schema(&self) -> Option<Value> {
+        row_schema(PROJECTION_PLUGIN_ID)
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
@@ -917,12 +955,7 @@ impl Plugin for SchedulePlugin {
     }
 
     fn schema(&self) -> Option<Value> {
-        Some(json!({
-            "type": "object",
-            "description": "runtime-schedule 行不需要配置；删掉本行即关闭调度能力（Runtime.schedule 为 None）。",
-            "properties": {},
-            "additionalProperties": false
-        }))
+        row_schema(SCHEDULE_PLUGIN_ID)
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {

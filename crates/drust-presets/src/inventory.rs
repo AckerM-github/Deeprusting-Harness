@@ -1,7 +1,8 @@
 //! 插件清单：给宿主展示「预设实际装配了哪些行」，以及写回用户层补丁。
 //!
-//! 负责：按与运行期相同的三层叠加规则读出合并后的行、给工具行附上 JSON Schema、
-//! 把界面上改过的配置写成 plugins.toml 补丁；不负责实例化运行时服务，也不改内置预设。
+//! 负责：按与运行期相同的三层叠加规则读出合并后的行、给工具行与 runtime 行都附上
+//! JSON Schema、把界面上改过的配置写成 plugins.toml 补丁；不负责实例化运行时
+//! 服务，也不改内置预设。
 //! 关键不变量：读取只读、绝不创建文件；写回只动 plugins.toml（临时文件 + rename），
 //! 保存的行与其它行按 id 合并补丁，不会丢掉文件里已有的条目。
 
@@ -14,7 +15,7 @@ use serde_json::Value;
 use crate::error::PresetError;
 use crate::preset;
 
-/// 清单里的一行：来自合并后的层，附上工具行的 schema。
+/// 清单里的一行：来自合并后的层，附上该行的配置 schema。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PluginRow {
     /// 插件 id，也是跨层补丁的键。
@@ -27,14 +28,16 @@ pub struct PluginRow {
     pub critical: bool,
     /// 合并后的配置。
     pub config: Value,
-    /// 工具行的配置 schema；运行时行或工厂没给 schema 时为 None。
+    /// 该行的配置 schema：工具行来自工具工厂插件，runtime 行来自共享 schema 目录；
+    /// 都没有时为 None（runtime 行缺 schema 会进 report.error）。
     pub schema: Option<Value>,
 }
 
 /// 一次装配预检的结果：哪些行被应用、哪些被跳过、失败原因。
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct PluginReport {
-    /// 实际 apply 成功的插件 id，按执行顺序。
+    /// 已识别并可编辑的行 id，按合并后的行顺序：工具行通过工具行工厂预检，runtime
+    /// 行有已登记的 schema。
     pub applied: Vec<String>,
     /// 工厂缺失但 critical = false，被跳过的 id。
     pub skipped: Vec<String>,
@@ -56,9 +59,10 @@ pub struct PluginInventory {
 /// 读出预设的插件清单。
 ///
 /// 工具行会通过工具行工厂构建一次插件（只读、不建文件）以取到与运行期一致的
-/// schema；运行时行只列配置，schema 目前恒为 None（它们的 apply 需要 provider
-/// 等真实服务，由运行时装配器负责）。工具行工厂缺失或配置非法时 report.error
-/// 带错误文本，行清单仍返回。
+/// schema；runtime 行的 schema 从 [`drust_plugin_schema::runtime_row_schema`] 的共享
+/// 目录读取（runtime 装配器用同一份目录做 `Plugin::schema()` 与配置校验）。工具行
+/// 工厂缺失/配置非法，或 runtime 行没有登记 schema 时 report.error 带错误文本，
+/// 行清单仍返回。
 ///
 /// # Errors
 ///
@@ -81,31 +85,42 @@ pub fn inventory(data_dir: Option<&Path>, name: &str) -> Result<PluginInventory,
 
     let mut report = PluginReport::default();
     for row in &mut rows {
-        if row.kind != "tool" {
-            continue;
-        }
-        match crate::tools::build_tool_plugin(&row.plugin, &row.config) {
-            Ok(Some(plugin)) => {
-                row.schema = plugin.schema();
-                report.applied.push(row.id.clone());
-            }
-            Ok(None) => {
-                if row.critical {
-                    if report.error.is_none() {
-                        report.error = Some(format!(
-                            "missing tool factory {} for row {}",
-                            row.plugin, row.id
-                        ));
+        match row.kind.as_str() {
+            "tool" => match crate::tools::build_tool_plugin(&row.plugin, &row.config) {
+                Ok(Some(plugin)) => {
+                    row.schema = plugin.schema();
+                    report.applied.push(row.id.clone());
+                }
+                Ok(None) => {
+                    if row.critical {
+                        if report.error.is_none() {
+                            report.error = Some(format!(
+                                "missing tool factory {} for row {}",
+                                row.plugin, row.id
+                            ));
+                        }
+                    } else {
+                        report.skipped.push(row.id.clone());
                     }
-                } else {
-                    report.skipped.push(row.id.clone());
+                }
+                Err(error) => {
+                    if report.error.is_none() {
+                        report.error = Some(error.to_string());
+                    }
+                }
+            },
+            "runtime" => {
+                row.schema = drust_plugin_schema::runtime_row_schema(&row.plugin);
+                if row.schema.is_some() {
+                    report.applied.push(row.id.clone());
+                } else if report.error.is_none() {
+                    report.error = Some(format!(
+                        "runtime plugin {} for row {} has no config schema",
+                        row.plugin, row.id
+                    ));
                 }
             }
-            Err(error) => {
-                if report.error.is_none() {
-                    report.error = Some(error.to_string());
-                }
-            }
+            _ => {}
         }
     }
 

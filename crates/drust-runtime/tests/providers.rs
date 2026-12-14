@@ -221,15 +221,20 @@ async fn an_injected_provider_instance_wins_over_the_row_config() {
         .await
         .expect("an injected provider must bypass the row");
     assert_eq!(runtime.provider.name(), "injected");
-    // 注入实例没有候选工厂，schema 保持为空而不是瞎编一个。
+    // 注入实例没有候选工厂，但 runtime-provider 行仍要有可编辑的通用行 schema；
+    // 它来自共享目录，不冒充任何具体候选的 schema（因此没有 const kind）。
     let schemas = runtime.plugin_schemas();
     let (_, schema) = schemas
         .iter()
         .find(|(id, _)| *id == PROVIDER_PLUGIN_ID)
         .expect("the provider row has a schema slot");
+    let schema = schema
+        .as_ref()
+        .expect("an injected instance still exposes the row schema");
+    assert_eq!(schema["properties"]["kind"]["type"], "string");
     assert!(
-        schema.is_none(),
-        "an injected instance has no candidate schema"
+        schema["properties"]["kind"].get("const").is_none(),
+        "the fallback row schema must not pretend to be one candidate"
     );
 }
 

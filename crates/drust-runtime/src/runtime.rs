@@ -9,6 +9,7 @@ use drust_agent::{
 };
 use drust_kernel::{valid_plugin_id, Bundle, BundleEntry, Kernel, Mounted, Plugin, PluginKind};
 use drust_llm::{LlmProvider, ProviderRegistry, ProviderSpec};
+use drust_presets::HOST_PLUGIN_ID;
 use drust_sandbox::Sandbox;
 use drust_schedule::ScheduleService;
 use drust_session::{EventIds, EventKind, McpServerData, SessionWriter};
@@ -274,9 +275,15 @@ impl Runtime {
         self.kernel.build_report()
     }
 
-    /// 每个插件行按执行顺序的配置 schema；没有 schema 的行是 None。
+    /// 每个插件行按执行顺序的配置 schema（工具行与 runtime 行；内部 HostPlugin 不在
+    /// 此列）。runtime 行在装配期已被要求必须有 schema，因此正常情况下每一项都是
+    /// Some；没有 schema 的自定义工具行才会是 None。
     pub fn plugin_schemas(&self) -> Vec<(&'static str, Option<serde_json::Value>)> {
-        self.kernel.plugin_schemas()
+        self.kernel
+            .plugin_schemas()
+            .into_iter()
+            .filter(|(id, _)| *id != HOST_PLUGIN_ID)
+            .collect()
     }
 
     /// 用内置能力层与选中的工具预设装配运行时。
@@ -423,6 +430,13 @@ impl Runtime {
                         actual: plugin.id().to_string(),
                     },
                 ));
+            }
+            // runtime 行必须能被插件页发现与校验：没有 schema 的 runtime 插件不允许。
+            // 工具行的 schema 由工具行工厂决定；这里只约束 runtime 能力行。
+            if row.kind == PluginKind::Runtime && plugin.schema().is_none() {
+                return Err(RuntimeError::MissingSchema {
+                    plugin: row.id.clone(),
+                });
             }
             built.push((row, plugin));
         }

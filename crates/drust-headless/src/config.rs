@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use drust_agent::{Approver, BudgetLimits, CompactionPolicy, DenyAll};
+use drust_agent::{Approver, BudgetLimits, CompactionPolicy};
 use drust_runtime::drust_sandbox::SandboxMode;
 use drust_runtime::OutputMode;
 use drust_runtime::ProviderSpec;
@@ -221,23 +221,6 @@ impl HeadlessConfig {
     /// 数据目录路径，供提示信息展示。
     pub fn root(&self) -> &Path {
         &self.data_dir
-    }
-
-    /// 本配置要求的审批策略。
-    pub fn approval_policy(&self) -> drust_agent::ApprovalPolicy {
-        match self.approval {
-            ApprovalMode::Allow => drust_agent::ApprovalPolicy::Allow,
-            ApprovalMode::Deny => drust_agent::ApprovalPolicy::Deny,
-            ApprovalMode::Ask => drust_agent::ApprovalPolicy::Ask {
-                approver: self.approver.clone().unwrap_or_else(|| Arc::new(DenyAll)),
-                timeout: Some(APPROVAL_TIMEOUT),
-            },
-        }
-    }
-
-    /// 有 UI 时由 embedder 提供的问题回答通道。
-    pub fn question_asker(&self) -> Option<Arc<dyn drust_agent::QuestionAsker>> {
-        self.asker.clone()
     }
 
     /// 把 headless 配置映射成运行时配置，交给 `Runtime::build` 装配。

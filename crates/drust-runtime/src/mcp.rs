@@ -176,6 +176,10 @@ impl Plugin for McpPlugin {
         MCP_PLUGIN_ID
     }
 
+    fn schema(&self) -> Option<Value> {
+        drust_plugin_schema::runtime_row_schema(MCP_PLUGIN_ID)
+    }
+
     fn requires(&self) -> &'static [&'static str] {
         // 工具注册进共享宿主；宿主由 preset-host 插件提供。
         &[HOST_PLUGIN_ID]

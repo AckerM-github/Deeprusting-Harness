@@ -26,9 +26,76 @@ fn inventory_lists_tool_and_runtime_rows_with_schemas() {
         .find(|row| row.id == "runtime-telemetry")
         .expect("runtime row");
     assert_eq!(telemetry.kind, "runtime");
-    assert!(telemetry.schema.is_none());
+    let schema = telemetry
+        .schema
+        .as_ref()
+        .expect("runtime rows carry a schema");
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["properties"]["output"]["type"], "string");
     assert!(found.report.error.is_none());
     assert!(found.report.applied.iter().any(|id| id == "tool-shell"));
+    assert!(found
+        .report
+        .applied
+        .iter()
+        .any(|id| id == "runtime-telemetry"));
+}
+
+#[test]
+fn every_standard_and_minimal_row_is_discoverable_with_a_schema() {
+    let dir = data_dir();
+    for name in ["standard", "minimal"] {
+        let found = inventory(Some(dir.path()), name).expect("inventory");
+        assert!(
+            found.report.error.is_none(),
+            "{name}: {:?}",
+            found.report.error
+        );
+        assert!(!found.rows.is_empty(), "{name} has rows");
+        for row in &found.rows {
+            let schema = row
+                .schema
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name} row {} has no schema", row.id));
+            assert_eq!(schema["type"], "object", "{name}/{}", row.id);
+            assert_eq!(
+                schema["additionalProperties"], false,
+                "{name}/{} must reject unknown fields",
+                row.id
+            );
+            assert!(
+                schema["properties"].is_object(),
+                "{name}/{} lacks properties",
+                row.id
+            );
+        }
+        // 清单里的每一行都应被识别：工具行通过工厂预检，runtime 行有登记 schema。
+        assert_eq!(found.report.applied.len(), found.rows.len(), "{name}");
+    }
+}
+
+#[test]
+fn a_runtime_row_without_a_registered_schema_is_reported() {
+    let dir = data_dir();
+    std::fs::write(
+        dir.path().join("plugins.toml"),
+        "[[plugins]]\nid = \"runtime-mystery\"\nplugin = \"runtime-mystery\"\nkind = \"runtime\"\ncritical = false\n",
+    )
+    .expect("seed user layer");
+
+    let found = inventory(Some(dir.path()), "standard").expect("inventory");
+    let error = found
+        .report
+        .error
+        .expect("missing runtime schema is reported");
+    assert!(error.contains("runtime-mystery"), "{error}");
+    let row = found
+        .rows
+        .iter()
+        .find(|row| row.id == "runtime-mystery")
+        .expect("row stays listed");
+    assert!(row.schema.is_none());
 }
 
 #[test]
@@ -51,6 +118,26 @@ fn saving_a_patch_writes_the_user_layer_and_takes_effect() {
         .find(|row| row.id == "tool-shell")
         .expect("tool-shell");
     assert_eq!(shell.config["require_approval"], json!(false));
+}
+
+#[test]
+fn saving_a_runtime_row_patch_writes_the_user_layer() {
+    let dir = data_dir();
+    let patch = PluginPatch {
+        id: "runtime-approval".to_string(),
+        config: json!({ "approval": "deny" }),
+    };
+    save_plugin_patch(dir.path(), "standard", &[patch]).expect("save");
+    let after = inventory(Some(dir.path()), "standard").expect("inventory");
+    let approval = after
+        .rows
+        .iter()
+        .find(|row| row.id == "runtime-approval")
+        .expect("runtime-approval");
+    assert_eq!(approval.config["approval"], json!("deny"));
+    assert!(approval.schema.is_some(), "runtime rows stay editable");
+    let text = std::fs::read_to_string(dir.path().join("plugins.toml")).expect("read layer");
+    assert!(text.contains("runtime-approval"), "{text}");
 }
 
 #[test]

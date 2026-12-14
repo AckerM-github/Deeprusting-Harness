@@ -99,6 +99,10 @@ impl Plugin for GoalPlugin {
         GOAL_PLUGIN_ID
     }
 
+    fn schema(&self) -> Option<Value> {
+        drust_plugin_schema::runtime_row_schema(GOAL_PLUGIN_ID)
+    }
+
     fn optional_requires(&self) -> &'static [&'static str] {
         &[SESSION_PLUGIN_ID]
     }

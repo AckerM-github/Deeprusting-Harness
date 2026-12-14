@@ -151,6 +151,36 @@ fn config(root: &Path, base_url: &str) -> HeadlessConfig {
     }
 }
 
+// 宿主只转发配置：limits / ptc / workspace_diff 等开关原样进入 RuntimeConfig，
+// 能力本身仍由 runtime 行装配（headless 不构造执行器或工具）。
+#[test]
+fn runtime_config_forwards_host_limits_ptc_and_workspace_switches() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut config = config(dir.path(), "http://127.0.0.1:1/v1");
+    config.limits.max_steps = Some(7);
+    config.limits.max_tokens = Some(1234);
+    config.ptc = true;
+    config.workspace_diff = false;
+    config.mcp = false;
+    config.subagents = false;
+    config.plan_mode = true;
+    config.goal_rounds = 3;
+
+    let runtime = config.runtime_config(config.provider(), None);
+    assert_eq!(runtime.limits.max_steps, Some(7));
+    assert_eq!(runtime.limits.max_tokens, Some(1234));
+    assert!(runtime.ptc);
+    assert!(!runtime.workspace_diff);
+    assert!(!runtime.mcp);
+    assert!(!runtime.subagents);
+    assert!(runtime.plan_mode);
+    assert_eq!(runtime.goal_rounds, 3);
+    // 宿主不注入后端/调度实例：这些能力由 runtime 行或嵌入方按需提供。
+    assert!(runtime.ptc_backend.is_none());
+    assert!(runtime.ptc_runners.is_none());
+    assert!(runtime.schedule_service.is_none());
+}
+
 // 按行读文本文件；日志与 trace 都是 JSONL，一行一个事件。
 fn read_lines(path: &Path) -> Vec<String> {
     std::fs::read_to_string(path)

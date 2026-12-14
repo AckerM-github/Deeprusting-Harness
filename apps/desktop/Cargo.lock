@@ -886,11 +886,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "drust-plugin-schema"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "drust-presets"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "drust-kernel",
+ "drust-plugin-schema",
  "drust-ptc",
  "drust-tools",
  "drust-tools-builtin",
@@ -942,6 +950,7 @@ dependencies = [
  "drust-llm",
  "drust-llm-catalog",
  "drust-mcp",
+ "drust-plugin-schema",
  "drust-presets",
  "drust-projection",
  "drust-prompt",

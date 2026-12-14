@@ -258,6 +258,16 @@ struct AgentRowConfig {}
 #[serde(default, deny_unknown_fields)]
 struct ScheduleRowConfig {}
 
+/// session 行目前没有行配置：会话存储来自 [RuntimeConfig] 与数据目录。
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SessionRowConfig {}
+
+/// projection 行目前没有行配置：投影注册表固定内置。
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ProjectionRowConfig {}
+
 /// PTC 行的可选配置：是否启用与用哪个 CodeRunner 后端。
 ///
 /// 字段全部可选；`enabled` 缺省按宿主开关 [RuntimeConfig::ptc] 判定，`backend`
@@ -613,11 +623,8 @@ impl RuntimeFactory for SessionFactory {
         SESSION_PLUGIN_ID
     }
 
-    async fn build(
-        &self,
-        env: &BuildEnv,
-        _config: &Value,
-    ) -> Result<Box<dyn Plugin>, RuntimeError> {
+    async fn build(&self, env: &BuildEnv, config: &Value) -> Result<Box<dyn Plugin>, RuntimeError> {
+        let _: SessionRowConfig = row_config(SESSION_PLUGIN_ID, config)?;
         Ok(Box::new(SessionPlugin::new(env.session.clone())))
     }
 }
@@ -665,8 +672,9 @@ impl RuntimeFactory for ProjectionFactory {
     async fn build(
         &self,
         _env: &BuildEnv,
-        _config: &Value,
+        config: &Value,
     ) -> Result<Box<dyn Plugin>, RuntimeError> {
+        let _: ProjectionRowConfig = row_config(PROJECTION_PLUGIN_ID, config)?;
         Ok(Box::new(ProjectionPlugin::new(ProjectionService::new())))
     }
 }
@@ -990,5 +998,159 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    // 从 schema 的 properties 生成一份全部字段都出现的样例配置。
+    fn schema_sample(schema: &serde_json::Value) -> serde_json::Value {
+        let properties = schema["properties"]
+            .as_object()
+            .expect("schema has a properties object");
+        let mut sample = serde_json::Map::new();
+        for (name, spec) in properties {
+            sample.insert(name.clone(), schema_sample_value(spec));
+        }
+        serde_json::Value::Object(sample)
+    }
+
+    // 为单个 schema 字段挑一个合法值：枚举取第一个；其余按 type 给最小样例。
+    fn schema_sample_value(spec: &serde_json::Value) -> serde_json::Value {
+        if let Some(values) = spec.get("enum").and_then(serde_json::Value::as_array) {
+            return values
+                .first()
+                .cloned()
+                .expect("an enum schema lists at least one value");
+        }
+        match spec.get("type").and_then(serde_json::Value::as_str) {
+            Some("boolean") => serde_json::json!(true),
+            Some("string") => serde_json::json!("sample"),
+            Some("integer") => {
+                serde_json::json!(spec
+                    .get("minimum")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(1))
+            }
+            Some("number") => {
+                serde_json::json!(spec
+                    .get("minimum")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(1.0))
+            }
+            Some("array") => serde_json::json!([]),
+            Some("object") => serde_json::json!({}),
+            other => panic!("schema field has an unsupported type {other:?}"),
+        }
+    }
+
+    // schema 与行配置结构体必须同源：字段集合一致、schema 样例能被结构体反序列化、
+    // 未知字段被结构体与 additionalProperties=false 同时拒绝。
+    fn assert_row_schema_matches<T>(plugin: &str, probe: serde_json::Value)
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        let schema = drust_plugin_schema::runtime_row_schema(plugin)
+            .unwrap_or_else(|| panic!("{plugin} has no registered schema"));
+        assert_eq!(schema["type"], "object", "{plugin}");
+        assert_eq!(schema["additionalProperties"], false, "{plugin}");
+        let properties = schema["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{plugin} schema lacks properties"));
+        let schema_keys: std::collections::BTreeSet<&str> =
+            properties.keys().map(String::as_str).collect();
+        let probe_keys: std::collections::BTreeSet<&str> = probe
+            .as_object()
+            .unwrap_or_else(|| panic!("{plugin} probe must be an object"))
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            schema_keys, probe_keys,
+            "{plugin}: schema fields drifted from the row config"
+        );
+
+        // schema 能描述的字段都必须被结构体接受（schema ⊆ struct）。
+        let sample = schema_sample(&schema);
+        let _: T = serde_json::from_value(sample.clone()).unwrap_or_else(|error| {
+            panic!("{plugin}: schema sample {sample} rejected by row config: {error}")
+        });
+        // probe 列出结构体的全部字段，用来反向检查结构体字段没有漏进 schema。
+        let _: T = serde_json::from_value(probe.clone()).unwrap_or_else(|error| {
+            panic!("{plugin}: probe {probe} rejected by row config: {error}")
+        });
+        // 未知字段必须被 deny_unknown_fields 拒绝。
+        let mut unknown = sample;
+        unknown["__unknown_field__"] = serde_json::json!(true);
+        assert!(
+            serde_json::from_value::<T>(unknown).is_err(),
+            "{plugin}: unknown field must be rejected by the row config"
+        );
+    }
+
+    #[test]
+    // 每个 runtime 行配置结构体与共享 schema 目录逐字段一致（含空配置行）。
+    fn row_config_structs_match_their_schemas() {
+        assert_row_schema_matches::<ProviderRowConfig>(
+            PROVIDER_PLUGIN_ID,
+            serde_json::json!({
+                "kind": "deepseek",
+                "model": "deepseek-chat",
+                "base_url": "http://localhost/v1",
+                "api_key": "key"
+            }),
+        );
+        assert_row_schema_matches::<ToolsRowConfig>(TOOLS_PLUGIN_ID, serde_json::json!({}));
+        assert_row_schema_matches::<McpRowConfig>(
+            MCP_PLUGIN_ID,
+            serde_json::json!({ "mcp": true }),
+        );
+        assert_row_schema_matches::<TeamRowConfig>(
+            TEAM_PLUGIN_ID,
+            serde_json::json!({ "subagents": true, "async_agents": false }),
+        );
+        assert_row_schema_matches::<GoalRowConfig>(GOAL_PLUGIN_ID, serde_json::json!({}));
+        assert_row_schema_matches::<ApprovalRowConfig>(
+            APPROVAL_PLUGIN_ID,
+            serde_json::json!({ "approval": "deny" }),
+        );
+        assert_row_schema_matches::<SandboxRowConfig>(
+            SANDBOX_PLUGIN_ID,
+            serde_json::json!({ "backend": "path-guard" }),
+        );
+        assert_row_schema_matches::<WorkspaceRowConfig>(
+            WORKSPACE_PLUGIN_ID,
+            serde_json::json!({ "workspace_diff": false }),
+        );
+        assert_row_schema_matches::<PromptRowConfig>(
+            PROMPT_PLUGIN_ID,
+            serde_json::json!({
+                "system": "be brief",
+                "turn_context": "ctx",
+                "plan_mode": true
+            }),
+        );
+        assert_row_schema_matches::<PtcRowConfig>(
+            PTC_PLUGIN_ID,
+            serde_json::json!({ "enabled": true, "backend": "node", "timeout_ms": 1000 }),
+        );
+        assert_row_schema_matches::<ScheduleRowConfig>(SCHEDULE_PLUGIN_ID, serde_json::json!({}));
+        assert_row_schema_matches::<crate::telemetry::TelemetryRowConfig>(
+            TELEMETRY_PLUGIN_ID,
+            serde_json::json!({ "output": "quiet" }),
+        );
+        assert_row_schema_matches::<AgentRowConfig>(AGENT_PLUGIN_ID, serde_json::json!({}));
+        assert_row_schema_matches::<AskerRowConfig>(ASKER_PLUGIN_ID, serde_json::json!({}));
+        assert_row_schema_matches::<CompactionRowConfig>(
+            COMPACTION_PLUGIN_ID,
+            serde_json::json!({}),
+        );
+        assert_row_schema_matches::<PruneRowConfig>(PRUNE_PLUGIN_ID, serde_json::json!({}));
+        assert_row_schema_matches::<AutoTitleRowConfig>(
+            AUTO_TITLE_PLUGIN_ID,
+            serde_json::json!({}),
+        );
+        assert_row_schema_matches::<SessionRowConfig>(SESSION_PLUGIN_ID, serde_json::json!({}));
+        assert_row_schema_matches::<ProjectionRowConfig>(
+            PROJECTION_PLUGIN_ID,
+            serde_json::json!({}),
+        );
     }
 }

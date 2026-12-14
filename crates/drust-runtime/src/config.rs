@@ -433,6 +433,12 @@ pub enum RuntimeError {
         /// 具体的解析错误。
         message: String,
     },
+    /// 某个 runtime 插件没有提供配置 schema：插件页无法展示/编辑它，按契约拒绝装配。
+    #[error("runtime plugin {plugin} exposes no config schema")]
+    MissingSchema {
+        /// 没有 schema 的 runtime 插件 id。
+        plugin: String,
+    },
     /// agent loop 运行失败。
     #[error("agent failed: {0}")]
     Agent(#[from] drust_agent::AgentError),
