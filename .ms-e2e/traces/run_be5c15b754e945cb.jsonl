@@ -1,5 +1,0 @@
-{"kind":"run_started","provider":"deepseek","model":"fake-chat-e2e"}
-{"kind":"model_call","step":1,"duration_ms":3647,"input_tokens":41,"output_tokens":12,"finish_reason":"tool_calls","request_hash":"54d4eb21b0f43d653b11d6f25558bb6a2a7ab61a1a9095b5734a67d6d0bd1feb"}
-{"kind":"tool_call","call_id":"call_848c6af67ace4f24","name":"write_file","duration_ms":0,"is_error":true,"args_hash":"50f1f1e823fc9684947fc577fe08cbb6c0c1cd43560114c78f6d07a1c2945d5d"}
-{"kind":"model_call","step":2,"duration_ms":3625,"input_tokens":58,"output_tokens":24,"finish_reason":"stop","request_hash":"3f43e91fed76c82d41ba375a0bbf653c3388b81edfecd498f222738faadee0dc"}
-{"kind":"run_finished","status":"completed","wall_ms":7340}
