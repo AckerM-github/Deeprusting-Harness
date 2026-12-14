@@ -457,6 +457,7 @@ fn builtin_presets_are_parseable_bundles() {
             "runtime-auto-title",
             "runtime-prompt",
             "runtime-session",
+            "runtime-workspace",
             "runtime-telemetry",
             "runtime-ptc",
             "runtime-agent",
@@ -659,8 +660,8 @@ fn layers_return_the_raw_source_layers_in_order() {
 
     let layers = layers(Some(dir.path()), "standard").expect("layers load");
     assert_eq!(layers.len(), 3);
-    // 内置 standard 层现在同时带工具行（5 条）和运行时行（16 条）。
-    assert_eq!(layers[0].plugins.len(), 21);
+    // 内置 standard 层现在同时带工具行（5 条）和运行时行（17 条）。
+    assert_eq!(layers[0].plugins.len(), 22);
     let tool_ids: Vec<&str> = layers[0]
         .plugins
         .iter()
@@ -697,6 +698,7 @@ fn layers_return_the_raw_source_layers_in_order() {
             "runtime-auto-title",
             "runtime-prompt",
             "runtime-session",
+            "runtime-workspace",
             "runtime-telemetry",
             "runtime-ptc",
             "runtime-agent",

@@ -153,14 +153,14 @@ pub async fn run_turn_with(
     let mut runtime = build_runtime(config, session, observer.clone()).await?;
     let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
     let agent = runtime.agent.0.clone();
-    let mut watch = workspace_watch(config, &writer);
+    let mut watch = workspace_watch(&runtime, &writer);
     let result = agent.run(&mut writer, prompt).await;
     // 失败/中止的轮次也要留下工作区改动，否则卡片只在成功的轮次出现。
     if result.is_err() {
-        let _ = watch.record(&mut writer);
+        record_workspace_best_effort(&mut watch, &mut writer);
     }
     let result = result?;
-    watch.record(&mut writer)?;
+    record_workspace(&mut watch, &mut writer)?;
     let result = drive_goal(
         config,
         &runtime,
@@ -205,11 +205,11 @@ pub async fn run_turn_streaming(
     let progress_pump = tokio::spawn(pump_subagent_progress(progress_events, progress_tx));
     let agent = runtime.agent.0.clone();
     cancel.bind(agent.cancel_handle());
-    let mut watch = workspace_watch(&stream_config, &writer);
+    let mut watch = workspace_watch(&runtime, &writer);
     let first = agent.run(&mut writer, prompt).await;
     let result = match first {
         Ok(result) => {
-            watch.record(&mut writer)?;
+            record_workspace(&mut watch, &mut writer)?;
             drive_goal(
                 &stream_config,
                 &runtime,
@@ -292,9 +292,9 @@ pub async fn run_scheduled_turn_with_cancel(
     let agent = runtime.agent.0.clone();
     // 取消句柄必须在 run 之前绑定，否则启动瞬间的取消会落空。
     cancel.bind(agent.cancel_handle());
-    let mut watch = workspace_watch(config, &writer);
+    let mut watch = workspace_watch(&runtime, &writer);
     let result = agent.run(&mut writer, prompt).await?;
-    watch.record(&mut writer)?;
+    record_workspace(&mut watch, &mut writer)?;
     let result = drive_goal(
         config,
         &runtime,
@@ -330,19 +330,33 @@ pub async fn run_scheduled_turn(
     .await
 }
 
-/// 监视进程工作目录的变化；配置关闭时返回 disabled，非 git 目录也只是记录为空，
-/// 两者都不算错误。
+/// 为本轮从 `runtime.workspace` 服务取 watcher。
+///
+/// 根目录取会话 header 的 cwd；`runtime-workspace` 行被删掉（或服务被关闭）时
+/// 返回 None/disabled，本轮就不记录 workspace 事件，不会报错。
 fn workspace_watch(
-    config: &HeadlessConfig,
+    runtime: &drust_runtime::Runtime,
     writer: &drust_runtime::drust_session::SessionWriter,
-) -> WorkspaceWatch {
-    if !config.workspace_diff {
-        return WorkspaceWatch::disabled();
+) -> Option<WorkspaceWatch> {
+    runtime
+        .workspace
+        .as_ref()
+        .map(|workspace| workspace.watch_for(writer))
+}
+
+/// 记一次本轮工作区快照；没有 workspace 服务时什么都不做。
+fn record_workspace(watch: &mut Option<WorkspaceWatch>, writer: &mut SessionWriter) -> Result<()> {
+    if let Some(watch) = watch.as_mut() {
+        watch.record(writer)?;
     }
-    // 工作区根取会话 header 里的 cwd：桌面同时存在多个会话，用进程 cwd 会把改动
-    // 记到应用启动目录上（打包版尤其明显，exe 所在目录通常不是工程目录）。
-    let root = writer.header().cwd.clone();
-    WorkspaceWatch::new(root)
+    Ok(())
+}
+
+// 失败/中止轮次的工作区改动尽力记录；写日志失败不能盖住原来的 turn 错误。
+fn record_workspace_best_effort(watch: &mut Option<WorkspaceWatch>, writer: &mut SessionWriter) {
+    if let Some(watch) = watch.as_mut() {
+        let _ = watch.record(writer);
+    }
 }
 
 /// 先校验会话 id，再校验配置：这样拼错的 id 会报成 InvalidSessionId，而不是被
@@ -387,13 +401,13 @@ pub async fn resume_turn_with(
     let mut runtime = build_runtime(config, Some(session), observer.clone()).await?;
     let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
     let agent = runtime.agent.0.clone();
-    let mut watch = workspace_watch(config, &writer);
+    let mut watch = workspace_watch(&runtime, &writer);
     let result = agent.resume(&mut writer).await;
     if result.is_err() {
-        let _ = watch.record(&mut writer);
+        record_workspace_best_effort(&mut watch, &mut writer);
     }
     let result = result?;
-    watch.record(&mut writer)?;
+    record_workspace(&mut watch, &mut writer)?;
     Ok(outcome(&writer, result))
 }
 
@@ -433,7 +447,7 @@ async fn drive_goal(
     runtime: &drust_runtime::Runtime,
     agent: &dyn Agent,
     writer: &mut SessionWriter,
-    watch: &mut WorkspaceWatch,
+    watch: &mut Option<WorkspaceWatch>,
     mut result: drust_agent::RunResult,
 ) -> Result<drust_agent::RunResult> {
     let max_rounds = config.goal_rounds;
@@ -445,7 +459,7 @@ async fn drive_goal(
         rounds += 1;
         let prompt = continuation_prompt(&goal, rounds, max_rounds);
         result = agent.run(writer, &prompt).await?;
-        watch.record(writer)?;
+        record_workspace(watch, writer)?;
     }
     Ok(result)
 }

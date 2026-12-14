@@ -25,14 +25,16 @@ use crate::plugin::{
     AgentPlugin, ApprovalPlugin, ApprovalService, AskerPlugin, AskerService, AutoTitlePlugin,
     AutoTitleService, CompactionPlugin, CompactionService, ProjectionPlugin, PromptPlugin,
     ProviderPlugin, PrunePlugin, PruneService, PtcPlugin, SandboxPlugin, SandboxService,
-    SessionPlugin, TeamPlugin, TelemetryPlugin, ToolsPlugin, AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID,
-    ASKER_PLUGIN_ID, AUTO_TITLE_PLUGIN_ID, COMPACTION_PLUGIN_ID, MCP_PLUGIN_ID,
+    SessionPlugin, TeamPlugin, TelemetryPlugin, ToolsPlugin, WorkspacePlugin, AGENT_PLUGIN_ID,
+    APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID, AUTO_TITLE_PLUGIN_ID, COMPACTION_PLUGIN_ID, MCP_PLUGIN_ID,
     PROJECTION_PLUGIN_ID, PROMPT_PLUGIN_ID, PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, PTC_PLUGIN_ID,
     SANDBOX_PLUGIN_ID, SESSION_PLUGIN_ID, TEAM_PLUGIN_ID, TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID,
+    WORKSPACE_PLUGIN_ID,
 };
 use crate::projection::ProjectionService;
 use crate::session::SessionService;
 use crate::telemetry;
+use crate::workspace::WorkspaceService;
 
 /// 构建一个 runtime 插件所需的输入。
 ///
@@ -112,7 +114,7 @@ impl FactoryRegistry {
     }
 
     /// 内置工厂表：provider / tools / 团队 / 审批 / 沙箱 / 提问 / 压缩 / 剪枝 /
-    /// 自动标题 / prompt / session / telemetry / projection / mcp / ptc / agent。
+    /// 自动标题 / prompt / session / workspace / telemetry / projection / mcp / ptc / agent。
     pub fn default_registry() -> Self {
         let mut registry = Self::new();
         registry
@@ -127,6 +129,7 @@ impl FactoryRegistry {
             .register(AutoTitleFactory)
             .register(PromptFactory)
             .register(SessionFactory)
+            .register(WorkspaceFactory)
             .register(TelemetryFactory)
             .register(ProjectionFactory)
             .register(McpFactory)
@@ -215,6 +218,13 @@ struct PruneRowConfig {}
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct AutoTitleRowConfig {}
+
+/// workspace 行的可选配置：覆盖 [RuntimeConfig::workspace_diff] 开关。
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct WorkspaceRowConfig {
+    workspace_diff: Option<bool>,
+}
 
 /// prompt 行的可选配置。
 #[derive(Debug, Default, Deserialize)]
@@ -583,6 +593,23 @@ impl RuntimeFactory for SessionFactory {
 }
 
 struct TelemetryFactory;
+
+struct WorkspaceFactory;
+
+#[async_trait]
+impl RuntimeFactory for WorkspaceFactory {
+    fn id(&self) -> &'static str {
+        WORKSPACE_PLUGIN_ID
+    }
+
+    async fn build(&self, env: &BuildEnv, config: &Value) -> Result<Box<dyn Plugin>, RuntimeError> {
+        let row: WorkspaceRowConfig = row_config(WORKSPACE_PLUGIN_ID, config)?;
+        let enabled = row.workspace_diff.unwrap_or(env.config.workspace_diff);
+        Ok(Box::new(WorkspacePlugin::new(WorkspaceService::new(
+            enabled,
+        ))))
+    }
+}
 
 #[async_trait]
 impl RuntimeFactory for TelemetryFactory {

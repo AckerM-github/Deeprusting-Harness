@@ -142,6 +142,15 @@ plugin = "runtime-session"
 kind = "runtime"
 critical = true
 
+# Per-turn workspace snapshots are optional: removing this row stops
+# workspace.changed events without failing assembly. RuntimeConfig.workspace_diff
+# (and this row's workspace_diff override) can still disable recording.
+[[plugins]]
+id = "runtime-workspace"
+plugin = "runtime-workspace"
+kind = "runtime"
+critical = false
+
 [[plugins]]
 id = "runtime-telemetry"
 plugin = "runtime-telemetry"

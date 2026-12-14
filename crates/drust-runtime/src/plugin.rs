@@ -1,5 +1,5 @@
 //! 能力插件：provider / tools / PTC / 团队 / 审批 / 沙箱 / 提问 / 压缩 / 剪枝 /
-//! 自动标题 / prompt / session / telemetry / projection / agent。
+//! 自动标题 / prompt / session / workspace / telemetry / projection / agent。
 //!
 //! 每个插件在构造时完成自己的准备工作（可能失败），在 `Plugin::apply` 里只
 //! 做一件事：把准备好的结果放进 kernel 服务表。这样 `apply` 永远不会失败，
@@ -29,6 +29,7 @@ use crate::projection::ProjectionService;
 use crate::prompt;
 use crate::session::SessionService;
 use crate::telemetry::TelemetryService;
+use crate::workspace::WorkspaceService;
 
 /// provider 插件的 id。
 pub const PROVIDER_PLUGIN_ID: &str = "runtime-provider";
@@ -54,6 +55,8 @@ pub const AUTO_TITLE_PLUGIN_ID: &str = "runtime-auto-title";
 pub const PROMPT_PLUGIN_ID: &str = "runtime-prompt";
 /// 会话插件的 id。
 pub const SESSION_PLUGIN_ID: &str = "runtime-session";
+/// 工作区插件的 id。
+pub const WORKSPACE_PLUGIN_ID: &str = "runtime-workspace";
 /// 遥测插件的 id。
 pub const TELEMETRY_PLUGIN_ID: &str = "runtime-telemetry";
 /// 投影插件的 id。
@@ -623,6 +626,45 @@ impl AutoTitlePlugin {
 impl Plugin for AutoTitlePlugin {
     fn id(&self) -> &'static str {
         AUTO_TITLE_PLUGIN_ID
+    }
+
+    fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
+        ctx.provide(self.service.clone());
+        Ok(())
+    }
+}
+
+/// 工作区插件：把轮级快照/差异服务放进服务表。
+///
+/// 开关来自 runtime-workspace 行的配置与 `RuntimeConfig::workspace_diff`；行被
+/// 删掉时没有 `WorkspaceService`，宿主据此降级为不产生 `workspace.changed` 事件。
+pub struct WorkspacePlugin {
+    service: WorkspaceService,
+}
+
+impl WorkspacePlugin {
+    /// 用已构造好的工作区服务创建插件。
+    pub fn new(service: WorkspaceService) -> Self {
+        Self { service }
+    }
+}
+
+impl Plugin for WorkspacePlugin {
+    fn id(&self) -> &'static str {
+        WORKSPACE_PLUGIN_ID
+    }
+
+    fn schema(&self) -> Option<Value> {
+        Some(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "workspace_diff": {
+                    "type": "boolean",
+                    "description": "覆盖 RuntimeConfig::workspace_diff；false 时本轮不产生 workspace.changed 事件。"
+                }
+            },
+            "additionalProperties": false
+        }))
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {

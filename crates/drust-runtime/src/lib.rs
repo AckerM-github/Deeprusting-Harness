@@ -15,6 +15,7 @@
 //! - runtime-auto-title：提供 AutoTitleService（可缺省，缺失时关闭自动标题）；
 //! - runtime-prompt：提供 PromptService（系统提示与每轮上下文）；
 //! - runtime-session：提供 SessionService（会话打开、读取、折叠）；
+//! - runtime-workspace：提供 WorkspaceService（每轮工作区快照/diff，可缺省）；
 //! - runtime-telemetry：提供 TelemetryService（遥测 + 调用方 observer 的 fanout）；
 //! - runtime-ptc：提供 PtcService（PTC 执行器与 run_code 工具表；默认关闭）；
 //! - runtime-agent：提供 AgentService（装配好的 AgentLoop，依赖上面四项能力）；
@@ -62,17 +63,18 @@ pub use plugin::{
     AutoTitlePlugin, AutoTitleService, CompactionPlugin, CompactionService, LlmService,
     ProjectionPlugin, PromptPlugin, PromptService, ProviderPlugin, PrunePlugin, PruneService,
     PtcPlugin, PtcService, SandboxPlugin, SandboxService, SessionPlugin, TeamPlugin,
-    TelemetryPlugin, ToolsPlugin, ToolsService, AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID,
-    ASKER_PLUGIN_ID, AUTO_TITLE_PLUGIN_ID, COMPACTION_PLUGIN_ID, MCP_PLUGIN_ID,
+    TelemetryPlugin, ToolsPlugin, ToolsService, WorkspacePlugin, AGENT_PLUGIN_ID,
+    APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID, AUTO_TITLE_PLUGIN_ID, COMPACTION_PLUGIN_ID, MCP_PLUGIN_ID,
     PROJECTION_PLUGIN_ID, PROMPT_PLUGIN_ID, PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, PTC_PLUGIN_ID,
     SANDBOX_PLUGIN_ID, SESSION_PLUGIN_ID, TEAM_PLUGIN_ID, TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID,
+    WORKSPACE_PLUGIN_ID,
 };
 pub use projection::ProjectionService;
 pub use prompt::DEFAULT_PERSONA;
 pub use runtime::{assemble, Runtime};
 pub use session::{FsSessionStore, MemorySessionStore, SessionService, SessionStore};
 pub use telemetry::{TelemetryHooks, TelemetryService};
-pub use workspace::WorkspaceWatch;
+pub use workspace::{WorkspaceService, WorkspaceWatch};
 
 // 依赖 crate 的统一出口：headless 等下游只依赖本 crate，就能拿到这些类型。
 pub use drust_core;

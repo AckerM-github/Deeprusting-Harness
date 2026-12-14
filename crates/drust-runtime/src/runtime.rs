@@ -26,6 +26,7 @@ use crate::plugin::{
 use crate::projection::ProjectionService;
 use crate::session::{FsSessionStore, SessionService};
 use crate::telemetry::{subagent_hooks, TelemetryService};
+use crate::workspace::WorkspaceService;
 
 /// 装配好的运行时：headless 直接把它铺到 AgentLoop 上。
 ///
@@ -66,6 +67,9 @@ pub struct Runtime {
     pub team: Option<TeamService>,
     /// PTC 服务：删掉 runtime-ptc 行后为 None；行存在但关闭时 executor 为 None。
     pub ptc: Option<PtcService>,
+    /// 工作区服务：runtime-workspace 行存在时提供 per-turn 快照入口；
+    /// 删行后为 None（不产生 workspace.changed 事件）。
+    pub workspace: Option<WorkspaceService>,
     /// 本次装配打开的会话写入器；由调用方通过 take_session_writer 取走。
     writer: Option<SessionWriter>,
     /// 装配后的内核：插件装载报告与配置 schema 都留在这里，供桌面插件页读取。
@@ -99,6 +103,10 @@ impl fmt::Debug for Runtime {
             .field("mcp", &self.mcp.is_some())
             .field("team", &self.team.is_some())
             .field("ptc", &self.ptc.as_ref().map(PtcService::enabled))
+            .field(
+                "workspace",
+                &self.workspace.as_ref().map(|service| service.is_enabled()),
+            )
             .field("agent", &"<runtime-agent>")
             .field("writer", &self.writer.is_some())
             .field("kernel", &self.kernel)
@@ -174,6 +182,7 @@ impl Runtime {
         let mcp = kernel.get::<McpService>();
         let team = kernel.get::<TeamService>();
         let ptc = kernel.get::<PtcService>();
+        let workspace = kernel.get::<WorkspaceService>();
         let agent = kernel
             .get::<AgentService>()
             .ok_or(RuntimeError::MissingService {
@@ -220,6 +229,7 @@ impl Runtime {
             mcp: mcp.map(|service| (*service).clone()),
             team: team.map(|service| (*service).clone()),
             ptc: ptc.map(|service| (*service).clone()),
+            workspace: workspace.map(|service| (*service).clone()),
             writer,
             kernel,
         })

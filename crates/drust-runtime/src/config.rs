@@ -110,6 +110,10 @@ pub struct RuntimeConfig {
     pub async_agents: bool,
     /// 是否读取 `<data_dir>/mcp.toml` 并连接 MCP server。
     pub mcp: bool,
+    /// 是否在每个 turn 前后记录工作区改动（`workspace.changed`）。
+    ///
+    /// 由 runtime-workspace 行提供服务；行配置 `workspace_diff` 可覆盖它。
+    pub workspace_diff: bool,
     /// 压缩策略；`None` 关闭。
     pub compaction: Option<CompactionPolicy>,
     /// 工具结果裁剪策略。
@@ -196,6 +200,7 @@ impl RuntimeConfig {
             subagents: false,
             async_agents: false,
             mcp: true,
+            workspace_diff: true,
             compaction: None,
             prune: PrunePolicy::default(),
             auto_title: None,
@@ -305,6 +310,7 @@ impl fmt::Debug for RuntimeConfig {
             .field("subagents", &self.subagents)
             .field("async_agents", &self.async_agents)
             .field("mcp", &self.mcp)
+            .field("workspace_diff", &self.workspace_diff)
             .field("compaction", &self.compaction)
             .field("prune", &self.prune)
             .field("auto_title", &self.auto_title)

@@ -297,6 +297,7 @@ impl HeadlessConfig {
             subagent_hooks: None,
             subagent_progress: None,
             mcp: self.mcp,
+            workspace_diff: self.workspace_diff,
             compaction: self.compaction,
             prune: drust_agent::PrunePolicy::default(),
             auto_title: self.auto_title.then(drust_agent::TitlePolicy::default),
