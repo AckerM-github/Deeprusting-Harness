@@ -17,6 +17,7 @@
 //! - runtime-session：提供 SessionService（会话打开、读取、折叠）；
 //! - runtime-telemetry：提供 TelemetryService（遥测 + 调用方 observer 的 fanout）；
 //! - runtime-agent：提供 AgentService（装配好的 AgentLoop，依赖上面四项能力）；
+//! - runtime-team：提供 TeamService 并注册 subagent/team 委派工具（可缺省）；
 //! - runtime-projection：提供 ProjectionService（结构化会话视图）；
 //! - runtime-mcp：提供 McpService（MCP 宿主；真正的连接在 runtime-tools 行）。
 //!
@@ -59,11 +60,11 @@ pub use plugin::{
     AgentPlugin, AgentService, ApprovalPlugin, ApprovalService, AskerPlugin, AskerService,
     AutoTitlePlugin, AutoTitleService, CompactionPlugin, CompactionService, LlmService,
     ProjectionPlugin, PromptPlugin, PromptService, ProviderPlugin, PrunePlugin, PruneService,
-    SandboxPlugin, SandboxService, SessionPlugin, TelemetryPlugin, ToolsPlugin, ToolsService,
-    AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID, AUTO_TITLE_PLUGIN_ID,
+    SandboxPlugin, SandboxService, SessionPlugin, TeamPlugin, TelemetryPlugin, ToolsPlugin,
+    ToolsService, AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID, AUTO_TITLE_PLUGIN_ID,
     COMPACTION_PLUGIN_ID, MCP_PLUGIN_ID, PROJECTION_PLUGIN_ID, PROMPT_PLUGIN_ID,
-    PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID, SESSION_PLUGIN_ID, TELEMETRY_PLUGIN_ID,
-    TOOLS_PLUGIN_ID,
+    PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID, SESSION_PLUGIN_ID, TEAM_PLUGIN_ID,
+    TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID,
 };
 pub use projection::ProjectionService;
 pub use prompt::DEFAULT_PERSONA;

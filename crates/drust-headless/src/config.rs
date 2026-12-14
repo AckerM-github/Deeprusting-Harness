@@ -288,6 +288,7 @@ impl HeadlessConfig {
             limits: self.limits,
             ptc: self.ptc,
             agent_factory: None,
+            team_service: None,
             subagent_hooks: None,
             subagent_progress: None,
             mcp: self.mcp,

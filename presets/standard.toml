@@ -86,6 +86,12 @@ plugin = "runtime-sandbox"
 kind = "runtime"
 critical = true
 
+[[plugins]]
+id = "runtime-team"
+plugin = "runtime-team"
+kind = "runtime"
+critical = false
+
 # 下面三行是可缺省的上下文策略：行被删掉时按约定降级（无人可问 / 关闭压缩 /
 # 关闭自动标题），不会拖垮整轮运行。
 [[plugins]]

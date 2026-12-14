@@ -24,10 +24,10 @@ use crate::plugin::{
     AgentPlugin, ApprovalPlugin, ApprovalService, AskerPlugin, AskerService, AutoTitlePlugin,
     AutoTitleService, CompactionPlugin, CompactionService, ProjectionPlugin, PromptPlugin,
     ProviderPlugin, PrunePlugin, PruneService, SandboxPlugin, SandboxService, SessionPlugin,
-    TelemetryPlugin, ToolsPlugin, AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID,
+    TeamPlugin, TelemetryPlugin, ToolsPlugin, AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID,
     AUTO_TITLE_PLUGIN_ID, COMPACTION_PLUGIN_ID, MCP_PLUGIN_ID, PROJECTION_PLUGIN_ID,
     PROMPT_PLUGIN_ID, PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID, SESSION_PLUGIN_ID,
-    TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID,
+    TEAM_PLUGIN_ID, TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID,
 };
 use crate::projection::ProjectionService;
 use crate::session::SessionService;
@@ -117,6 +117,7 @@ impl FactoryRegistry {
         registry
             .register(ProviderFactory)
             .register(ToolsFactory)
+            .register(TeamFactory)
             .register(ApprovalFactory)
             .register(SandboxFactory)
             .register(AskerFactory)
@@ -168,9 +169,15 @@ where
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ToolsRowConfig {
+    mcp: Option<bool>,
+}
+
+/// team 行的可选配置：覆盖 RuntimeConfig 的委派开关。
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct TeamRowConfig {
     subagents: Option<bool>,
     async_agents: Option<bool>,
-    mcp: Option<bool>,
 }
 
 /// approval 行的可选配置。
@@ -382,18 +389,36 @@ impl RuntimeFactory for ToolsFactory {
     async fn build(&self, env: &BuildEnv, config: &Value) -> Result<Box<dyn Plugin>, RuntimeError> {
         let row: ToolsRowConfig = row_config(TOOLS_PLUGIN_ID, config)?;
         let mut config = env.config.clone();
+        if let Some(mcp) = row.mcp {
+            config.mcp = mcp;
+        }
+        let tools = ToolsPlugin::build(&config).await?;
+        Ok(Box::new(tools))
+    }
+}
+
+struct TeamFactory;
+
+#[async_trait]
+impl RuntimeFactory for TeamFactory {
+    fn id(&self) -> &'static str {
+        TEAM_PLUGIN_ID
+    }
+
+    async fn build(&self, env: &BuildEnv, config: &Value) -> Result<Box<dyn Plugin>, RuntimeError> {
+        let row: TeamRowConfig = row_config(TEAM_PLUGIN_ID, config)?;
+        let mut config = env.config.clone();
         if let Some(subagents) = row.subagents {
             config.subagents = subagents;
         }
         if let Some(async_agents) = row.async_agents {
             config.async_agents = async_agents;
         }
-        if let Some(mcp) = row.mcp {
-            config.mcp = mcp;
-        }
-        let tools =
-            ToolsPlugin::build_with(&config, &env.provider, env.subagent_hooks.clone()).await?;
-        Ok(Box::new(tools))
+        Ok(Box::new(TeamPlugin::build(
+            &config,
+            &env.provider,
+            env.subagent_hooks.clone(),
+        )?))
     }
 }
 

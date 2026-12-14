@@ -127,6 +127,9 @@ pub struct RuntimeConfig {
     /// 替换发生在装配期（编译期选定的实现），不做运行中热换；子代理与主循环
     /// 共用同一个工厂。
     pub agent_factory: Option<Arc<dyn AgentFactory>>,
+    /// 可注入的团队服务（同一会话的后续轮次共用同一份子代理表）；
+    /// `None` 时由 runtime-team 插件为本轮新建一份，不跨 runtime 共享。
+    pub team_service: Option<drust_team::TeamService>,
     /// 子会话的 hooks 工厂；由 embedder 提供，让子 agent 的遥测落到同一账本。
     pub subagent_hooks: Option<drust_team::HooksFactory>,
     /// 子代理进行中进度的会话级总线；None 表示没人观察（只留终态日志）。
@@ -190,6 +193,7 @@ impl RuntimeConfig {
             limits: BudgetLimits::default(),
             ptc: false,
             agent_factory: None,
+            team_service: None,
             subagent_hooks: None,
             subagent_progress: None,
             turn_context: None,
@@ -296,6 +300,7 @@ impl fmt::Debug for RuntimeConfig {
             .field("limits", &self.limits)
             .field("ptc", &self.ptc)
             .field("agent_factory", &self.agent_factory.is_some())
+            .field("team_service", &self.team_service.is_some())
             .field("subagent_hooks", &self.subagent_hooks.is_some())
             .field("subagent_progress", &self.subagent_progress.is_some())
             .field("turn_context", &self.turn_context)

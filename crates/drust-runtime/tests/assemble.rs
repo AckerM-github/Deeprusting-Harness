@@ -181,7 +181,7 @@ async fn the_kernel_applies_plugins_in_dependency_order() {
     let dir = tempfile::tempdir().unwrap();
     let config = base_config(dir.path());
     let provider = config.provider.clone().unwrap();
-    let tools = ToolsPlugin::build(&config, &provider).await.unwrap();
+    let tools = ToolsPlugin::build(&config).await.unwrap();
     let prompt = PromptPlugin::build(&config);
     let approval = ApprovalPlugin::new(ApprovalService {
         policy: config.approval_policy(),
@@ -227,7 +227,7 @@ async fn dispose_clears_every_runtime_service() {
     let dir = tempfile::tempdir().unwrap();
     let config = base_config(dir.path());
     let provider = config.provider.clone().unwrap();
-    let tools = ToolsPlugin::build(&config, &provider).await.unwrap();
+    let tools = ToolsPlugin::build(&config).await.unwrap();
     let prompt = PromptPlugin::build(&config);
     let approval = ApprovalPlugin::new(ApprovalService {
         policy: config.approval_policy(),

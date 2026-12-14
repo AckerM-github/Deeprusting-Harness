@@ -9,6 +9,7 @@ mod error;
 mod host;
 mod progress;
 mod runtime;
+mod service;
 mod team_tool;
 mod tool;
 
@@ -30,6 +31,8 @@ pub use progress::{
 };
 /// 后台运行时：句柄、spawn 结果与工具种类。
 pub use runtime::{AgentHandle, SpawnedAgent, TeamRuntime, ToolKind};
+/// 一个父会话的团队运行时服务（持有 host 与惰性创建的异步运行时）。
+pub use service::TeamService;
 /// 面向模型的 `team` 工具：一次调用扇出多个子代理。
 pub use team_tool::TeamTool;
 /// 面向模型的 `subagent` 工具：委派一个子代理并取回其最终文本。

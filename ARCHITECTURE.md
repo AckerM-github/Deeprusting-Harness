@@ -286,6 +286,7 @@ headless 不再自己决定工具集、MCP、委派、沙箱、提示词，也�
 | CompactionPlugin | `runtime-compaction` | — | `CompactionService`（可缺省：删行后关闭压缩） |
 | PrunePlugin | `runtime-prune` | — | `PruneService`（工具结果剪枝策略） |
 | AutoTitlePlugin | `runtime-auto-title` | — | `AutoTitleService`（可缺省：删行后关闭自动标题） |
+| TeamPlugin | `runtime-team` | provider/tools/approval/sandbox（可缺省） | `TeamService` + subagent/team 委派工具 |
 | PromptPlugin | `runtime-prompt` | — | `PromptService`（系统提示 + 每轮上下文） |
 | SessionPlugin | `runtime-session` | — | `SessionService`（会话打开、读取、折叠） |
 | TelemetryPlugin | `runtime-telemetry` | — | `TelemetryService`（遥测 + observer fanout） |
@@ -328,8 +329,9 @@ kernel 直接拒绝；`Runtime` 保留 kernel 并暴露 agent 等服务，调用
 - `spawn_agent{prompt,system?,model?}` → 立刻返回 `spawned agent-1 (session …)`，后台跑；
 - `wait_agent{names?,timeout_ms?}` / `list_agents{}` 读快照；`send_message` 给运行中的子代理投递下一条
   用户消息；`interrupt_agent` 置取消位（沿用 100ms 轮询）。
-- 运行时按父会话缓存（进程级 `OnceLock<Mutex<HashMap>>`）：装配是每轮重来的，而子代理活过多轮，
-  不缓存的话第二轮 `list_agents` 就是空的。
+- `runtime-team` 插件把 `SubagentHost` 与异步运行时收进 `TeamService` 服务；缓存归服务实例所有，
+  不放进进程级静态表，因此不同 runtime / 不同会话不共享子代理表。宿主可用
+  `RuntimeConfig.team_service` 注入同一会话的既有服务，让活的子代理跨轮保留。
 - 终态在**观测时**记一次，不回溯造事件：工具只在自己调用期间能写 effect，所以 `spawn_agent` 只
   记 `running`；第一次看见某个子代理进入终态的 `wait_agent` / `list_agents` 调用会补一条
   `task.state{status:completed|failed|cancelled}`（每行只报一次，`AgentRuntime` 里 `reported` 位去重）。

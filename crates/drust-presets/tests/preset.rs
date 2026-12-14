@@ -443,6 +443,7 @@ fn builtin_presets_are_parseable_bundles() {
             "runtime-tools",
             "runtime-approval",
             "runtime-sandbox",
+            "runtime-team",
             "runtime-asker",
             "runtime-compaction",
             "runtime-prune",
@@ -604,8 +605,8 @@ fn layers_return_the_raw_source_layers_in_order() {
 
     let layers = layers(Some(dir.path()), "standard").expect("layers load");
     assert_eq!(layers.len(), 3);
-    // 内置 standard 层现在同时带工具行（4 条）和运行时行（14 条）。
-    assert_eq!(layers[0].plugins.len(), 18);
+    // 内置 standard 层现在同时带工具行（4 条）和运行时行（15 条）。
+    assert_eq!(layers[0].plugins.len(), 19);
     let tool_ids: Vec<&str> = layers[0]
         .plugins
         .iter()
@@ -629,6 +630,7 @@ fn layers_return_the_raw_source_layers_in_order() {
             "runtime-tools",
             "runtime-approval",
             "runtime-sandbox",
+            "runtime-team",
             "runtime-asker",
             "runtime-compaction",
             "runtime-prune",

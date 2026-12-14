@@ -11,6 +11,7 @@ use drust_kernel::{valid_plugin_id, Bundle, BundleEntry, Kernel, Mounted, Plugin
 use drust_llm::{LlmProvider, ProviderRegistry, ProviderSpec};
 use drust_sandbox::Sandbox;
 use drust_session::{EventIds, EventKind, McpServerData, SessionWriter};
+use drust_team::TeamService;
 use drust_tools::Registry;
 
 use crate::config::{RuntimeConfig, RuntimeError};
@@ -60,6 +61,8 @@ pub struct Runtime {
     pub projection: ProjectionService,
     /// MCP 服务：已连接的 host，状态与手动重连都从这里走。
     pub mcp: Option<McpService>,
+    /// 团队服务：runtime-team 行成功启用时存在；删行/关闭委派时为 None。
+    pub team: Option<TeamService>,
     /// 本次装配打开的会话写入器；由调用方通过 take_session_writer 取走。
     writer: Option<SessionWriter>,
     /// 装配后的内核：插件装载报告与配置 schema 都留在这里，供桌面插件页读取。
@@ -91,6 +94,7 @@ impl fmt::Debug for Runtime {
             .field("telemetry", &self.telemetry.is_some())
             .field("projection", &self.projection)
             .field("mcp", &self.mcp.is_some())
+            .field("team", &self.team.is_some())
             .field("agent", &"<runtime-agent>")
             .field("writer", &self.writer.is_some())
             .field("kernel", &self.kernel)
@@ -164,6 +168,7 @@ impl Runtime {
             })?;
         let telemetry = kernel.get::<TelemetryService>();
         let mcp = kernel.get::<McpService>();
+        let team = kernel.get::<TeamService>();
         let agent = kernel
             .get::<AgentService>()
             .ok_or(RuntimeError::MissingService {
@@ -195,7 +200,7 @@ impl Runtime {
         Ok(Self {
             agent: (*agent).clone(),
             provider: llm.0.clone(),
-            tools: tools.0.clone(),
+            tools: tools.registry(),
             approval: approval.policy.clone(),
             sandbox: sandbox.sandbox.clone(),
             asker: asker.and_then(|service| service.asker.clone()),
@@ -208,6 +213,7 @@ impl Runtime {
             telemetry: telemetry.map(|service| (*service).clone()),
             projection: (*projection).clone(),
             mcp: mcp.map(|service| (*service).clone()),
+            team: team.map(|service| (*service).clone()),
             writer,
             kernel,
         })

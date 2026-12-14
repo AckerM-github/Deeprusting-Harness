@@ -15,7 +15,7 @@ use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest, ToolC
 use drust_runtime::{
     Runtime, RuntimeConfig, RuntimeError, AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID,
     AUTO_TITLE_PLUGIN_ID, COMPACTION_PLUGIN_ID, PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID,
-    SESSION_PLUGIN_ID, TELEMETRY_PLUGIN_ID,
+    SESSION_PLUGIN_ID, TEAM_PLUGIN_ID, TELEMETRY_PLUGIN_ID,
 };
 use drust_session::{FinishReason, RunStatus, TurnReason};
 
@@ -520,6 +520,53 @@ async fn an_unknown_order_target_is_reported_with_its_file_and_line() {
     }
 }
 
+/// 删掉 runtime-team 行：委派工具消失、runtime.team 为 None，但主循环照常。
+#[tokio::test]
+async fn removing_the_team_row_removes_delegation_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = without_row(standard_merged(dir.path()), TEAM_PLUGIN_ID);
+    let mut config = base_config(dir.path());
+    config.subagents = true;
+    let runtime = Runtime::assemble_with(&config, &[bundle])
+        .await
+        .expect("without runtime-team still assembles");
+
+    assert!(runtime.team.is_none());
+    let names = runtime.tools.names();
+    for tool in ["subagent", "team", "spawn_agent", "list_agents"] {
+        assert!(!names.contains(&tool), "{tool} must be gone");
+    }
+    assert!(names.contains(&"read_file"));
+}
+
+/// 两个独立 runtime 各自拥有团队服务，不共享缓存。
+#[tokio::test]
+async fn two_runtimes_do_not_share_the_team_cache() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let mut config_a = base_config(dir_a.path());
+    config_a.subagents = true;
+    config_a.async_agents = true;
+    let mut config_b = base_config(dir_b.path());
+    config_b.subagents = true;
+    config_b.async_agents = true;
+
+    let runtime_a = Runtime::build(&config_a).await.expect("runtime a");
+    let runtime_b = Runtime::build(&config_b).await.expect("runtime b");
+    let team_a = runtime_a.team.expect("team service a");
+    let team_b = runtime_b.team.expect("team service b");
+    assert!(
+        !Arc::ptr_eq(&team_a.host(), &team_b.host()),
+        "each runtime owns its own subagent host"
+    );
+    let cache_a = team_a.runtime().expect("async team runtime a");
+    let cache_b = team_b.runtime().expect("async team runtime b");
+    assert!(
+        !Arc::ptr_eq(&cache_a, &cache_b),
+        "each runtime owns its own team cache"
+    );
+}
+
 /// 删掉可缺省的上下文策略行：对应能力按约定降级为关闭/无人可问，其余照常运行。
 #[tokio::test]
 async fn removing_optional_policy_rows_degrades_explicitly() {
@@ -576,7 +623,11 @@ async fn removing_a_required_policy_row_fails_with_a_missing_requirement() {
                 plugin,
                 missing: row,
             }) => {
-                assert_eq!(plugin, AGENT_PLUGIN_ID);
+                // runtime-agent 与 runtime-team 都依赖这些关键策略行，先报哪一个都算明确。
+                assert!(
+                    plugin == AGENT_PLUGIN_ID || plugin == TEAM_PLUGIN_ID,
+                    "unexpected requiring plugin: {plugin}"
+                );
                 assert_eq!(row, missing);
             }
             other => panic!("unexpected error for {missing}: {other}"),
