@@ -26,6 +26,31 @@ pub struct ContextPlan {
 /// 粗略 token 估算：四个字符一个 token，再按消息条数与工具规格加固定开销。
 /// 刻意偏保守；provider 回报的真实 usage 才是权威值。
 pub fn estimate_tokens(messages: &[Message], tools: &[ToolSpecView], system: Option<&str>) -> u64 {
+    estimate_with_tool_descriptions(
+        messages,
+        tools.iter().map(|tool| tool.description.as_str()),
+        system,
+    )
+}
+
+/// 按最终请求（含拦截器改过的 tools）估算 token 上界；规则与 [estimate_tokens] 相同。
+pub(crate) fn estimate_request_tokens(
+    messages: &[Message],
+    tools: &[ToolSpec],
+    system: Option<&str>,
+) -> u64 {
+    estimate_with_tool_descriptions(
+        messages,
+        tools.iter().map(|tool| tool.description.as_str()),
+        system,
+    )
+}
+
+fn estimate_with_tool_descriptions<'a>(
+    messages: &[Message],
+    tool_descriptions: impl Iterator<Item = &'a str>,
+    system: Option<&str>,
+) -> u64 {
     let mut total = system.map(|text| chars_to_tokens(text.len())).unwrap_or(0);
     total += 4 * messages.len() as u64;
     for message in messages {
@@ -43,8 +68,8 @@ pub fn estimate_tokens(messages: &[Message], tools: &[ToolSpecView], system: Opt
             }
         }
     }
-    for tool in tools {
-        total += 8 + chars_to_tokens(tool.description.len());
+    for description in tool_descriptions {
+        total += 8 + chars_to_tokens(description.len());
     }
     total
 }

@@ -24,12 +24,12 @@ pub use error::{Result, SessionError};
 pub use event::{
     is_question_id, new_question_id, question_id_for, AbortBy, ApprovalDecidedData,
     ApprovalOutcome, ApprovalRecord, ApprovalRequestedData, AssistantMessageData, Budgets,
-    Correlation, CwdChangedData, Empty, EventKind, FinishReason, HookDeniedData, McpServerData,
-    MessageData, ModelSelectedData, QuestionAnsweredBy, QuestionAnsweredData,
-    QuestionRequestedData, RunCheckpointData, RunFinishedData, RunStartedData, RunStatus,
-    ScheduleFiredData, SessionForkedData, TodoData, TodoWrittenData, ToolCallData, ToolCallRecord,
-    ToolCallStatus, ToolResultData, TurnEndedData, TurnReason, WorkspaceChangedData,
-    WorkspaceFileData,
+    Correlation, CwdChangedData, Empty, EventKind, FinishReason, HookDeniedData,
+    InterceptorAppliedData, InterceptorDeniedData, McpServerData, MessageData, ModelSelectedData,
+    QuestionAnsweredBy, QuestionAnsweredData, QuestionRequestedData, RunCheckpointData,
+    RunFinishedData, RunStartedData, RunStatus, ScheduleFiredData, SessionForkedData, TodoData,
+    TodoWrittenData, ToolCallData, ToolCallRecord, ToolCallStatus, ToolResultData, TurnEndedData,
+    TurnReason, WorkspaceChangedData, WorkspaceFileData,
 };
 /// 纯函数式折叠：事件流 → 视图。
 pub use fold::{fold, GoalState, SessionView, WorkspaceDiff, WorkspaceFile};

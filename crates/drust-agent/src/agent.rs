@@ -23,6 +23,7 @@ use crate::error::Result;
 use crate::events::EventBus;
 use crate::executor::ToolExecutor;
 use crate::hooks::RunHooks;
+use crate::interceptor::InterceptorRegistry;
 use crate::question::QuestionAsker;
 use crate::runner::{AgentLoop, RunResult};
 use crate::title::TitlePolicy;
@@ -81,6 +82,8 @@ pub struct AgentSpec {
     pub question_asker: Option<Arc<dyn QuestionAsker>>,
     /// 工具执行器；`None` 用内置执行器。
     pub executor: Option<Arc<dyn ToolExecutor>>,
+    /// 循环内拦截链；`None` 表示没有拦截器。每轮 run 开头快照一次。
+    pub interceptors: Option<Arc<InterceptorRegistry>>,
 }
 
 impl AgentSpec {
@@ -103,6 +106,7 @@ impl AgentSpec {
             plan_mode: false,
             question_asker: None,
             executor: None,
+            interceptors: None,
         }
     }
 }
@@ -151,6 +155,9 @@ impl AgentFactory for AgentLoopFactory {
         }
         if let Some(executor) = spec.executor {
             agent = agent.with_executor(executor);
+        }
+        if let Some(interceptors) = spec.interceptors {
+            agent = agent.with_interceptors(interceptors);
         }
         Arc::new(agent)
     }

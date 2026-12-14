@@ -18,6 +18,7 @@ mod events;
 mod executor;
 mod hooks;
 mod idempotency;
+mod interceptor;
 mod question;
 mod runner;
 mod title;
@@ -45,6 +46,13 @@ pub use executor::{NativeExecutor, ToolExecutor, ToolRun};
 pub use hooks::{NoopHooks, RunHooks};
 /// 工具调用的稳定去重键。
 pub use idempotency::idempotency_key;
+/// 循环内拦截链：固定拦截点、`Decision`、有序链与注册表。
+pub use interceptor::{
+    AppliedChange, Decision, InterceptOutcome, InterceptPoint, Interceptor, InterceptorChain,
+    InterceptorDenial, InterceptorError, InterceptorRegistry, RequestContext, StepContext,
+    ToolPostContext, ToolPostValue, ToolPreContext, INTERCEPTOR_DENIED_CODE,
+    INTERCEPTOR_ERROR_CODE, INTERCEPTOR_PANIC_CODE,
+};
 /// 向用户提问的 seam 与问答类型。
 pub use question::{NoUser, QuestionAnswer, QuestionAsker, QuestionRequest, SharedQuestionAsker};
 /// turn 循环本体与一次 run 的结果。

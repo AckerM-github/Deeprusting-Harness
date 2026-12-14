@@ -297,6 +297,7 @@ headless 不再自己决定工具集、MCP、委派、沙箱、提示词，也�
 | GoalPlugin | `runtime-goal` | session（可选） | `GoalService`（active goal 自动续跑，可缺省） |
 | PtcPlugin | `runtime-ptc` | tools（可选 team/mcp） | `PtcService`（`run_code` 执行器与模型可见表；默认关闭） |
 | SchedulePlugin | `runtime-schedule` | — | `ScheduleService`（规则/持久化/触发编排；桌面宿主保留 ticker） |
+| InterceptorPlugin | `runtime-interceptors` | — | `InterceptorService`（循环内拦截链注册表；可缺省） |
 
 `Runtime::build(&RuntimeConfig)` / `assemble(&RuntimeConfig)` 只做「provider 兜底 → 按行序调用工厂 →
 `Kernel` 排序 apply → 从服务表读回 `Runtime`」。装配顺序由 `requires()` 拓扑排序保证，写错顺序会被
@@ -470,13 +471,13 @@ thiserror / tokio（session、llm、tools、projection、sandbox、telemetry 都
 re-export 使用，不再直接依赖）。
 
 `presets/standard.toml` 现在两条腿都写全：五条工具行（`kind = "tool"`：fs / agent / shell /
-web_fetch / 默认关闭的 run_code）+ 十九条运行时行（`kind = "runtime"`：provider / tools /
-approval / sandbox / team / asker / compaction / prune / auto-title / goal / prompt /
+web_fetch / 默认关闭的 run_code）+ 二十条运行时行（`kind = "runtime"`：provider / tools /
+approval / sandbox / team / asker / compaction / prune / auto-title / goal / interceptors / prompt /
 session / workspace / telemetry / agent / projection / mcp / ptc / schedule）。
 `drust_kernel::PluginKind{Tool, Runtime}` 挂在
 `BundleEntry.kind` 上（`#[serde(default)]`，旧文件照读），`Bundle::merged()` 负责把
 多层叠成一个 bundle，`drust_presets::layers()` 依次叠内置层、用户预设、`plugins.toml`。
-装配由 `drust_runtime::FactoryRegistry::default_registry()` 的 19 个 `RuntimeFactory`
+装配由 `drust_runtime::FactoryRegistry::default_registry()` 的 20 个 `RuntimeFactory`
 完成；`Runtime::assemble_with` 把服务装进 `Services`，`Runtime` 交回
 `session` / `telemetry` / `projection` / `mcp` / `agent` / `team` / `workspace` / `goal` /
 `schedule` / `ptc` 等服务与 `hooks()`、`take_session_writer()`。
@@ -687,7 +688,7 @@ applied/skipped/failed。桌面 `plugins_get` 读它，
 界面侧（P2）把 `turn-event` 当主路径：按会话归位状态、侧栏显示运行脉冲、检查器「运行中」列出每个
 在跑的会话、审批/提问对话框标注来自哪个会话。
 
-### 2.38 能力皆插件对齐（P1–P13；P14 拦截链随后接入）
+### 2.38 能力皆插件对齐（P1–P14）
 
 L1 **能力插件化**：provider 候选（`drust-llm-catalog`）、工具行、审批、沙箱、提问、压缩、剪枝、
 自动标题、提示词、会话、遥测、投影、MCP、团队、PTC、工作区、目标、计划任务、Agent 循环
@@ -700,8 +701,10 @@ L2 **循环可扩展**：生产只保留 `AgentLoop` 一套实现，`Agent` trai
 允许编译期/装配期经插件行替换循环；`runtime-agent` 通过服务注入全部依赖，子代理宿主与评测也经同一
 工厂获取循环，不做运行时热换。
 
-扩展机制分工：`RunHooks` **只观察**（流式、进度、用量、遥测），`EventBus` **广播/既有 veto**
-（审批之后、执行之前，否决写 `hook.denied`）；类型化的循环内拦截链由 P14 接入。
+三条机制分工固定：`RunHooks` **只观察**（流式、进度、用量、遥测），`EventBus` **广播/既有 veto**
+（审批之后、执行之前，否决写 `hook.denied`），类型化拦截链（`drust-agent::Interceptor`，固定点
+`pre_step` / `before_request` / `tool_pre` / `tool_post`，有序、可拒绝、快照化）是唯一能改变循环
+行为的扩展机制；修改/拒绝写 `interceptor.applied` / `interceptor.denied` 审计事件，直通不写事件。
 
 明确非目标（写死在这里，免得下次再讨论）：cordis fiber、JS 插件运行时、npm 动态安装/热重载、
 客户端 UI 插件运行时/插槽、第二套生产 agent loop、第二份会话状态、整行覆盖 patch、Tailwind/shadcn。
@@ -711,13 +714,35 @@ L2 **循环可扩展**：生产只保留 `AgentLoop` 一套实现，`Agent` trai
 30s ticker 与窗口适配，核心规则/持久化/触发编排在 `drust-schedule`/`ScheduleService`；`drust mcp
 status/restart` 是进程外管理面，直接使用 `drust-mcp` 的 `McpHost`，不装配 runtime。
 
+### 2.39 循环内拦截链（L2）
+
+`drust-agent::Interceptor` 是唯一能改循环行为的扩展点（不引入 cordis 式动态 waterfall）：
+统一返回 `Decision<T> { Continue(T), Deny { code, message } }`，按 `after()` 声明的依赖做稳定拓扑
+排序、串行执行，`Deny` 短路；错误与 panic 显式转为拒绝码 `interceptor_error` / `interceptor_panicked`。
+每轮 `run`/`resume` 开头对注册表做一次不可变快照，回合中途增删下一轮生效。
+
+- `pre_step`：压缩/裁剪之后、最终请求发出之前拿当前消息上下文，可注入/裁剪（只改本次请求，不写日志）；
+- `before_request`：最终请求发出前拿 system/tools/模型参数，可修改或拒绝；
+- `tool_pre`：写 `tool.call`/checkpoint 之前（也在审批、EventBus veto、goal/ask 代答之前）校验/
+  规范化/改写参数或拒绝；被拒调用仍写配对失败 `tool.result`（`error_code` = 决策码），不审批、不执行，
+  B7 顺序「tool.call → checkpoint → 审批 → veto → 执行」保持不变；
+- `tool_post`：工具执行之后、写 `tool.result` 之前改写/脱敏正文、标记失败或改错误码，effects 原样保留；
+  只覆盖执行器实际执行过的调用（审批/veto/tool_pre 直接拒掉的调用不经过它）；
+- 一步结束后的观察仍走 `RunHooks`，不新增可变的 post-step 拦截。
+
+任何修改按拦截器顺序写 `interceptor.applied`（只记 plugin_id/拦截点/变更字段名），拒绝写
+`interceptor.denied`（plugin_id/拦截点/决策码/截断原因摘要，不记 API key、完整 prompt、完整敏感输出）；
+直通不写事件。`runtime-interceptors` 行提供 `InterceptorService`（共享注册表，可缺省），
+`AgentPlugin` 与 `TeamPlugin` 经 `optional_requires` 取它并注入主循环与子代理（子代理继承同一份
+注册表）；删行时按 `RuntimeConfig.interceptors` 显式注入兜底，否则无拦截器直通。
+
 ## 3. 事件与关联
 
 - envelope：`seq / ts / run_id? / turn_id? / step_id? / trace_id?` + `type` + `data`。
 - 关联强度由事件类型决定（`EventKind::correlation()`）：
   run.* 只带 run；turn.* 只带 run+turn；step 内事件四件套齐全；状态事件（title/todo/…）全可选。
 - 未知事件类型读取即失败；`plugin.<id>.<event>` 例外，只校验 envelope。
-- 当前 38 种事件；新增一种要同时补 `correlation()`、`name()`、fold 分支与（按需）投影，
+- 当前 40 种事件（含 P14 的 `interceptor.applied` / `interceptor.denied`）；新增一种要同时补 `correlation()`、`name()`、fold 分支与（按需）投影，
   四件套缺一个就会在 `cargo test -p drust-session` 里被事件往返测试抓住。
 
 ## 4. 插件内核（drust-kernel）
@@ -743,7 +768,7 @@ status/restart` 是进程外管理面，直接使用 `drust-mcp` 的 `McpHost`�
 `drust-presets` 只负责声明式预设：读内置 TOML 与两层用户补丁，合并同 id 行并给出
 行清单；它不再自己组 kernel，也不再把工具表塞进第二层 sub-kernel：
 
-1. **内置层**：`presets/standard.toml`（全部工具行 + 19 条能力行）与 `presets/minimal.toml`（只有 fs 工具行），
+1. **内置层**：`presets/standard.toml`（全部工具行 + 20 条能力行）与 `presets/minimal.toml`（只有 fs 工具行），
    用 `include_str!` 编译进二进制——预设不需要安装，也不会因为文件丢失而无法启动。
 2. **用户预设**：`<data_dir>/presets/<name>.toml`，同 id 即 patch。
 3. **用户插件**：`<data_dir>/plugins.toml`，最后一层，通常是"关掉某个我不想要的东西"。

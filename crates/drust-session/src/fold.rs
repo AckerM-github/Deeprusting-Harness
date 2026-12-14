@@ -381,6 +381,8 @@ pub fn fold(header: &SessionHeader, events: &[Event]) -> SessionView {
             | EventKind::StepEnded(_)
             | EventKind::ToolCall(_)
             | EventKind::HookDenied(_)
+            | EventKind::InterceptorApplied(_)
+            | EventKind::InterceptorDenied(_)
             | EventKind::PresetSelected(_)
             | EventKind::PermissionPolicy(_)
             | EventKind::SandboxMode(_)
@@ -1730,5 +1732,75 @@ mod tests {
         assert!(view.messages[1].is_error);
         assert_eq!(view.messages[1].text(), "denied by hook: policy says no");
         assert_eq!(view.last_seq, 6);
+    }
+
+    // 拦截审计事件是显式 no-op：折叠不改消息、状态与 issue，只推进 last_seq。
+    #[test]
+    fn interceptor_audit_events_fold_as_explicit_no_ops() {
+        let ctx = Ctx::new();
+        let header = header();
+        let call = CallId::new();
+        let events = vec![
+            Event::new(
+                1,
+                10,
+                ctx.ids(),
+                EventKind::TurnStarted(crate::event::Empty {}),
+            ),
+            Event::new(
+                2,
+                10,
+                ctx.ids(),
+                EventKind::UserMessage(MessageData {
+                    message: Message::user("hi", 10, MessageSource::User),
+                }),
+            ),
+            Event::new(
+                3,
+                11,
+                ctx.ids(),
+                EventKind::InterceptorApplied(crate::event::InterceptorAppliedData {
+                    plugin_id: "redactor".to_string(),
+                    point: "tool_post".to_string(),
+                    fields: vec!["content".to_string()],
+                    call_id: Some(call.clone()),
+                    tool: Some("read_file".to_string()),
+                }),
+            ),
+            Event::new(
+                4,
+                11,
+                ctx.ids(),
+                EventKind::InterceptorDenied(crate::event::InterceptorDeniedData {
+                    plugin_id: "policy".to_string(),
+                    point: "tool_pre".to_string(),
+                    code: "blocked_command".to_string(),
+                    message: "rm -rf is not allowed".to_string(),
+                    call_id: Some(call),
+                    tool: Some("shell".to_string()),
+                }),
+            ),
+            Event::new(
+                5,
+                12,
+                ctx.ids(),
+                EventKind::TurnEnded(TurnEndedData {
+                    reason: TurnReason::Completed,
+                }),
+            ),
+        ];
+
+        let view = fold(&header, &events);
+        assert!(view.issues.is_empty(), "issues: {:?}", view.issues);
+        assert_eq!(view.messages.len(), 1);
+        assert_eq!(view.messages[0].text(), "hi");
+        assert_eq!(
+            view.state,
+            SessionState {
+                cwd: Some(header.cwd.clone()),
+                ..SessionState::default()
+            }
+        );
+        assert_eq!(view.last_seq, 5);
     }
 }

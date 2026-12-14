@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use drust_agent::{
     AgentFactory, AgentLoopFactory, ApprovalPolicy, Approver, BudgetLimits, CompactionPolicy,
-    DenyAll, PrunePolicy, RunHooks, SharedQuestionAsker, TitlePolicy,
+    DenyAll, InterceptorRegistry, PrunePolicy, RunHooks, SharedQuestionAsker, TitlePolicy,
 };
 use drust_kernel::{BundleError, KernelError};
 use drust_llm::{LlmError, LlmProvider, ProviderRegistry, ProviderSpec};
@@ -146,6 +146,11 @@ pub struct RuntimeConfig {
     /// 可注入的团队服务（同一会话的后续轮次共用同一份子代理表）；
     /// `None` 时由 runtime-team 插件为本轮新建一份，不跨 runtime 共享。
     pub team_service: Option<drust_team::TeamService>,
+    /// 注入的循环内拦截器注册表；`None` 时由 runtime-interceptors 行提供空注册表。
+    ///
+    /// 行存在时以行服务（它已持有这份注册表）为准；删掉该行时这里注入的注册表
+    /// 仍会传给 AgentLoop，作为嵌入/测试的显式覆写。
+    pub interceptors: Option<Arc<InterceptorRegistry>>,
     /// 可注入的调度服务（宿主已在进程级持有同一份调度引擎时传入）。
     ///
     /// `None` 时由 runtime-schedule 行按 [RuntimeConfig::data_dir] 新建一份；注入
@@ -219,6 +224,7 @@ impl RuntimeConfig {
             goal_rounds: 1,
             agent_factory: None,
             team_service: None,
+            interceptors: None,
             schedule_service: None,
             subagent_hooks: None,
             subagent_progress: None,
@@ -298,6 +304,12 @@ impl RuntimeConfig {
             .clone()
             .unwrap_or_else(|| Arc::new(AgentLoopFactory))
     }
+
+    /// 注入一份循环内拦截器注册表（与 runtime-interceptors 行的服务共用同一份）。
+    pub fn with_interceptors(mut self, registry: Arc<InterceptorRegistry>) -> Self {
+        self.interceptors = Some(registry);
+        self
+    }
 }
 
 impl fmt::Debug for RuntimeConfig {
@@ -337,6 +349,10 @@ impl fmt::Debug for RuntimeConfig {
             .field("goal_rounds", &self.goal_rounds)
             .field("agent_factory", &self.agent_factory.is_some())
             .field("team_service", &self.team_service.is_some())
+            .field(
+                "interceptors",
+                &self.interceptors.as_ref().map(|registry| registry.ids()),
+            )
             .field("schedule_service", &self.schedule_service.is_some())
             .field("subagent_hooks", &self.subagent_hooks.is_some())
             .field("subagent_progress", &self.subagent_progress.is_some())

@@ -14,7 +14,7 @@
 
 主干已对齐：日志即事实、`fold` 纯函数、投影注册表、执行器 seam、沙箱三档、审批 fail-closed、
 `ToolEffect`、子代理继承沙箱/审批、jobs、skill/memory、usage/trace、离线评测、运行时插件化
-（19 条 runtime 行 + 工具行，全部带 schema）、Agent 循环编译期可替换。
+（20 条 runtime 行 + 工具行，全部带 schema）、Agent 循环编译期可替换、循环内类型化拦截链。
 
 四项领先：预算（步数/token/时长/成本）、幂等键 + 崩溃续跑、usage 账本与 `drust usage`、模型侧 `team` 工具。
 
@@ -27,9 +27,10 @@
 | 投影注册表 | `drust-projection` | 10 个内置投影，UI 拿整值快照 |
 | 插件契约 + bundle 层叠 | `drust-kernel` | `id/requires/optional_requires/provides/schema/apply`；TOML merge_patch 分层 |
 | 显式生命周期 | `drust-kernel::ctx::Scope` | 登记式 `effect` + 逆序 `dispose`，比 fiber 树可测 |
-| 运行时装配即插件 | `drust-runtime` + `drust-presets` + `drust-plugin-schema` | 预设文件是唯一接线处；19 个 runtime 行/工厂，工具行与能力行同挂主 kernel，所有行有 schema |
+| 运行时装配即插件 | `drust-runtime` + `drust-presets` + `drust-plugin-schema` | 预设文件是唯一接线处；20 个 runtime 行/工厂，工具行与能力行同挂主 kernel，所有行有 schema |
 | provider 候选插件化 | `drust-llm-catalog` + `drust-llm-*` | runtime 不再硬编码厂商列表；新 provider = 新 crate + 候选注册 + 行 |
 | 循环本身是插件 | `drust-agent::agent` + `runtime-agent` | 生产唯一 `AgentLoop` 实现；`Agent` trait / `AgentFactory` 支持装配期替换 |
+| 循环内拦截链 | `drust-agent::interceptor` + `runtime-interceptors` | 固定点 pre_step/before_request/tool_pre/tool_post；有序、可拒绝、快照化、审计事件 |
 | 执行器 seam | `drust-agent::executor` | 分批/并行/超时/截断在 executor，loop 只是状态机 |
 | 工具效应 | `drust-tools::ToolEffect` | 工具不写日志，由 loop 写 `todo.written` 等 |
 | 审批 fail-closed | `drust-agent::approval` | 无 UI 时拒绝；超时 `unavailable` |
@@ -43,7 +44,7 @@
 
 - **cordis 的隐式 fiber 树**：Rust 里显式 `Scope` + `Drop` 更可控、更好测。
 - **整行覆盖的 patch 语义**：merge_patch 能局部改配置，是优势不是妥协。
-- **65+ 种事件 + `surfaceOp` 区间替换**：事件是事实层，够用就好；我们 38 种覆盖全部现值投影。
+- **65+ 种事件 + `surfaceOp` 区间替换**：事件是事实层，够用就好；我们 40 种覆盖全部现值投影。
 - **Typert 双端 RPC / API gateway / remoteAccess**：单进程桌面用 Tauri `Channel` 已是最短路径；
   将来做 Web 端时另立 HTTP 层，不要现在背双端 RPC。
 - **profile / .env 分层 / HMR / 插件市场**：为「一个安装跑很多配置」付的账；我们一个用户一个桌面。
@@ -98,7 +99,7 @@ B1–B10 提交后做了一轮独立复核（`docs/REVIEW-B1-B10.md`），结论
 | 子代理进度第二轮丢 | 缓存命中时 `set_progress_bus(bus)`；`Lagged` 独立事件；`run --stream` | `drust-team/tests/progress_bus.rs`、`drust-cli/tests/cli.rs` |
 | 定时任务不可注入 | `Clock` + `start_with(interval)`；`schedule_update/cancel`；事件同步 | `apps/desktop` 17 tests |
 
-### 4.4 插件对齐工作单（P1–P13 已完成；P14 拦截链接入中）
+### 4.4 插件对齐工作单（P1–P14 已完成）
 
 一次性工作单已按 AGENT.md §12 删除，结论并进 `ARCHITECTURE.md` §2.18 / §2.38 / §4.1 / §5.1：
 
@@ -117,6 +118,7 @@ B1–B10 提交后做了一轮独立复核（`docs/REVIEW-B1-B10.md`），结论
 | P11 MCP host 化 | `McpService` + `runtime-mcp` 拥有连接与工具注册；无空兜底 | `runtime/tests/layers.rs` MCP 测试、B17 测试 |
 | P12 schema/配置收口 | `drust-plugin-schema` 集中 schema；`MissingSchema`；inventory 列全部行 | `runtime/tests/schema.rs`、`presets/tests/inventory.rs` |
 | P13 宿主瘦身/文档 | eval 经预设工具行；清理 legacy 装配与文档 | 本文件 + `ARCHITECTURE.md` + `AGENT.md` |
+| P14 循环内拦截链 | `drust-agent::interceptor` + `InterceptorService`/`runtime-interceptors` | `drust-agent/tests/interceptors.rs`、`runtime/tests/interceptors.rs`、`interceptor.*` 事件 |
 
 ## 5. 仍然开放的差距
 
@@ -139,6 +141,6 @@ B1–B10 提交后做了一轮独立复核（`docs/REVIEW-B1-B10.md`），结论
 - 装配入口：`crates/drust-runtime/src/plugin.rs`；`crates/drust-headless/src/run.rs` 只剩入口职责
 - 插件契约：`crates/drust-kernel/src/plugin.rs`；生命周期：`crates/drust-kernel/src/ctx.rs`；bundle：`crates/drust-kernel/src/bundle.rs`
 - 工具：`crates/drust-tools-builtin/src/lib.rs`（16 个）；执行器：`crates/drust-agent/src/executor.rs`
-- 事件：`crates/drust-session/src/event.rs`（38 种）；投影：`crates/drust-projection/src/builtin.rs`（10 个）
+- 事件：`crates/drust-session/src/event.rs`（40 种）；投影：`crates/drust-projection/src/builtin.rs`（10 个）
 - 提示词：`crates/drust-prompt/src/lib.rs` + `crates/drust-runtime/src/prompt.rs`
 - 会话：`crates/drust-session/src/{writer,reader,fold,fork}.rs`

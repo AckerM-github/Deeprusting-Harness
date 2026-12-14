@@ -22,6 +22,7 @@
 //! - runtime-ptc：提供 PtcService（PTC 执行器与 run_code 工具表；默认关闭）；
 //! - runtime-agent：提供 AgentService（装配好的 AgentLoop，依赖上面四项能力）；
 //! - runtime-team：提供 TeamService 并注册 subagent/team 委派工具（可缺省）；
+//! - runtime-interceptors：提供 InterceptorService（循环内拦截链注册表；可缺省）；
 //! - runtime-projection：提供 ProjectionService（结构化会话视图）；
 //! - runtime-mcp：拥有 McpHost 连接与 McpService，并把 MCP 工具注册进共享
 //!   工具宿主（可缺省；删行即没有 MCP 能力，无空服务兜底）。
@@ -40,6 +41,7 @@ mod config;
 mod factory;
 mod goal;
 mod hooks;
+mod interceptor;
 mod mcp;
 mod plugin;
 mod projection;
@@ -62,6 +64,7 @@ pub use drust_team::HooksFactory;
 pub use factory::{BuildEnv, FactoryRegistry, RuntimeFactory};
 pub use goal::{GoalPlugin, GoalService, GOAL_PLUGIN_ID};
 pub use hooks::{FanoutHooks, OutputHooks};
+pub use interceptor::{InterceptorPlugin, InterceptorService, INTERCEPTOR_PLUGIN_ID};
 pub use mcp::{McpPlugin, McpRuntime, McpService};
 pub use plugin::{
     AgentPlugin, AgentService, ApprovalPlugin, ApprovalService, AskerPlugin, AskerService,

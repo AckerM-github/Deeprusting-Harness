@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use drust_agent::{
     Agent, AgentFactory, AgentSpec, ApprovalPolicy, BudgetLimits, CompactionPolicy, EventBus,
-    PrunePolicy, RunHooks, SharedQuestionAsker, TitlePolicy, ToolExecutor,
+    InterceptorRegistry, PrunePolicy, RunHooks, SharedQuestionAsker, TitlePolicy, ToolExecutor,
 };
 use drust_core::SessionId;
 use drust_kernel::{Ctx, Plugin};
@@ -26,6 +26,7 @@ use serde_json::Value;
 
 use crate::config::SandboxBackend;
 use crate::config::{RuntimeConfig, RuntimeError};
+use crate::interceptor::{InterceptorService, INTERCEPTOR_PLUGIN_ID};
 use crate::projection::ProjectionService;
 use crate::prompt;
 use crate::session::SessionService;
@@ -338,7 +339,7 @@ impl Plugin for TeamPlugin {
     fn optional_requires(&self) -> &'static [&'static str] {
         // MCP 工具必须先进入共享工具宿主，子代理 host 才能取到完整工具快照；
         // 删掉 runtime-mcp 行时只是少一组工具，不阻塞团队能力。
-        &[MCP_PLUGIN_ID]
+        &[MCP_PLUGIN_ID, INTERCEPTOR_PLUGIN_ID]
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
@@ -374,6 +375,14 @@ impl Plugin for TeamPlugin {
                 if let Some(bus) = self.config.event_bus.clone() {
                     // 子 agent 默认继承父总线：策略 hook 不该靠委派绕过。
                     host = host.with_event_bus(bus);
+                }
+                // 子代理继承父会话的拦截链：策略/脱敏拦截不能靠委派绕过。
+                let interceptors = ctx
+                    .get::<InterceptorService>()
+                    .map(|service| Arc::clone(service.registry()))
+                    .or_else(|| self.config.interceptors.clone());
+                if let Some(registry) = interceptors {
+                    host = host.with_interceptors(registry);
                 }
                 TeamService::new(Arc::new(host), parent)
             }
@@ -743,6 +752,7 @@ pub struct AgentPlugin {
     factory: Arc<dyn AgentFactory>,
     event_bus: Option<Arc<EventBus>>,
     observer: Option<Arc<dyn RunHooks>>,
+    interceptors: Option<Arc<InterceptorRegistry>>,
 }
 
 impl AgentPlugin {
@@ -755,6 +765,7 @@ impl AgentPlugin {
             factory: config.agent_factory(),
             event_bus: config.event_bus.clone(),
             observer: config.observer.clone(),
+            interceptors: config.interceptors.clone(),
         }
     }
 
@@ -808,6 +819,11 @@ impl AgentPlugin {
         spec.sandbox = sandbox;
         spec.question_asker = asker;
         spec.executor = executor;
+        // 拦截链由 runtime-interceptors 行装配；行缺失时退回 RuntimeConfig 注入的注册表。
+        spec.interceptors = ctx
+            .get::<InterceptorService>()
+            .map(|service| Arc::clone(service.registry()))
+            .or_else(|| self.interceptors.clone());
         Ok(self.factory.build(spec))
     }
 }
@@ -841,6 +857,7 @@ impl Plugin for AgentPlugin {
             TEAM_PLUGIN_ID,
             PTC_PLUGIN_ID,
             MCP_PLUGIN_ID,
+            INTERCEPTOR_PLUGIN_ID,
         ]
     }
 

@@ -9,6 +9,8 @@ use thiserror::Error;
 use drust_llm::LlmError;
 use drust_session::SessionError;
 
+use crate::interceptor::InterceptorError;
+
 /// 让一次 run 无法继续的原因。
 #[derive(Debug, Error)]
 pub enum AgentError {
@@ -27,6 +29,9 @@ pub enum AgentError {
     /// 要求续跑，但日志里没有未完成的 run。
     #[error("no unfinished run to resume")]
     NothingToResume,
+    /// 每轮开头的拦截链快照无效（重名、未知依赖或依赖环）。
+    #[error(transparent)]
+    Interceptor(#[from] InterceptorError),
 }
 
 /// 循环结果的简写别名。

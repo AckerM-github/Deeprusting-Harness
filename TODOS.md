@@ -19,7 +19,7 @@
 | N2–N6 / P1–P5 | 中止修复卡的「已停止」观感、桌面起标题开关、mock 分支 e2e、桌面压缩参数、CLI `delete`/`rename`；插件设置页、单插件 `Kernel::reload`、内存会话后端、PTC 执行器（`--ptc`）、桌面 UI 单元测试（vitest） | `ARCHITECTURE.md` §2.32–§2.35、`apps/desktop/mock-e2e.mjs` |
 | 桌面多会话（`docs/DESKTOP-MULTI-SESSION.md`） | `SessionSlot`/`SessionRegistry`、按会话路由 `turn_submit/abort/status`、全局 `turn-event`、按 `(session,id)` 路由审批与提问、侧栏运行脉冲、检查器「运行中」、计划任务走登记表 | `ARCHITECTURE.md` §2.37 |
 | 审查修复（`docs/REVIEW-B1-B10.md`） | B4 总线接线（`event_bus` 下传、`PolicyHook`、子代理继承、reader 容错）、B3 校验默认开 + 行号 + 按行 `critical` + `optional_requires`、B9 diff 卡片 + tracker 读序 + 会话 cwd 作根、B1/B2 `OpenAiFactory` 与 provider 行、B5/B6 `mcp.server` 事件 + `--stream` + 进度总线可替换、B10 可注入时钟 + `schedule_update` | `ARCHITECTURE.md` §2.36、`docs/REVIEW-B1-B10.md` |
-| 插件对齐 P1–P13（`PLUGIN-ALIGNMENT-WORKORDER`） | 能力全插件化（19 条 runtime 行 + 工具行 + 全部 schema）、Agent 循环编译期可替换、team/goal/workspace/schedule/ptc/mcp 服务插件化、provider 候选注册、eval 经预设工具行、宿主边界与文档收口 | `ARCHITECTURE.md` §2.18 / §2.38 / §4.1 / §5.1、`docs/DSH-ALIGNMENT.md` §4.4 |
+| 插件对齐 P1–P14（`PLUGIN-ALIGNMENT-WORKORDER`） | 能力全插件化（20 条 runtime 行 + 工具行 + 全部 schema）、Agent 循环编译期可替换、team/goal/workspace/schedule/ptc/mcp 服务插件化、provider 候选注册、类型化循环内拦截链、eval 经预设工具行、宿主边界与文档收口 | `ARCHITECTURE.md` §2.18 / §2.38 / §2.39 / §4.1 / §5.1、`docs/DSH-ALIGNMENT.md` §4.4 |
 
 ## 还没有做的
 

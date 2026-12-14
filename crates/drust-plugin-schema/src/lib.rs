@@ -9,7 +9,7 @@
 //! 编造空 schema；schema 只使用 kernel 校验器与插件页共同支持的最小 JSON Schema
 //! 子集（`type`、`properties`、`enum`、`minimum`、`additionalProperties`）。
 //!
-//! 新增 runtime 行（例如后续的 runtime-interceptors）时只需在 [`RUNTIME_ROWS`]
+//! 新增 runtime 行时只需在 [`RUNTIME_ROWS`]
 //! 里登记一个 id 与 schema 构造函数，并让对应插件 `schema()` 返回它、在 runtime
 //! 的 `row_config_structs_match_their_schemas` 测试里补上该行的配置类型；presets
 //! 的 inventory/standard 行测试与 runtime 的 plugin_schemas 测试会自动检查新行
@@ -40,6 +40,7 @@ const RUNTIME_ROWS: &[RowSchema] = &[
     ("runtime-mcp", mcp_schema),
     ("runtime-ptc", ptc_schema),
     ("runtime-agent", empty_schema),
+    ("runtime-interceptors", interceptors_schema),
     ("runtime-schedule", schedule_schema),
 ];
 
@@ -140,6 +141,10 @@ fn goal_schema() -> Value {
 }
 
 fn schedule_schema() -> Value {
+    object(json!({}))
+}
+
+fn interceptors_schema() -> Value {
     object(json!({}))
 }
 

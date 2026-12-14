@@ -24,10 +24,11 @@ use drust_session::event::{
 use drust_session::{
     fold, read_session, AbortBy, ApprovalDecidedData, ApprovalOutcome, ApprovalRecord,
     ApprovalRequestedData, AssistantMessageData, Budgets, Empty, Event, EventIds, EventKind,
-    FinishReason, GoalState, HookDeniedData, MessageData, QuestionAnsweredBy, QuestionAnsweredData,
-    QuestionRequestedData, RunCheckpointData, RunFinishedData, RunStartedData, RunStatus,
-    SessionHeader, SessionView, SessionWriter, ToolCallData, ToolCallRecord, ToolCallStatus,
-    ToolResultData, TurnEndedData, TurnReason,
+    FinishReason, GoalState, HookDeniedData, InterceptorAppliedData, InterceptorDeniedData,
+    MessageData, QuestionAnsweredBy, QuestionAnsweredData, QuestionRequestedData,
+    RunCheckpointData, RunFinishedData, RunStartedData, RunStatus, SessionHeader, SessionView,
+    SessionWriter, ToolCallData, ToolCallRecord, ToolCallStatus, ToolResultData, TurnEndedData,
+    TurnReason,
 };
 use drust_tools::{Registry, ToolContext, ToolEffect, ToolOutcome};
 
@@ -40,6 +41,7 @@ use crate::events::{Denial, EventBus, ToolCallEvent};
 use crate::executor::{NativeExecutor, ToolExecutor, ToolRun};
 use crate::hooks::{notify, NoopHooks, RunHooks};
 use crate::idempotency::idempotency_key;
+use crate::interceptor::{AppliedChange, InterceptorChain, InterceptorDenial, InterceptorRegistry};
 use crate::question::{QuestionAnswer, QuestionAsker, QuestionRequest};
 use crate::title::{normalize_title, TitlePolicy};
 
@@ -98,6 +100,8 @@ pub struct AgentLoop {
     question_asker: Option<Arc<dyn QuestionAsker>>,
     /// 每个新 turn 是否从 plan 模式开始（只读，直到 `exit_plan_mode`）。
     plan_mode: bool,
+    /// 循环内拦截链的注册表；每轮 run 开头快照成不可变链。
+    interceptors: Arc<InterceptorRegistry>,
 }
 
 impl AgentLoop {
@@ -123,6 +127,7 @@ impl AgentLoop {
             turn_context: None,
             question_asker: None,
             plan_mode: false,
+            interceptors: Arc::new(InterceptorRegistry::new()),
         }
     }
 
@@ -262,6 +267,21 @@ impl AgentLoop {
         self
     }
 
+    /// 设置循环内拦截链的注册表。
+    ///
+    /// 每轮 run 开始时对注册表做一次不可变快照：回合中途的增删不生效，下一轮
+    /// 才看得到。快照无效（重名、未知依赖或依赖环）时该轮在写任何事件之前直接
+    /// 返回 [`AgentError::Interceptor`]。
+    pub fn with_interceptors(mut self, interceptors: Arc<InterceptorRegistry>) -> Self {
+        self.interceptors = interceptors;
+        self
+    }
+
+    /// 把拦截器注册表快照成这一轮使用的不可变链。
+    fn snapshot_interceptors(&self) -> Result<InterceptorChain> {
+        Ok(self.interceptors.snapshot()?)
+    }
+
     /// 请求 run 在下一个安全边界停下。
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
@@ -272,11 +292,13 @@ impl AgentLoop {
     /// # Errors
     ///
     /// prompt 只有空白时返回 [`AgentError::EmptyPrompt`]；日志读写或 provider
-    /// 失败按 [`AgentError`] 的对应变体返回。
+    /// 失败按 [`AgentError`] 的对应变体返回；拦截链快照无效时返回
+    /// [`AgentError::Interceptor`]，且不写任何事件。
     pub async fn run(&self, writer: &mut SessionWriter, prompt: &str) -> Result<RunResult> {
         if prompt.trim().is_empty() {
             return Err(AgentError::EmptyPrompt);
         }
+        let chain = self.snapshot_interceptors()?;
         let started = Instant::now();
         let (header, events) = self.load(writer)?;
         let mut state = TurnState::new(RunId::new(), TurnId::new(), TraceId::new(), events);
@@ -318,7 +340,8 @@ impl AgentLoop {
             }
         }
 
-        self.drive(writer, &header, state, started, true).await
+        self.drive(writer, &header, state, started, true, &chain)
+            .await
     }
 
     /// 续跑日志认为仍未结束的 run，不需要新的 prompt。
@@ -331,16 +354,18 @@ impl AgentLoop {
     /// # Errors
     ///
     /// 日志里没有未完成 run 时返回 [`AgentError::NothingToResume`]；其余错误
-    /// 同 [`AgentLoop::run`]。
+    /// 同 [`AgentLoop::run`]，包括拦截链快照无效时返回 [`AgentError::Interceptor`]。
     pub async fn resume(&self, writer: &mut SessionWriter) -> Result<RunResult> {
         let started = Instant::now();
         let (header, events) = self.load(writer)?;
         let open = open_run(&events).ok_or(AgentError::NothingToResume)?;
+        let chain = self.snapshot_interceptors()?;
         let mut state = TurnState::resume(open, &header, events);
         notify(|| self.hooks.run_started(&state.run_id));
-        self.recover_orphaned_calls(writer, &header, &mut state)
+        self.recover_orphaned_calls(writer, &header, &mut state, &chain)
             .await?;
-        self.drive(writer, &header, state, started, false).await
+        self.drive(writer, &header, state, started, false, &chain)
+            .await
     }
 
     /// 读取 header 与磁盘上已有的全部事件。
@@ -372,7 +397,12 @@ impl AgentLoop {
         writer: &mut SessionWriter,
         header: &SessionHeader,
         state: &mut TurnState,
+        chain: &InterceptorChain,
     ) -> Result<()> {
+        // 恢复的调用在崩溃前已经写下了 `tool.call`：参数早已定稿，所以这里不
+        // 再过 `tool_pre`（它只允许在写 `tool.call` 之前运行）；执行之后仍照常
+        // 过 `tool_post`，再写 `tool.result`。
+        let recovery_step = state.steps.saturating_sub(1);
         // 日志已回答的每个调用及其结局。checkpoint 可能落后于日志（进程死在
         // `tool.result` 与关闭该调用的 checkpoint 之间），所以这里把已回答的
         // 记录校正过来，绝不再执行。
@@ -472,10 +502,15 @@ impl AgentLoop {
                 None => runnable.push(entry),
                 Some(denial) => {
                     let run = hook_denial_run(&denial.reason);
+                    let ToolRun {
+                        outcome,
+                        error_code,
+                        ..
+                    } = run;
                     let message = Message::tool_result(
                         call_id.as_str(),
-                        run.outcome.content.clone(),
-                        run.outcome.is_error,
+                        outcome.content.clone(),
+                        outcome.is_error,
                         now_ms(),
                     );
                     state.last_message_id = Some(message.id.clone());
@@ -484,7 +519,7 @@ impl AgentLoop {
                         EventKind::ToolResult(ToolResultData {
                             call_id: call_id.clone(),
                             message,
-                            error_code: run.error_code,
+                            error_code,
                         }),
                     )?);
                     state.events.push(writer.append(
@@ -516,11 +551,23 @@ impl AgentLoop {
         let executor = self.resolve_executor();
         let ctx = self.tool_context(cwd.as_str());
         let executed = executor.execute(&calls, &ctx, &self.cancel).await;
-        for ((index, ids, call_id, _call), run) in runnable.iter().zip(executed) {
+        for ((index, ids, call_id, call), run) in runnable.iter().zip(executed) {
             let Some(run) = run else {
                 // 在它开跑前就被取消了；保持未完成，留给之后的续跑。
                 continue;
             };
+            let run = apply_tool_post(
+                chain,
+                writer,
+                state,
+                ToolPostScope {
+                    step: recovery_step,
+                    ids: ids.clone(),
+                    call_id,
+                    call,
+                },
+                run,
+            )?;
             let ToolRun {
                 outcome,
                 error_code,
@@ -590,6 +637,7 @@ impl AgentLoop {
         mut state: TurnState,
         started: Instant,
         is_new_run: bool,
+        chain: &InterceptorChain,
     ) -> Result<RunResult> {
         let run_ids = state.run_ids();
         let turn_ids = state.turn_ids();
@@ -678,8 +726,59 @@ impl AgentLoop {
                     Err(err) => break failure(err),
                 }
             }
+            // pre_step：在最终请求发出前拿当前消息上下文（已应用压缩与工具结果
+            // 裁剪，并带本轮运行时环境），允许注入或裁剪消息。压缩的选择只依据
+            // 日志折叠出的历史，所以改写放在压缩之后，避免被压缩后的重建计划
+            // 丢掉；改写只影响本次请求，不写日志。
+            let pre_step = chain.pre_step(state.steps, plan.messages.clone());
+            let ids = state.step_ids(&step_id);
+            audit_interception(
+                writer,
+                &mut state,
+                ids,
+                &pre_step.applied,
+                pre_step.denied.as_ref(),
+                None,
+            )?;
+            if let Some(denial) = pre_step.denied.as_ref() {
+                break interceptor_blocked(denial);
+            }
+            plan.messages = pre_step.value;
+            plan.estimated_tokens = context::estimate_request_tokens(
+                &plan.messages,
+                &plan.tools,
+                plan.system.as_deref(),
+            );
+            // before_request：最终请求发出前可以改 system、tools 与请求参数，
+            // 也可以拒绝；改写同样只影响本次请求。
+            let request = self.request(&plan);
+            let intercepted = chain.before_request(state.steps, request);
+            let ids = state.step_ids(&step_id);
+            audit_interception(
+                writer,
+                &mut state,
+                ids,
+                &intercepted.applied,
+                intercepted.denied.as_ref(),
+                None,
+            )?;
+            if let Some(denial) = intercepted.denied.as_ref() {
+                break interceptor_blocked(denial);
+            }
+            let request = intercepted.value;
+            // hooks 与 token 估算看到的是拦截后真正发出的请求。
+            plan.messages = request.messages.clone();
+            plan.system = request.system.clone();
+            plan.tools = request.tools.clone();
+            plan.estimated_tokens = context::estimate_request_tokens(
+                &plan.messages,
+                &plan.tools,
+                plan.system.as_deref(),
+            );
+            // 拦截器可能换了模型；assistant 消息的来源要记真正被调用的那个。
+            let request_model = request.model.clone();
             let call_started = Instant::now();
-            let reply = match self.stream(&plan).await {
+            let reply = match self.stream(request).await {
                 Ok(reply) => reply,
                 Err(err) => break failure(err),
             };
@@ -697,7 +796,11 @@ impl AgentLoop {
                 state.usage.output_tokens += (reply.text.chars().count() as u64).div_ceil(4);
             }
 
+            // tool_pre：在参数定稿（写 assistant 消息里的调用、`tool.call` 与
+            // checkpoint）之前校验、规范化或改写每个调用。被拒绝的调用保留拒绝
+            // 发生前的参数并照常宣告，但不审批、不进事件总线、不执行。
             let mut calls: Vec<(CallId, ToolCall)> = Vec::new();
+            let mut pre_denied: Vec<Option<InterceptorDenial>> = Vec::new();
             let mut parts: Vec<Part> = Vec::new();
             if !reply.reasoning.is_empty() {
                 parts.push(Part::Reasoning {
@@ -711,12 +814,37 @@ impl AgentLoop {
             }
             for call in &reply.tool_calls {
                 let call_id = CallId::new();
+                let mut final_call = call.clone();
+                let mut denied = None;
+                // 已中止的回复不会再宣告或执行任何调用，所以不拦截它们。
+                if reply.finish_reason != FinishReason::Aborted {
+                    let outcome = chain.tool_pre(
+                        state.steps,
+                        call_id.clone(),
+                        &call.name,
+                        call.arguments.clone(),
+                    );
+                    let ids = state.step_ids(&step_id);
+                    audit_interception(
+                        writer,
+                        &mut state,
+                        ids,
+                        &outcome.applied,
+                        outcome.denied.as_ref(),
+                        Some((&call_id, call.name.as_str())),
+                    )?;
+                    // 定稿后的参数同时进入 assistant 消息、`tool.call`、审批、
+                    // 幂等键与执行器，日志里不会出现两套调用参数。
+                    final_call.arguments = outcome.value;
+                    denied = outcome.denied;
+                }
                 parts.push(Part::ToolCall {
                     id: call_id.as_str().to_string(),
-                    name: call.name.clone(),
-                    arguments: call.arguments.clone(),
+                    name: final_call.name.clone(),
+                    arguments: final_call.arguments.clone(),
                 });
-                calls.push((call_id, call.clone()));
+                calls.push((call_id, final_call));
+                pre_denied.push(denied);
             }
 
             if !parts.is_empty() {
@@ -725,7 +853,7 @@ impl AgentLoop {
                     now_ms(),
                     MessageSource::Model {
                         provider: self.provider.name().to_string(),
-                        model: self.model.clone(),
+                        model: request_model.clone(),
                     },
                 );
                 if let Err(err) = message.validate() {
@@ -816,6 +944,12 @@ impl AgentLoop {
             let mut outcomes: Vec<Option<ToolRun>> = vec![None; calls.len()];
             let mut runnable: Vec<usize> = Vec::new();
             for (index, (call_id, call)) in calls.iter().enumerate() {
+                // tool_pre 否决的调用到此为止：不审批、不进事件总线、不执行，
+                // 只拿一条配对的失败结果。
+                if let Some(denial) = pre_denied[index].as_ref() {
+                    outcomes[index] = Some(interceptor_failure(denial));
+                    continue;
+                }
                 // goal 工具自身没有副作用：goal 状态归循环所有，所以这里直接
                 // 对照折叠出的 goal 回答这次调用，而不是交给工具执行。
                 if call.name == "goal" {
@@ -971,6 +1105,27 @@ impl AgentLoop {
                         continue;
                     }
                 };
+                // tool_post：只在工具真的执行过之后、写 `tool.result` 前运行；
+                // 审批/策略直接拒掉的调用没有工具输出，不经过它。被拒绝时工具
+                // 已执行的 effects 仍保留。
+                let run = if executor_ran[index] {
+                    let step = state.steps;
+                    let ids = state.step_ids(&step_id);
+                    apply_tool_post(
+                        chain,
+                        writer,
+                        &mut state,
+                        ToolPostScope {
+                            step,
+                            ids,
+                            call_id,
+                            call,
+                        },
+                        run,
+                    )?
+                } else {
+                    run
+                };
                 let ToolRun {
                     outcome,
                     error_code,
@@ -1124,19 +1279,23 @@ impl AgentLoop {
         })
     }
 
-    /// 一次 provider 调用，增量一到就转发给 hooks。
-    async fn stream(&self, plan: &ContextPlan) -> Result<ModelReply> {
-        if self.cancel.load(Ordering::SeqCst) {
-            return Err(AgentError::Cancelled);
-        }
-        let request = ModelRequest {
+    /// 把计划装配成一次模型请求；`before_request` 拦截器在发出前改写它。
+    fn request(&self, plan: &ContextPlan) -> ModelRequest {
+        ModelRequest {
             model: self.model.clone(),
             system: plan.system.clone(),
             messages: plan.messages.clone(),
             tools: plan.tools.clone(),
             temperature: self.temperature,
             max_tokens: self.max_tokens_per_call,
-        };
+        }
+    }
+
+    /// 一次 provider 调用，增量一到就转发给 hooks。
+    async fn stream(&self, request: ModelRequest) -> Result<ModelReply> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(AgentError::Cancelled);
+        }
         let provider = self.provider.clone();
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let task = tokio::spawn(async move { provider.stream(request, tx).await });
@@ -1506,6 +1665,149 @@ fn hook_denial_run(reason: &str) -> ToolRun {
         error_code: Some("hook_denied".to_string()),
         duration_ms: 0,
     }
+}
+
+/// 审计事件里原因摘要的最大字符数；控制事件大小，也避免整段输出进日志。
+const MAX_AUDIT_REASON_CHARS: usize = 512;
+
+/// 把一次拦截点的修改与拒绝写成审计事件；直通（既没修改也没拒绝）不写任何事件。
+///
+/// 只写字段名、决策码与截断后的原因摘要：不写字段值、完整 prompt 或工具输出。
+fn audit_interception(
+    writer: &mut SessionWriter,
+    state: &mut TurnState,
+    ids: EventIds,
+    applied: &[AppliedChange],
+    denied: Option<&InterceptorDenial>,
+    tool: Option<(&CallId, &str)>,
+) -> Result<()> {
+    for change in applied {
+        state.events.push(
+            writer.append(
+                ids.clone(),
+                EventKind::InterceptorApplied(InterceptorAppliedData {
+                    plugin_id: change.plugin_id.clone(),
+                    point: change.point.as_str().to_string(),
+                    fields: change
+                        .fields
+                        .iter()
+                        .map(|field| (*field).to_string())
+                        .collect(),
+                    call_id: tool.map(|(call_id, _)| call_id.clone()),
+                    tool: tool.map(|(_, name)| name.to_string()),
+                }),
+            )?,
+        );
+    }
+    if let Some(denial) = denied {
+        state.events.push(writer.append(
+            ids,
+            EventKind::InterceptorDenied(InterceptorDeniedData {
+                plugin_id: denial.plugin_id.clone(),
+                point: denial.point.as_str().to_string(),
+                code: denial.code.clone(),
+                message: reason_summary(&denial.message),
+                call_id: tool.map(|(call_id, _)| call_id.clone()),
+                tool: tool.map(|(_, name)| name.to_string()),
+            }),
+        )?);
+    }
+    Ok(())
+}
+
+/// 审计事件里的原因摘要：去掉首尾空白并截到固定长度。
+fn reason_summary(text: &str) -> String {
+    let trimmed = text.trim();
+    let mut chars = trimmed.chars();
+    let summary: String = chars.by_ref().take(MAX_AUDIT_REASON_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{summary}…")
+    } else {
+        summary
+    }
+}
+
+/// 一次工具结果写盘前的审计关联：步骤、事件 ID 与调用身份。
+struct ToolPostScope<'a> {
+    step: u32,
+    ids: EventIds,
+    call_id: &'a CallId,
+    call: &'a ToolCall,
+}
+
+/// 在写 `tool.result` 前运行 `tool_post`，返回最终结果并写审计事件。
+///
+/// `effects` 始终取工具产出的原样；被拒绝时把正文改写成拒绝原因、标记失败，
+/// 错误码用拦截器给的决策码。
+fn apply_tool_post(
+    chain: &InterceptorChain,
+    writer: &mut SessionWriter,
+    state: &mut TurnState,
+    scope: ToolPostScope<'_>,
+    run: ToolRun,
+) -> Result<ToolRun> {
+    let duration_ms = run.duration_ms;
+    let intercepted = chain.tool_post(
+        scope.step,
+        scope.call_id.clone(),
+        &scope.call.name,
+        &scope.call.arguments,
+        run,
+    );
+    audit_interception(
+        writer,
+        state,
+        scope.ids,
+        &intercepted.applied,
+        intercepted.denied.as_ref(),
+        Some((scope.call_id, scope.call.name.as_str())),
+    )?;
+    let value = intercepted.value;
+    if let Some(denial) = intercepted.denied {
+        return Ok(ToolRun {
+            outcome: ToolOutcome {
+                content: denial.message,
+                is_error: true,
+                effects: value.effects,
+            },
+            error_code: Some(denial.code),
+            duration_ms,
+        });
+    }
+    Ok(ToolRun {
+        outcome: ToolOutcome {
+            content: value.content,
+            is_error: value.is_error,
+            effects: value.effects,
+        },
+        error_code: value.error_code,
+        duration_ms,
+    })
+}
+
+/// 被 `tool_pre` 拒绝的调用：包装成一条失败结果，与它的宣告配对。
+fn interceptor_failure(denial: &InterceptorDenial) -> ToolRun {
+    ToolRun {
+        outcome: ToolOutcome::error(denial.message.clone()),
+        error_code: Some(denial.code.clone()),
+        duration_ms: 0,
+    }
+}
+
+/// `pre_step` / `before_request` 的拒绝：整轮以 `Blocked` 停下。
+fn interceptor_blocked(denial: &InterceptorDenial) -> (RunStatus, TurnReason) {
+    (
+        RunStatus::Failed,
+        TurnReason::Blocked {
+            message: format!(
+                "blocked by interceptor `{}` at {} ({}): {}",
+                denial.plugin_id,
+                denial.point.as_str(),
+                denial.code,
+                denial.message
+            ),
+        },
+    )
 }
 
 /// 解析一次 `ask_user_question` 调用：请求、等待、回答、结果。

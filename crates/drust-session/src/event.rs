@@ -281,6 +281,50 @@ pub struct HookDeniedData {
     pub reason: String,
 }
 
+/// `interceptor.applied` 的载荷。
+///
+/// 只记录谁在哪个拦截点改了哪些字段；字段值不落盘，避免把 prompt、工具输出
+/// 或凭据写进日志。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InterceptorAppliedData {
+    /// 修改值的拦截器/插件 id。
+    pub plugin_id: String,
+    /// 拦截点：pre_step / before_request / tool_pre / tool_post 之一。
+    pub point: String,
+    /// 被修改的字段名，按稳定顺序排列；只记名字，不记值。
+    pub fields: Vec<String>,
+    /// 工具相关拦截点对应的调用；其他拦截点为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<CallId>,
+    /// 工具名；仅工具相关拦截点有值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+}
+
+/// `interceptor.denied` 的载荷。
+///
+/// 记录拒绝（或拦截器出错/panic 被显式转换）的决策码与原因摘要；不写完整
+/// prompt、凭据或敏感工具输出。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InterceptorDeniedData {
+    /// 拒绝或出错的拦截器/插件 id。
+    pub plugin_id: String,
+    /// 拦截点：pre_step / before_request / tool_pre / tool_post 之一。
+    pub point: String,
+    /// 稳定决策码；拦截器错误/panic 时分别为 interceptor_error / interceptor_panicked。
+    pub code: String,
+    /// 原因摘要。
+    pub message: String,
+    /// 工具相关拦截点对应的调用；其他拦截点为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<CallId>,
+    /// 工具名；仅工具相关拦截点有值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+}
+
 /// `model.selected` 的载荷。
 ///
 /// 只记 provider kind 与模型名；base_url 与凭据是部署细节，刻意不落盘
@@ -710,6 +754,12 @@ pub enum EventKind {
     /// 策略 hook 否决了工具调用。
     #[serde(rename = "hook.denied")]
     HookDenied(HookDeniedData),
+    /// 拦截器修改了循环的输入或结果。
+    #[serde(rename = "interceptor.applied")]
+    InterceptorApplied(InterceptorAppliedData),
+    /// 拦截器拒绝（或出错）并短路。
+    #[serde(rename = "interceptor.denied")]
+    InterceptorDenied(InterceptorDeniedData),
     /// 请求审批。
     #[serde(rename = "approval.requested")]
     ApprovalRequested(ApprovalRequestedData),
@@ -799,6 +849,8 @@ impl EventKind {
             EventKind::ToolCall(_) => "tool.call",
             EventKind::ToolResult(_) => "tool.result",
             EventKind::HookDenied(_) => "hook.denied",
+            EventKind::InterceptorApplied(_) => "interceptor.applied",
+            EventKind::InterceptorDenied(_) => "interceptor.denied",
             EventKind::ApprovalRequested(_) => "approval.requested",
             EventKind::ApprovalDecided(_) => "approval.decided",
             EventKind::QuestionRequested(_) => "question.requested",
@@ -841,6 +893,8 @@ impl EventKind {
             | EventKind::ToolCall(_)
             | EventKind::ToolResult(_)
             | EventKind::HookDenied(_)
+            | EventKind::InterceptorApplied(_)
+            | EventKind::InterceptorDenied(_)
             | EventKind::ApprovalRequested(_)
             | EventKind::ApprovalDecided(_) => Correlation::StepOnly,
             EventKind::ModelSelected(_)
@@ -1204,5 +1258,74 @@ mod tests {
         };
         assert_eq!(data.call, call);
         assert!(data.reason.is_empty());
+    }
+
+    // 两条拦截审计事件在线上往返后完全相等，且都属于 step 关联组。
+    #[test]
+    fn interceptor_events_round_trip_and_are_step_scoped() {
+        let call = CallId::new();
+        let applied = EventKind::InterceptorApplied(InterceptorAppliedData {
+            plugin_id: "redactor".to_string(),
+            point: "tool_post".to_string(),
+            fields: vec!["content".to_string(), "is_error".to_string()],
+            call_id: Some(call.clone()),
+            tool: Some("read_file".to_string()),
+        });
+        let json = serde_json::to_string(&applied).unwrap();
+        let wire: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(wire["type"], "interceptor.applied");
+        assert_eq!(wire["data"]["plugin_id"], "redactor");
+        assert_eq!(wire["data"]["point"], "tool_post");
+        assert_eq!(wire["data"]["fields"][0], "content");
+        assert_eq!(wire["data"]["call_id"], call.as_str());
+        assert_eq!(wire["data"]["tool"], "read_file");
+        let back: EventKind = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, applied);
+        assert_eq!(applied.name(), "interceptor.applied");
+        assert_eq!(applied.correlation(), Correlation::StepOnly);
+
+        let denied = EventKind::InterceptorDenied(InterceptorDeniedData {
+            plugin_id: "policy".to_string(),
+            point: "tool_pre".to_string(),
+            code: "blocked_command".to_string(),
+            message: "rm -rf is not allowed".to_string(),
+            call_id: Some(call),
+            tool: Some("shell".to_string()),
+        });
+        let json = serde_json::to_string(&denied).unwrap();
+        let wire: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(wire["type"], "interceptor.denied");
+        assert_eq!(wire["data"]["code"], "blocked_command");
+        assert_eq!(wire["data"]["message"], "rm -rf is not allowed");
+        let back: EventKind = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, denied);
+        assert_eq!(denied.name(), "interceptor.denied");
+        assert_eq!(denied.correlation(), Correlation::StepOnly);
+    }
+
+    // 非工具拦截点省略 call_id/tool 键，而不是写成 null。
+    #[test]
+    fn interceptor_applied_omits_absent_tool_fields() {
+        let event = EventKind::InterceptorApplied(InterceptorAppliedData {
+            plugin_id: "context".to_string(),
+            point: "pre_step".to_string(),
+            fields: vec!["messages".to_string()],
+            call_id: None,
+            tool: None,
+        });
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(!json.contains("call_id"), "{json}");
+        assert!(!json.contains("\"tool\""), "{json}");
+        let back: EventKind = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, event);
+    }
+
+    // 载荷是闭集：多写一个未知字段必须被拒绝，避免审计事件悄悄带进任意隐私字段。
+    #[test]
+    fn interceptor_events_reject_unknown_fields() {
+        let applied = r#"{"type":"interceptor.applied","data":{"plugin_id":"p","point":"pre_step","fields":["messages"],"prompt":"secret"}}"#;
+        assert!(serde_json::from_str::<EventKind>(applied).is_err());
+        let denied = r#"{"type":"interceptor.denied","data":{"plugin_id":"p","point":"tool_pre","code":"c","message":"m","output":"secret"}}"#;
+        assert!(serde_json::from_str::<EventKind>(denied).is_err());
     }
 }

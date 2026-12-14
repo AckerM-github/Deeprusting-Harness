@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use drust_agent::{
     Agent, AgentFactory, AgentLoopFactory, AgentSpec, ApprovalPolicy, ApprovalRequest, ContextPlan,
-    EventBus, RunHooks, RunResult,
+    EventBus, InterceptorRegistry, RunHooks, RunResult,
 };
 use drust_core::{now_ms, CallId, Message, RunId, SessionId};
 use drust_llm::{LlmProvider, ModelReply};
@@ -59,6 +59,8 @@ pub struct SubagentHost {
     event_bus: Option<Arc<EventBus>>,
     /// 子循环的实现工厂；默认生产唯一实现，装配期可由 runtime 注入替代实现。
     agent_factory: Arc<dyn AgentFactory>,
+    /// 子循环继承的拦截链注册表；`None` 表示不挂拦截器。
+    interceptors: Option<Arc<InterceptorRegistry>>,
 }
 
 impl SubagentHost {
@@ -81,12 +83,19 @@ impl SubagentHost {
             approval: None,
             event_bus: None,
             agent_factory: Arc::new(AgentLoopFactory),
+            interceptors: None,
         }
     }
 
     /// 指定子循环的实现工厂；不设置时用生产默认的 [AgentLoopFactory]。
     pub fn with_agent_factory(mut self, factory: Arc<dyn AgentFactory>) -> Self {
         self.agent_factory = factory;
+        self
+    }
+
+    /// 让子循环继承父会话的拦截链（策略/脱敏拦截不能靠委派绕过）。
+    pub fn with_interceptors(mut self, registry: Arc<InterceptorRegistry>) -> Self {
+        self.interceptors = Some(registry);
         self
     }
 
@@ -345,6 +354,7 @@ impl SubagentHost {
         spec.approval = self.approval.clone();
         // 子代理的工具调用同样受父会话策略约束：否决不执行，只写 hook.denied。
         spec.event_bus = self.event_bus.clone();
+        spec.interceptors = self.interceptors.clone();
         let agent = self.agent_factory.build(spec);
 
         let child_cancel = agent.cancel_handle();

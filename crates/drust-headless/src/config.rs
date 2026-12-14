@@ -278,6 +278,7 @@ impl HeadlessConfig {
             goal_rounds: self.goal_rounds,
             agent_factory: None,
             team_service: None,
+            interceptors: None,
             schedule_service: None,
             subagent_hooks: None,
             subagent_progress: None,

@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use drust_agent::InterceptorRegistry;
 use drust_kernel::Plugin;
 use drust_llm::{LlmProvider, ProviderRegistry, ProviderSpec};
 use drust_schedule::ScheduleService;
@@ -22,6 +23,7 @@ use serde_json::Value;
 
 use crate::config::{ApprovalMode, RuntimeConfig, RuntimeError, SandboxBackend};
 use crate::goal::{GoalPlugin, GoalRowConfig, GOAL_PLUGIN_ID};
+use crate::interceptor::{InterceptorPlugin, InterceptorService, INTERCEPTOR_PLUGIN_ID};
 use crate::mcp::McpPlugin;
 use crate::plugin::{
     AgentPlugin, ApprovalPlugin, ApprovalService, AskerPlugin, AskerService, AutoTitlePlugin,
@@ -116,7 +118,8 @@ impl FactoryRegistry {
     }
 
     /// 内置工厂表：provider / tools / 团队 / 审批 / 沙箱 / 提问 / 压缩 / 剪枝 /
-    /// 自动标题 / prompt / session / workspace / telemetry / projection / mcp / ptc / schedule / agent。
+    /// 自动标题 / goal / prompt / session / workspace / telemetry / projection / mcp /
+    /// ptc / schedule / interceptors / agent。
     pub fn default_registry() -> Self {
         let mut registry = Self::new();
         registry
@@ -138,6 +141,7 @@ impl FactoryRegistry {
             .register(McpFactory)
             .register(PtcFactory)
             .register(ScheduleFactory)
+            .register(InterceptorFactory)
             .register(AgentFactory);
         registry
     }
@@ -767,6 +771,32 @@ impl RuntimeFactory for ScheduleFactory {
     }
 }
 
+/// interceptors 行目前没有行配置：注册表可由 RuntimeConfig 注入，缺省为空表。
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct InterceptorRowConfig {}
+
+struct InterceptorFactory;
+
+#[async_trait]
+impl RuntimeFactory for InterceptorFactory {
+    fn id(&self) -> &'static str {
+        INTERCEPTOR_PLUGIN_ID
+    }
+
+    async fn build(&self, env: &BuildEnv, config: &Value) -> Result<Box<dyn Plugin>, RuntimeError> {
+        let _: InterceptorRowConfig = row_config(INTERCEPTOR_PLUGIN_ID, config)?;
+        let registry = env
+            .config
+            .interceptors
+            .clone()
+            .unwrap_or_else(|| Arc::new(InterceptorRegistry::new()));
+        Ok(Box::new(InterceptorPlugin::new(InterceptorService::new(
+            registry,
+        ))))
+    }
+}
+
 struct AgentFactory;
 
 #[async_trait]
@@ -1137,6 +1167,10 @@ mod tests {
             serde_json::json!({ "output": "quiet" }),
         );
         assert_row_schema_matches::<AgentRowConfig>(AGENT_PLUGIN_ID, serde_json::json!({}));
+        assert_row_schema_matches::<InterceptorRowConfig>(
+            INTERCEPTOR_PLUGIN_ID,
+            serde_json::json!({}),
+        );
         assert_row_schema_matches::<AskerRowConfig>(ASKER_PLUGIN_ID, serde_json::json!({}));
         assert_row_schema_matches::<CompactionRowConfig>(
             COMPACTION_PLUGIN_ID,

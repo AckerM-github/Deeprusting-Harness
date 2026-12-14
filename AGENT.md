@@ -28,7 +28,7 @@ drust-session       JSONL 读写、事件 schema、fold 投影、fork
 drust-kernel        类型化 DI、插件 bundle 层叠、配置校验
 drust-llm*          provider seam、三种 wire（openai / deepseek / anthropic）与候选注册 crate drust-llm-catalog
 drust-tools*        工具 seam 与内置工具（fs / shell / 计划 / 目标 / web …）
-drust-agent         turn 循环：预算、上下文计划、压缩、审批、veto、起标题、目标
+drust-agent         turn 循环：预算、上下文计划、压缩、审批、veto、拦截链、起标题、目标
 drust-runtime       运行时装配：把预设行装成 provider/tools/approval/sandbox/team/agent/goal/schedule/ptc/… 服务
 drust-presets       bundle 预设（内置 TOML + 两层用户补丁 → 声明式行 + 工具行工厂；不自建 kernel）
 drust-plugin-schema runtime 插件行配置 schema 的集中目录（插件与插件清单共用）
@@ -141,6 +141,14 @@ JSONL——多会话不引入任何新日志格式。
 **B23 事件主路径是全局 `turn-event`**：桌面把每条 turn 事件同时写进提交它的 `Channel` 和全局事件
 （payload `{sessionId, event}`），两条路径共用 `TurnEventEnvelope`，JSON 必须一致。UI 只消费全局事件，
 否则后台会话不可见、同一条事件会被写两次。
+
+**B24 三种扩展机制分清**：`RunHooks` 只观察（流式/进度/用量/遥测，不改行为）；`EventBus` 是广播与
+既有 veto 通道（审批之后、执行之前，否决写 `hook.denied`）；循环内拦截链（`drust_agent::Interceptor`，
+固定点 `pre_step`/`before_request`/`tool_pre`/`tool_post`）是唯一能改循环行为的机制：按依赖稳定排序、
+串行、`Decision::Deny` 短路、错误/panic 显式转拒绝、每轮开头不可变快照。修改/拒绝必须落
+`interceptor.applied`/`interceptor.denied`（只记字段名/决策码/原因摘要，不记值、prompt 或完整敏感
+输出），直通不写事件；`tool_pre` 在写 `tool.call`/checkpoint 之前且先于审批与 veto（B7 顺序不变），
+`tool_post` 只覆盖执行器实际执行过的调用；子代理继承父会话同一份注册表。
 ## 6. 代码规范
 
 **语言**：注释、文档、提交说明用中文；标识符、协议名、crate 名、事件名保持英文（`fold`、`turn`、`tool.call` 不译）。
@@ -179,6 +187,8 @@ JSONL——多会话不引入任何新日志格式。
 **加一个 provider**：新 crate 实现 `LlmProvider` + `ProviderFactory`（kind/元数据/`config_schema`）→ 在 `drust-llm-catalog` 注册候选（新 provider = 新 crate + 候选注册 + 可选预设行，不改 runtime/headless）→ `--provider` 或预设行 kind → `model.selected` 只记 kind/model → 离线 wire 测试（SSE 分片、tool_calls、usage）。
 
 **加一个 runtime 服务/插件**：`drust-runtime/src/factory.rs` 注册 `RuntimeFactory`（行配置 `deny_unknown_fields`）→ 在 `drust-plugin-schema` 登记该行 schema 并让插件 `schema()` 返回它 → 预设文件加 `kind = "runtime"` 行 → 需要服务就在 `Runtime` 上 provide → 降级行为要有测试（删掉非 critical 行仍能跑/明确报缺）。runtime 行缺 schema 会在装配期被 `MissingSchema` 拒绝。
+
+**改循环行为**：实现 `drust_agent::Interceptor` 注册进 `InterceptorRegistry`（`RuntimeConfig::with_interceptors` 或 `runtime-interceptors` 行提供的服务）；不要用 `RunHooks`/`EventBus` 改状态，也不要往循环里加 if 分支。
 
 **加一个 crate**：根 `Cargo.toml` 的 `members` 自动包含 `crates/*`；`Cargo.toml` 用 workspace 依赖；不要引入重复功能。
 
