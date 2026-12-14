@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use drust_kernel::Plugin;
@@ -23,11 +24,11 @@ use crate::mcp::{McpPlugin, McpRuntime, McpService};
 use crate::plugin::{
     AgentPlugin, ApprovalPlugin, ApprovalService, AskerPlugin, AskerService, AutoTitlePlugin,
     AutoTitleService, CompactionPlugin, CompactionService, ProjectionPlugin, PromptPlugin,
-    ProviderPlugin, PrunePlugin, PruneService, SandboxPlugin, SandboxService, SessionPlugin,
-    TeamPlugin, TelemetryPlugin, ToolsPlugin, AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID,
-    AUTO_TITLE_PLUGIN_ID, COMPACTION_PLUGIN_ID, MCP_PLUGIN_ID, PROJECTION_PLUGIN_ID,
-    PROMPT_PLUGIN_ID, PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID, SESSION_PLUGIN_ID,
-    TEAM_PLUGIN_ID, TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID,
+    ProviderPlugin, PrunePlugin, PruneService, PtcPlugin, SandboxPlugin, SandboxService,
+    SessionPlugin, TeamPlugin, TelemetryPlugin, ToolsPlugin, AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID,
+    ASKER_PLUGIN_ID, AUTO_TITLE_PLUGIN_ID, COMPACTION_PLUGIN_ID, MCP_PLUGIN_ID,
+    PROJECTION_PLUGIN_ID, PROMPT_PLUGIN_ID, PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, PTC_PLUGIN_ID,
+    SANDBOX_PLUGIN_ID, SESSION_PLUGIN_ID, TEAM_PLUGIN_ID, TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID,
 };
 use crate::projection::ProjectionService;
 use crate::session::SessionService;
@@ -110,8 +111,8 @@ impl FactoryRegistry {
         self.factories.keys().copied().collect()
     }
 
-    /// 内置工厂表：provider / tools / 审批 / 沙箱 / 提问 / 压缩 / 剪枝 /
-    /// 自动标题 / prompt / session / telemetry / projection / mcp / agent。
+    /// 内置工厂表：provider / tools / 团队 / 审批 / 沙箱 / 提问 / 压缩 / 剪枝 /
+    /// 自动标题 / prompt / session / telemetry / projection / mcp / ptc / agent。
     pub fn default_registry() -> Self {
         let mut registry = Self::new();
         registry
@@ -129,6 +130,7 @@ impl FactoryRegistry {
             .register(TelemetryFactory)
             .register(ProjectionFactory)
             .register(McpFactory)
+            .register(PtcFactory)
             .register(AgentFactory);
         registry
     }
@@ -223,11 +225,26 @@ struct PromptRowConfig {
     plan_mode: Option<bool>,
 }
 
-/// agent 行目前没有行配置：循环参数（模型/预算/计划模式/PTC 等）来自
+/// agent 行目前没有行配置：循环参数（模型/预算/计划模式等）来自
 /// [RuntimeConfig]，这里只做 `deny_unknown_fields` 校验，拼错的字段不会被忽略。
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct AgentRowConfig {}
+
+/// PTC 行的可选配置：是否启用与用哪个 CodeRunner 后端。
+///
+/// 字段全部可选；`enabled` 缺省按宿主开关 [RuntimeConfig::ptc] 判定，`backend`
+/// 缺省回退到 [RuntimeConfig::ptc_backend]，再缺省为 `node`。未知字段被拒绝。
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct PtcRowConfig {
+    /// 行级启用开关；`true` 时即使宿主没开 `--ptc` 也启用。
+    enabled: Option<bool>,
+    /// CodeRunner 后端名，例如 `node`。
+    backend: Option<String>,
+    /// 单段程序的时限（毫秒）；缺省 120 秒。
+    timeout_ms: Option<u64>,
+}
 
 /// provider 行的可选配置：换供应商/模型只改这一行，不必重编译。
 ///
@@ -615,6 +632,54 @@ impl RuntimeFactory for McpFactory {
         // 而 apply 不会覆盖已有的 McpService。
         let empty = McpService(Arc::new(McpRuntime::empty()));
         Ok(Box::new(McpPlugin::build(empty)))
+    }
+}
+
+/// `runtime-ptc` 行未写 `timeout_ms` 时的单段程序时限。
+const DEFAULT_PTC_TIMEOUT: Duration = Duration::from_secs(120);
+
+struct PtcFactory;
+
+#[async_trait]
+impl RuntimeFactory for PtcFactory {
+    fn id(&self) -> &'static str {
+        PTC_PLUGIN_ID
+    }
+
+    async fn build(&self, env: &BuildEnv, config: &Value) -> Result<Box<dyn Plugin>, RuntimeError> {
+        let row: PtcRowConfig = row_config(PTC_PLUGIN_ID, config)?;
+        // 宿主开关（--ptc / RuntimeConfig.ptc）与行级开关任一为真即启用；默认两者皆关。
+        let enabled = env.config.ptc || row.enabled.unwrap_or(false);
+        let backend = trimmed(row.backend.as_deref())
+            .or_else(|| trimmed(env.config.ptc_backend.as_deref()))
+            .unwrap_or_else(|| "node".to_string());
+        let timeout = match row.timeout_ms {
+            Some(0) => {
+                return Err(RuntimeError::Config {
+                    plugin: PTC_PLUGIN_ID.to_string(),
+                    message: "timeout_ms must be greater than 0".to_string(),
+                })
+            }
+            Some(ms) => Duration::from_millis(ms),
+            None => DEFAULT_PTC_TIMEOUT,
+        };
+        // 关闭时连后端注册表都不构造：不探测 node、不调用任何 runner 工厂。
+        let runner = if enabled {
+            let registry = env.config.ptc_runners.clone().unwrap_or_default();
+            let runner = registry
+                .build(&backend)
+                .ok_or_else(|| RuntimeError::Config {
+                    plugin: PTC_PLUGIN_ID.to_string(),
+                    message: format!(
+                        "unknown code runner backend {backend:?}; known backends: {}",
+                        registry.kinds().join(", ")
+                    ),
+                })?;
+            Some(runner)
+        } else {
+            None
+        };
+        Ok(Box::new(PtcPlugin::new(runner, timeout)))
     }
 }
 

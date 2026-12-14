@@ -85,7 +85,13 @@ fn standard_tool_rows_build_the_whole_builtin_tool_set() {
             .iter()
             .map(|row| row.id.as_str())
             .collect::<Vec<_>>(),
-        ["tool-fs", "tool-agent", "tool-shell", "tool-web"]
+        [
+            "tool-fs",
+            "tool-agent",
+            "tool-shell",
+            "tool-web",
+            "tool-run-code"
+        ]
     );
 }
 
@@ -405,12 +411,12 @@ enabled = "yes"
 // 工厂表暴露全部内置工具工厂；build_tool_plugin 对未知名字返回 None。
 fn factory_registry_exposes_the_builtin_factories() {
     let registry = factory_registry();
-    for name in ["agent", "fs", "shell", "web_fetch", "noop"] {
+    for name in ["agent", "fs", "run_code", "shell", "web_fetch", "noop"] {
         assert!(registry.contains(name), "missing factory {name}");
     }
     assert_eq!(
         tool_factory_names(),
-        ["agent", "fs", "noop", "shell", "web_fetch"]
+        ["agent", "fs", "noop", "run_code", "shell", "web_fetch"]
     );
     assert!(build_tool_plugin("nope", &json!({}))
         .expect("unknown is not an error")
@@ -439,6 +445,7 @@ fn builtin_presets_are_parseable_bundles() {
             "tool-agent",
             "tool-shell",
             "tool-web",
+            "tool-run-code",
             "runtime-provider",
             "runtime-tools",
             "runtime-approval",
@@ -451,16 +458,17 @@ fn builtin_presets_are_parseable_bundles() {
             "runtime-prompt",
             "runtime-session",
             "runtime-telemetry",
+            "runtime-ptc",
             "runtime-agent",
             "runtime-projection",
             "runtime-mcp",
         ]
     );
     // 工具行在前、运行时行在后；kind 区分它们由哪个装配器处理。
-    assert!(standard.plugins[..4]
+    assert!(standard.plugins[..5]
         .iter()
         .all(|entry| entry.kind == PluginKind::Tool));
-    assert!(standard.plugins[4..]
+    assert!(standard.plugins[5..]
         .iter()
         .all(|entry| entry.kind == PluginKind::Runtime));
     let minimal = drust_kernel::Bundle::parse(include_str!("../../../presets/minimal.toml"))
@@ -473,6 +481,52 @@ fn builtin_presets_are_parseable_bundles() {
             .collect::<Vec<_>>(),
         ["tool-fs"]
     );
+}
+
+#[test]
+// run_code 工具行默认关闭，默认工具表不变；显式启用后注册同一个 RunCodeTool
+// 定义（规格与逐次审批声明都来自 drust-ptc）。
+fn run_code_tool_row_is_off_by_default_and_can_be_enabled() {
+    let preset = load(None, "standard").expect("standard loads");
+    assert!(preset
+        .tool_rows()
+        .iter()
+        .any(|row| row.id == "tool-run-code"));
+    assert!(
+        !names(&tool_registry(None, "standard")).contains(&"run_code".to_string()),
+        "the default tool list must not gain run_code"
+    );
+
+    let plugin = build_tool_plugin("run_code", &json!({}))
+        .expect("empty config is accepted")
+        .expect("run_code factory is registered");
+    assert_eq!(plugin.id(), "tool-run-code");
+    let schema = plugin.schema().expect("run_code row exposes a schema");
+    assert_eq!(schema["additionalProperties"], json!(false));
+    assert!(schema["properties"]["enabled"].is_object());
+
+    let dir = TempDir::new().expect("temp dir");
+    write_file(
+        dir.path(),
+        "plugins.toml",
+        r#"
+[[plugins]]
+id = "tool-run-code"
+plugin = "run_code"
+
+[plugins.config]
+enabled = true
+"#,
+    );
+    let tools = tool_registry(Some(dir.path()), "standard");
+    assert!(names(&tools).contains(&"run_code".to_string()));
+    assert!(tools.requires_approval("run_code", &json!({"code": "return 1;"})));
+    let spec = tools
+        .specs()
+        .into_iter()
+        .find(|spec| spec.name == "run_code")
+        .expect("run_code has a spec");
+    assert_eq!(spec.schema["required"], json!(["code"]));
 }
 
 #[test]
@@ -605,8 +659,8 @@ fn layers_return_the_raw_source_layers_in_order() {
 
     let layers = layers(Some(dir.path()), "standard").expect("layers load");
     assert_eq!(layers.len(), 3);
-    // 内置 standard 层现在同时带工具行（4 条）和运行时行（15 条）。
-    assert_eq!(layers[0].plugins.len(), 19);
+    // 内置 standard 层现在同时带工具行（5 条）和运行时行（16 条）。
+    assert_eq!(layers[0].plugins.len(), 21);
     let tool_ids: Vec<&str> = layers[0]
         .plugins
         .iter()
@@ -615,7 +669,13 @@ fn layers_return_the_raw_source_layers_in_order() {
         .collect();
     assert_eq!(
         tool_ids,
-        ["tool-fs", "tool-agent", "tool-shell", "tool-web"]
+        [
+            "tool-fs",
+            "tool-agent",
+            "tool-shell",
+            "tool-web",
+            "tool-run-code"
+        ]
     );
     let runtime_ids: Vec<&str> = layers[0]
         .plugins
@@ -638,6 +698,7 @@ fn layers_return_the_raw_source_layers_in_order() {
             "runtime-prompt",
             "runtime-session",
             "runtime-telemetry",
+            "runtime-ptc",
             "runtime-agent",
             "runtime-projection",
             "runtime-mcp",
@@ -673,7 +734,13 @@ approval = "deny"
             .iter()
             .map(|row| row.id.as_str())
             .collect::<Vec<_>>(),
-        ["tool-fs", "tool-agent", "tool-shell", "tool-web"]
+        [
+            "tool-fs",
+            "tool-agent",
+            "tool-shell",
+            "tool-web",
+            "tool-run-code"
+        ]
     );
 
     // 原始层仍把它暴露给运行时装配器。

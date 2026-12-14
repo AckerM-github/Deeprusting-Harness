@@ -120,21 +120,7 @@ impl PtcExecutor {
 
     /// 该执行器对应的工具规格；模型只应看到这一个工具。
     pub fn tool_spec(&self) -> ToolSpecView {
-        ToolSpecView {
-            name: RUN_CODE.to_string(),
-            description: RUN_CODE_DESCRIPTION.to_string(),
-            schema: json!({
-                "type": "object",
-                "properties": {
-                    "code": {
-                        "type": "string",
-                        "description": "要执行的 JavaScript 程序（async 函数体）。"
-                    }
-                },
-                "required": ["code"],
-                "additionalProperties": false
-            }),
-        }
+        run_code_spec()
     }
 
     /// 名为 `name` 的调用是否需要人工审批：`run_code` 永远为 `true`。
@@ -156,10 +142,7 @@ impl PtcExecutor {
     /// 会返回参数错误（说明装配层忘了 `with_executor`）。
     pub fn registry(&self) -> Registry {
         let mut registry = Registry::new();
-        let stub = RunCodeStub {
-            spec: self.tool_spec(),
-        };
-        let _ = registry.register(Arc::new(stub));
+        let _ = registry.register(Arc::new(RunCodeTool::new()));
         registry
     }
 
@@ -227,14 +210,33 @@ impl PtcExecutor {
     }
 }
 
-/// 工具表里的 `run_code` 占位：只提供规格与审批口径。
-#[derive(Debug)]
-struct RunCodeStub {
+/// 模型可见的 `run_code` 工具条目：只提供规格与审批口径。
+///
+/// 真正执行由 [`PtcExecutor`]（一个 `ToolExecutor`）完成；这个条目让 turn 循环
+/// 能把 `run_code` 展示给模型并强制它逐次审批。若被直接调用（装配层没让 PTC
+/// 执行器接管执行），它会返回参数错误而不是静默执行。
+#[derive(Debug, Clone)]
+pub struct RunCodeTool {
     spec: ToolSpecView,
 }
 
+impl RunCodeTool {
+    /// 构造 `run_code` 工具条目。
+    pub fn new() -> Self {
+        Self {
+            spec: run_code_spec(),
+        }
+    }
+}
+
+impl Default for RunCodeTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[async_trait]
-impl Tool for RunCodeStub {
+impl Tool for RunCodeTool {
     fn name(&self) -> &str {
         &self.spec.name
     }
@@ -255,6 +257,25 @@ impl Tool for RunCodeStub {
         Err(drust_tools::ToolError::InvalidArgs(
             "run_code is executed by the PTC executor, not as a tool".to_string(),
         ))
+    }
+}
+
+// run_code 的规格是固定契约；执行器与工具行都从这里取，避免两处漂移。
+fn run_code_spec() -> ToolSpecView {
+    ToolSpecView {
+        name: RUN_CODE.to_string(),
+        description: RUN_CODE_DESCRIPTION.to_string(),
+        schema: json!({
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "description": "要执行的 JavaScript 程序（async 函数体）。"
+                }
+            },
+            "required": ["code"],
+            "additionalProperties": false
+        }),
     }
 }
 

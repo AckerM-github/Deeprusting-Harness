@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use drust_kernel::{Ctx, KernelError, Plugin, Registry as FactoryRegistry, Result as KernelResult};
+use drust_ptc::RunCodeTool;
 use drust_tools::{Result as ToolResult, Tool, ToolContext, ToolOutcome};
 use drust_tools_builtin::{
     AskUserQuestion, EditFile, ExitPlanMode, Goal, Jobs, ListDir, Memory, PersistentShell, Present,
@@ -25,6 +26,8 @@ const SHELL_PLUGIN_ID: &str = "tool-shell";
 const AGENT_PLUGIN_ID: &str = "tool-agent";
 /// web 工具组的插件 id。
 const WEB_PLUGIN_ID: &str = "tool-web";
+/// PTC `run_code` 工具行的插件 id。
+const RUN_CODE_PLUGIN_ID: &str = "tool-run-code";
 /// `noop` 工厂构造出的插件 id。
 const NOOP_PLUGIN_ID: &str = "tool-noop";
 
@@ -309,6 +312,68 @@ impl Plugin for WebTools {
     }
 }
 
+/// PTC 工具行（`tool-run-code`）：只在启用时把 [`RunCodeTool`] 注册进共享工具表。
+///
+/// 默认配置 `enabled = false`：默认工具表里没有 `run_code`，工具数与名称不变；
+/// 真正执行由 `runtime-ptc` 行装配的 `PtcExecutor` 完成，PTC 模式下模型可见表也由
+/// `PtcService` 用同一份 [`RunCodeTool`] 定义提供。本行主要用于让插件页/schema 能
+/// 发现 `run_code` 工具声明，以及允许显式启用该工具条目。
+///
+/// 配置（bundle 行的 `[plugins.config]` 表）：
+///
+/// - `enabled`（布尔，默认 `false`）：设为 `true` 时注册 `run_code` 工具条目。
+pub struct RunCodeTools {
+    enabled: bool,
+}
+
+impl RunCodeTools {
+    /// 默认关闭：不注册 `run_code` 工具。
+    pub fn new() -> Self {
+        Self { enabled: false }
+    }
+}
+
+impl Default for RunCodeTools {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Plugin for RunCodeTools {
+    fn id(&self) -> &'static str {
+        RUN_CODE_PLUGIN_ID
+    }
+
+    fn requires(&self) -> &'static [&'static str] {
+        &[HOST_PLUGIN_ID]
+    }
+
+    fn schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "properties": {
+                "enabled": {
+                    "type": "boolean",
+                    "description": "Register the run_code tool entry. Off by default so the tool list is unchanged."
+                }
+            },
+            "additionalProperties": false
+        }))
+    }
+
+    fn apply(&self, ctx: &Ctx, _config: &Value) -> KernelResult<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let host = ctx.require::<ToolHost>()?;
+        register(
+            &host,
+            RUN_CODE_PLUGIN_ID,
+            vec![Arc::new(RunCodeTool::new()) as Arc<dyn Tool>],
+        )
+    }
+}
+
 /// 什么都不注册的插件。
 ///
 /// 测试用它验证排序、打补丁与 id 校验，避免拉进真实工具。
@@ -340,13 +405,14 @@ pub(crate) fn factory_registry() -> FactoryRegistry {
     registry.register("shell", Arc::new(shell_factory));
     registry.register("agent", Arc::new(agent_factory));
     registry.register("web_fetch", Arc::new(web_fetch_factory));
+    registry.register("run_code", Arc::new(run_code_factory));
     registry.register("noop", Arc::new(noop_factory));
     registry
 }
 
 /// 本 crate 提供的内置工具行工厂名，已排序。
 pub fn tool_factory_names() -> Vec<&'static str> {
-    vec!["agent", "fs", "noop", "shell", "web_fetch"]
+    vec!["agent", "fs", "noop", "run_code", "shell", "web_fetch"]
 }
 
 /// 按工厂名构建一个工具行插件；未知工厂返回 `Ok(None)`，配置错误返回
@@ -367,6 +433,7 @@ pub fn build_tool_plugin(
         "shell" => shell_factory(config),
         "agent" => agent_factory(config),
         "web_fetch" => web_fetch_factory(config),
+        "run_code" => run_code_factory(config),
         "noop" => noop_factory(config),
         _ => return Ok(None),
     }?;
@@ -399,6 +466,12 @@ fn agent_factory(config: &Value) -> KernelResult<Box<dyn Plugin>> {
 fn web_fetch_factory(config: &Value) -> KernelResult<Box<dyn Plugin>> {
     Ok(Box::new(WebTools {
         enabled: web_config(config)?,
+    }))
+}
+
+fn run_code_factory(config: &Value) -> KernelResult<Box<dyn Plugin>> {
+    Ok(Box::new(RunCodeTools {
+        enabled: run_code_config(config)?,
     }))
 }
 
@@ -561,8 +634,20 @@ fn web_config(config: &Value) -> KernelResult<bool> {
     enabled_config(config, WEB_PLUGIN_ID)
 }
 
+fn run_code_config(config: &Value) -> KernelResult<bool> {
+    enabled_config_default(config, RUN_CODE_PLUGIN_ID, false)
+}
+
 fn enabled_config(config: &Value, plugin: &'static str) -> KernelResult<bool> {
-    let mut enabled = true;
+    enabled_config_default(config, plugin, true)
+}
+
+fn enabled_config_default(
+    config: &Value,
+    plugin: &'static str,
+    default: bool,
+) -> KernelResult<bool> {
+    let mut enabled = default;
     let Some(fields) = config_fields(config, plugin)? else {
         return Ok(enabled);
     };

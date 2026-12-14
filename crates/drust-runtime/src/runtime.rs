@@ -19,8 +19,9 @@ use crate::factory::{provider_from_row, BuildEnv, FactoryRegistry};
 use crate::mcp::McpService;
 use crate::plugin::{
     AgentService, ApprovalService, AskerService, AutoTitleService, CompactionService, LlmService,
-    PromptService, PruneService, SandboxService, ToolsService, AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID,
-    PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID, TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID,
+    PromptService, PruneService, PtcService, SandboxService, ToolsService, AGENT_PLUGIN_ID,
+    APPROVAL_PLUGIN_ID, PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID,
+    TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID,
 };
 use crate::projection::ProjectionService;
 use crate::session::{FsSessionStore, SessionService};
@@ -63,6 +64,8 @@ pub struct Runtime {
     pub mcp: Option<McpService>,
     /// 团队服务：runtime-team 行成功启用时存在；删行/关闭委派时为 None。
     pub team: Option<TeamService>,
+    /// PTC 服务：删掉 runtime-ptc 行后为 None；行存在但关闭时 executor 为 None。
+    pub ptc: Option<PtcService>,
     /// 本次装配打开的会话写入器；由调用方通过 take_session_writer 取走。
     writer: Option<SessionWriter>,
     /// 装配后的内核：插件装载报告与配置 schema 都留在这里，供桌面插件页读取。
@@ -95,6 +98,7 @@ impl fmt::Debug for Runtime {
             .field("projection", &self.projection)
             .field("mcp", &self.mcp.is_some())
             .field("team", &self.team.is_some())
+            .field("ptc", &self.ptc.as_ref().map(PtcService::enabled))
             .field("agent", &"<runtime-agent>")
             .field("writer", &self.writer.is_some())
             .field("kernel", &self.kernel)
@@ -169,6 +173,7 @@ impl Runtime {
         let telemetry = kernel.get::<TelemetryService>();
         let mcp = kernel.get::<McpService>();
         let team = kernel.get::<TeamService>();
+        let ptc = kernel.get::<PtcService>();
         let agent = kernel
             .get::<AgentService>()
             .ok_or(RuntimeError::MissingService {
@@ -214,6 +219,7 @@ impl Runtime {
             projection: (*projection).clone(),
             mcp: mcp.map(|service| (*service).clone()),
             team: team.map(|service| (*service).clone()),
+            ptc: ptc.map(|service| (*service).clone()),
             writer,
             kernel,
         })

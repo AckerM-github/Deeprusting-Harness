@@ -109,11 +109,15 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<String> {
     }
 }
 
-// 只从请求头里取 Content-Length；取不到时按 0 处理，请求没有 body 也能继续。
+// 只从请求头里取 Content-Length（header 名大小写不敏感）；取不到时按 0 处理，
+// 请求没有 body 也能继续。
 fn content_length(head: &str) -> Option<usize> {
-    head.lines()
-        .find_map(|line| line.strip_prefix("Content-Length: "))
-        .and_then(|value| value.trim().parse().ok())
+    head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse().ok())
+            .flatten()
+    })
 }
 
 // 测试用配置：指向本地假 server、关闭 workspace diff、不装沙箱，其余取默认值。
@@ -613,6 +617,34 @@ async fn ptc_mode_offers_only_run_code_to_the_model() {
         .map(|tool| tool["function"]["name"].as_str().expect("tool name"))
         .collect();
     assert_eq!(names, vec!["run_code"], "ptc hides every other tool");
+}
+
+// 默认不请求 PTC：模型看到普通工具表，run_code 不出现；headless 只做配置转发，
+// 由 runtime-ptc 行决定是否装配执行器。
+#[tokio::test]
+async fn ptc_is_off_unless_the_host_requests_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = FakeServer::start(HELLO_BODY).await;
+    let config = config(dir.path(), &server.base_url);
+
+    let outcome = run_turn(&config, "say hello", None).await.expect("turn");
+    assert_eq!(outcome.text, "hello world");
+
+    let bodies = server.request_bodies().await;
+    assert_eq!(bodies.len(), 1, "one model call");
+    let json = bodies[0].split("\r\n\r\n").nth(1).expect("request body");
+    let body: serde_json::Value = serde_json::from_str(json).expect("json body");
+    let names: Vec<&str> = body["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().expect("tool name"))
+        .collect();
+    assert!(!names.contains(&"run_code"), "ptc stays off: {names:?}");
+    assert!(
+        names.contains(&"read_file"),
+        "normal tools remain: {names:?}"
+    );
 }
 
 /// 一次请求 `write_file` 的流式回复（OpenAI 兼容），用来被策略钩子否决。

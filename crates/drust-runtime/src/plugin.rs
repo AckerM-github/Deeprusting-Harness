@@ -1,11 +1,12 @@
-//! 能力插件：provider / tools / 审批 / 沙箱 / 提问 / 压缩 / 剪枝 / 自动标题 /
-//! prompt / session / telemetry / projection / agent。
+//! 能力插件：provider / tools / PTC / 团队 / 审批 / 沙箱 / 提问 / 压缩 / 剪枝 /
+//! 自动标题 / prompt / session / telemetry / projection / agent。
 //!
 //! 每个插件在构造时完成自己的准备工作（可能失败），在 `Plugin::apply` 里只
 //! 做一件事：把准备好的结果放进 kernel 服务表。这样 `apply` 永远不会失败，
 //! 错误都带着上下文在装配阶段返回。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use drust_agent::{
     Agent, AgentFactory, AgentSpec, ApprovalPolicy, BudgetLimits, CompactionPolicy, EventBus,
@@ -15,10 +16,11 @@ use drust_core::SessionId;
 use drust_kernel::{Ctx, Plugin};
 use drust_llm::{LlmProvider, ProviderRegistry, ProviderSpec};
 use drust_presets::{ToolHost, HOST_PLUGIN_ID};
+use drust_ptc::{CodeRunner, PtcExecutor, RunCodeTool};
 use drust_sandbox::{Sandbox, SandboxMode};
 use drust_team::{ParentInfo, SubagentHost, TeamService};
 use drust_tools::Registry;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::config::SandboxBackend;
 use crate::config::{RuntimeConfig, RuntimeError};
@@ -58,6 +60,8 @@ pub const TELEMETRY_PLUGIN_ID: &str = "runtime-telemetry";
 pub const PROJECTION_PLUGIN_ID: &str = "runtime-projection";
 /// MCP host 插件的 id。
 pub const MCP_PLUGIN_ID: &str = "runtime-mcp";
+/// PTC 执行器插件的 id。
+pub const PTC_PLUGIN_ID: &str = "runtime-ptc";
 
 /// 类型化服务：当前 provider。
 #[derive(Clone)]
@@ -91,6 +95,26 @@ impl ToolsService {
     /// 取当前工具表的快照。
     pub fn registry(&self) -> Registry {
         self.0.registry().clone()
+    }
+}
+
+/// 类型化服务：PTC 执行器与模型可见的 `run_code` 工具表。
+///
+/// `runtime-ptc` 行存在但关闭时 `executor` 为 `None`、`tools` 为空表；这表示
+/// 「显式关闭」而不是缺失该行。行被删除时整个服务不存在，两者都让 agent 走
+/// 普通工具执行。
+#[derive(Clone)]
+pub struct PtcService {
+    /// 已装配的执行器；`None` 表示关闭。
+    pub executor: Option<Arc<PtcExecutor>>,
+    /// 只含 `run_code` 的工具表；关闭时为空表。
+    pub tools: Registry,
+}
+
+impl PtcService {
+    /// 是否启用（是否持有执行器）。
+    pub fn enabled(&self) -> bool {
+        self.executor.is_some()
     }
 }
 
@@ -379,6 +403,96 @@ impl std::fmt::Display for ApplySource {
 
 impl std::error::Error for ApplySource {}
 
+/// PTC 插件：按 `runtime-ptc` 行的配置装配 [`PtcExecutor`] 与模型可见的
+/// `run_code` 工具表，作为 [`PtcService`] 提供给 `runtime-agent`。
+///
+/// 行关闭（默认）时只提供 `executor = None` 的服务：不构造 CodeRunner、不探测
+/// 本机 node、不注册任何额外工具。行缺失时整个服务不存在，`runtime-agent` 的
+/// 可选依赖会把它记进构建报告并照常走普通工具执行（见 [`AgentPlugin`]）。
+///
+/// 执行器在装配期对共享工具表取快照（含 MCP 与团队工具）；程序里的工具调用经
+/// 该快照执行，仍受外层审批与沙箱约束。
+pub struct PtcPlugin {
+    /// 启用时选好的 CodeRunner；`None` 表示行关闭。
+    runner: Option<Arc<dyn CodeRunner>>,
+    /// 单段 `run_code` 程序的时限。
+    timeout: Duration,
+}
+
+impl PtcPlugin {
+    /// 用工厂阶段选好的后端与时限创建插件；`runner = None` 表示关闭。
+    pub fn new(runner: Option<Arc<dyn CodeRunner>>, timeout: Duration) -> Self {
+        Self { runner, timeout }
+    }
+}
+
+impl Plugin for PtcPlugin {
+    fn id(&self) -> &'static str {
+        PTC_PLUGIN_ID
+    }
+
+    fn requires(&self) -> &'static [&'static str] {
+        &[TOOLS_PLUGIN_ID]
+    }
+
+    fn optional_requires(&self) -> &'static [&'static str] {
+        // 团队工具由 runtime-team 在收口工具表之后注册；先于它应用会漏掉这些工具。
+        &[TEAM_PLUGIN_ID]
+    }
+
+    fn provides(&self) -> &'static [&'static str] {
+        &["PtcService"]
+    }
+
+    fn schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "properties": {
+                "enabled": {
+                    "type": "boolean",
+                    "description": "Enable PTC even when the host did not request it with --ptc."
+                },
+                "backend": {
+                    "type": "string",
+                    "description": "CodeRunner backend name, for example node."
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Time limit for one run_code program in milliseconds."
+                }
+            },
+            "additionalProperties": false
+        }))
+    }
+
+    fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
+        let Some(runner) = self.runner.clone() else {
+            // 显式关闭：提供空服务而不是不提供，agent 用 executor None 判定关闭。
+            ctx.provide(PtcService {
+                executor: None,
+                tools: Registry::new(),
+            });
+            return Ok(());
+        };
+        // 程序里的工具调用经共享工具表快照执行，因此放行集是装配期的全部工具。
+        let tools = ctx.require::<ToolsService>()?.registry();
+        let executor =
+            Arc::new(PtcExecutor::new(runner, tools, self.timeout).allow_all_registered());
+        // 模型只看到 run_code；它的规格与审批声明复用 drust-ptc 的工具定义，与
+        // `tool-run-code` 工具行是同一份，避免两处漂移。
+        let mut visible = Registry::new();
+        visible
+            .register(Arc::new(RunCodeTool::new()))
+            .map_err(|source| apply_error(PTC_PLUGIN_ID, source))?;
+        ctx.provide(PtcService {
+            executor: Some(executor),
+            tools: visible,
+        });
+        Ok(())
+    }
+}
+
 /// 审批插件：把声明式审批档位放进服务表。
 pub struct ApprovalPlugin {
     service: ApprovalService,
@@ -565,14 +679,14 @@ impl Plugin for PromptPlugin {
 
 /// agent 插件：按运行时配置与已装配的服务构造 [AgentLoop] 并注册为服务。
 ///
-/// 构造参数（模型、预算、计划模式、PTC、事件总线与调用方观察者）在工厂阶段
-/// 从 [RuntimeConfig] 取好；provider、工具、策略、提示词与遥测在 apply 阶段经
-/// kernel 服务表注入，所以依赖顺序由 `requires` / `optional_requires` 保证。
+/// 构造参数（模型、预算、计划模式、事件总线与调用方观察者）在工厂阶段从
+/// [RuntimeConfig] 取好；provider、工具、审批/沙箱服务、提示词、遥测与 PTC 在
+/// apply 阶段经 kernel 服务表注入，所以依赖顺序由 `requires` / `optional_requires`
+/// 保证。
 pub struct AgentPlugin {
     model: String,
     limits: BudgetLimits,
     plan_mode: bool,
-    ptc: bool,
     factory: Arc<dyn AgentFactory>,
     event_bus: Option<Arc<EventBus>>,
     observer: Option<Arc<dyn RunHooks>>,
@@ -585,7 +699,6 @@ impl AgentPlugin {
             model: config.model.clone(),
             limits: config.limits,
             plan_mode: config.plan_mode,
-            ptc: config.ptc,
             factory: config.agent_factory(),
             event_bus: config.event_bus.clone(),
             observer: config.observer.clone(),
@@ -616,21 +729,17 @@ impl AgentPlugin {
             .get::<TelemetryService>()
             .map(|service| service.hooks())
             .or_else(|| self.observer.clone());
-        // PTC 模式下模型只看到 run_code：工具表换成只含它的注册表，执行器换成
-        // PTC，程序里的每次工具调用再由宿主按原注册表执行（仍受审批与沙箱约束）。
-        let (tools, executor) = if self.ptc {
-            let executor = Arc::new(
-                drust_ptc::PtcExecutor::new(
-                    Arc::new(drust_ptc::NodeRunner::new()),
-                    tools,
-                    std::time::Duration::from_secs(120),
-                )
-                .allow_all_registered(),
-            );
-            let registry = executor.registry();
-            (registry, Some(executor as Arc<dyn ToolExecutor>))
-        } else {
-            (tools, None)
+        // PTC 由 runtime-ptc 行装配：服务启用时模型只看到它提供的 run_code 工具表，
+        // 执行器换成 PtcExecutor；行缺失或关闭时一律走普通工具执行。
+        let (tools, executor) = match ctx.get::<PtcService>() {
+            Some(service) if service.enabled() => {
+                let executor = service
+                    .executor
+                    .clone()
+                    .map(|executor| executor as Arc<dyn ToolExecutor>);
+                (service.tools.clone(), executor)
+            }
+            _ => (tools, None),
         };
         let mut spec = AgentSpec::new(provider, self.model.clone(), tools);
         spec.system = prompt.system;
@@ -673,6 +782,7 @@ impl Plugin for AgentPlugin {
             COMPACTION_PLUGIN_ID,
             AUTO_TITLE_PLUGIN_ID,
             TEAM_PLUGIN_ID,
+            PTC_PLUGIN_ID,
         ]
     }
 

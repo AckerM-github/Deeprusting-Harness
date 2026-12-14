@@ -90,8 +90,11 @@ pub struct HeadlessConfig {
     /// 每一轮前后是否对工作区做一次 git 快照，并把改动写成
     /// `workspace.changed` 事件（非 git 目录自动跳过）。
     pub workspace_diff: bool,
-    /// 是否把工具执行换成 PTC：模型只能调 `run_code`，程序里的工具调用再经
-    /// 宿主注册表执行。默认关闭，因为需要本机有 node。
+    /// 宿主是否请求 PTC：最终由 runtime-ptc 行装配，模型只能调 `run_code`，程序里
+    /// 的工具调用再经宿主注册表执行。默认关闭，因为需要本机有 node。
+    ///
+    /// 这是宿主开关，不是能力实现：真正构造执行器与选择 CodeRunner 后端的是
+    /// runtime 的 `runtime-ptc` 行；本字段为真时覆盖该行的 `enabled = false`。
     pub ptc: bool,
     /// 每次工具调用使用的 OS 级隔离。
     ///
@@ -287,6 +290,8 @@ impl HeadlessConfig {
             plan_mode: self.plan_mode,
             limits: self.limits,
             ptc: self.ptc,
+            ptc_backend: None,
+            ptc_runners: None,
             agent_factory: None,
             team_service: None,
             subagent_hooks: None,

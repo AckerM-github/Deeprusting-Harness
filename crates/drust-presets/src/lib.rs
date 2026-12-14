@@ -39,14 +39,17 @@ pub use preset::{
     PresetOptions,
 };
 /// 本 crate 内置的工具插件组与工具行工厂入口。
-pub use tools::{build_tool_plugin, tool_factory_names, FsTools, NoopPlugin, ShellTools, WebTools};
+pub use tools::{
+    build_tool_plugin, tool_factory_names, FsTools, NoopPlugin, RunCodeTools, ShellTools, WebTools,
+};
 
 /// 本 crate 随附预设所用的插件工厂注册表。
 ///
 /// `fs` 构造 [FsTools]，`shell` 构造 [ShellTools]，`web_fetch` 构造 [WebTools]，
-/// `agent` 构造 [crate::tools::AgentTools]，`noop` 构造 id 为 `tool-noop`、不注册
-/// 任何工具的 [NoopPlugin]。工厂会拒绝解析不了的配置；失败带上插件 id，
-/// 表现为 [PresetError::Kernel]（用户层则表现为带文件路径的 [PresetError::Toml]）。
+/// `agent` 构造 [crate::tools::AgentTools]，`run_code` 构造默认不注册工具的
+/// [RunCodeTools]，`noop` 构造 id 为 `tool-noop`、不注册任何工具的 [NoopPlugin]。
+/// 工厂会拒绝解析不了的配置；失败带上插件 id，表现为 [PresetError::Kernel]
+/// （用户层则表现为带文件路径的 [PresetError::Toml]）。
 pub fn factory_registry() -> drust_kernel::Registry {
     tools::factory_registry()
 }

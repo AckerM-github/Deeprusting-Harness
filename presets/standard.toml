@@ -51,6 +51,18 @@ id = "tool-web"
 plugin = "web_fetch"
 critical = false
 
+# PTC's run_code tool row: off by default (enabled = false) so the default tool
+# list is unchanged. Enabling PTC (runtime-ptc row or --ptc) exposes run_code
+# through PtcService's model-visible table, which reuses drust-ptc's RunCodeTool
+# definition; this row only contributes the same tool entry when explicitly on.
+[[plugins]]
+id = "tool-run-code"
+plugin = "run_code"
+critical = false
+
+[plugins.config]
+enabled = false
+
 # Runtime capability rows. Declaration order is the build order; dependencies
 # are declared by the plugins themselves (tools requires provider, policy
 # requires tools). Telemetry is non-critical on purpose: a host that removes
@@ -135,6 +147,21 @@ id = "runtime-telemetry"
 plugin = "runtime-telemetry"
 kind = "runtime"
 critical = false
+
+# PTC: the runtime-ptc row owns the PtcExecutor and the model-visible run_code
+# tool table. It is deliberately off by default (B19): the row keeps enabled =
+# false, and the host must request PTC with --ptc (RuntimeConfig.ptc) or patch
+# this row. With the row off no code runner is built and node is not probed.
+# The run_code tool definition itself comes from drust-ptc and is shared with
+# the tool-run-code tool row above.
+[[plugins]]
+id = "runtime-ptc"
+plugin = "runtime-ptc"
+kind = "runtime"
+critical = false
+
+[plugins.config]
+enabled = false
 
 [[plugins]]
 id = "runtime-agent"

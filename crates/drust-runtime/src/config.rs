@@ -120,8 +120,18 @@ pub struct RuntimeConfig {
     pub plan_mode: bool,
     /// 单轮预算上限；由 runtime-agent 插件装配进循环。
     pub limits: BudgetLimits,
-    /// 是否把工具表换成 PTC 的 `run_code`：默认关闭（B19）。
+    /// 宿主是否请求 PTC：默认关闭（B19），由 `runtime-ptc` 行装配执行器与
+    /// `run_code` 工具表；为真时即使行配置 `enabled = false` 也会启用。
     pub ptc: bool,
+    /// PTC 的 CodeRunner 后端名；`None` 时由 `runtime-ptc` 行决定（默认 `node`）。
+    ///
+    /// 行里的 `backend` 优先于这里的值；两者都没写时用内置的 `node`。
+    pub ptc_backend: Option<String>,
+    /// PTC 的 CodeRunner 后端注册表；`None` 时用只含 `node` 的内置注册表。
+    ///
+    /// 只在 `runtime-ptc` 启用时才被查询；关闭时不会构造任何 runner 或探测 node。
+    /// 嵌入方/测试可注入注册表来替换或新增后端。
+    pub ptc_runners: Option<drust_ptc::CodeRunnerRegistry>,
     /// 可替换的 agent 实现工厂；`None` 时用生产默认实现 [AgentLoopFactory]。
     ///
     /// 替换发生在装配期（编译期选定的实现），不做运行中热换；子代理与主循环
@@ -192,6 +202,8 @@ impl RuntimeConfig {
             plan_mode: false,
             limits: BudgetLimits::default(),
             ptc: false,
+            ptc_backend: None,
+            ptc_runners: None,
             agent_factory: None,
             team_service: None,
             subagent_hooks: None,
@@ -299,6 +311,14 @@ impl fmt::Debug for RuntimeConfig {
             .field("plan_mode", &self.plan_mode)
             .field("limits", &self.limits)
             .field("ptc", &self.ptc)
+            .field("ptc_backend", &self.ptc_backend)
+            .field(
+                "ptc_runners",
+                &self
+                    .ptc_runners
+                    .as_ref()
+                    .map(drust_ptc::CodeRunnerRegistry::kinds),
+            )
             .field("agent_factory", &self.agent_factory.is_some())
             .field("team_service", &self.team_service.is_some())
             .field("subagent_hooks", &self.subagent_hooks.is_some())
