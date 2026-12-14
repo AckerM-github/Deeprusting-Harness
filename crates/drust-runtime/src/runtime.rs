@@ -10,6 +10,7 @@ use drust_agent::{
 use drust_kernel::{valid_plugin_id, Bundle, BundleEntry, Kernel, Mounted, Plugin, PluginKind};
 use drust_llm::{LlmProvider, ProviderRegistry, ProviderSpec};
 use drust_sandbox::Sandbox;
+use drust_schedule::ScheduleService;
 use drust_session::{EventIds, EventKind, McpServerData, SessionWriter};
 use drust_team::TeamService;
 use drust_tools::Registry;
@@ -73,6 +74,8 @@ pub struct Runtime {
     pub workspace: Option<WorkspaceService>,
     /// 目标驱动服务；runtime-goal 行被删除时为 None（不自动续跑）。
     pub goal: Option<GoalService>,
+    /// 调度服务：runtime-schedule 行提供时存在；删行后为 None（宿主据此不提供调度能力）。
+    pub schedule: Option<ScheduleService>,
     /// 本次装配打开的会话写入器；由调用方通过 take_session_writer 取走。
     writer: Option<SessionWriter>,
     /// 装配后的内核：插件装载报告与配置 schema 都留在这里，供桌面插件页读取。
@@ -111,6 +114,7 @@ impl fmt::Debug for Runtime {
                 &self.workspace.as_ref().map(|service| service.is_enabled()),
             )
             .field("goal", &self.goal.is_some())
+            .field("schedule", &self.schedule.is_some())
             .field("agent", &"<runtime-agent>")
             .field("writer", &self.writer.is_some())
             .field("kernel", &self.kernel)
@@ -188,6 +192,7 @@ impl Runtime {
         let ptc = kernel.get::<PtcService>();
         let workspace = kernel.get::<WorkspaceService>();
         let goal = kernel.get::<GoalService>();
+        let schedule = kernel.get::<ScheduleService>();
         let agent = kernel
             .get::<AgentService>()
             .ok_or(RuntimeError::MissingService {
@@ -236,6 +241,7 @@ impl Runtime {
             ptc: ptc.map(|service| (*service).clone()),
             workspace: workspace.map(|service| (*service).clone()),
             goal: goal.map(|service| (*service).clone()),
+            schedule: schedule.map(|service| (*service).clone()),
             writer,
             kernel,
         })

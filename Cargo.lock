@@ -498,6 +498,7 @@ dependencies = [
  "drust-ptc",
  "drust-sandbox",
  "drust-sandbox-windows",
+ "drust-schedule",
  "drust-session",
  "drust-team",
  "drust-telemetry",
@@ -529,6 +530,17 @@ dependencies = [
  "drust-sandbox",
  "sha2",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "drust-schedule"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

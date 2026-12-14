@@ -781,7 +781,6 @@ version = "0.1.0"
 dependencies = [
  "drust-agent",
  "drust-core",
- "drust-ptc",
  "drust-runtime",
  "serde",
  "serde_json",
@@ -834,6 +833,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "drust-llm-catalog"
+version = "0.1.0"
+dependencies = [
+ "drust-llm",
+ "drust-llm-anthropic",
+ "drust-llm-deepseek",
+ "drust-llm-openai",
+]
+
+[[package]]
 name = "drust-llm-deepseek"
 version = "0.1.0"
 dependencies = [
@@ -882,6 +891,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "drust-kernel",
+ "drust-ptc",
  "drust-tools",
  "drust-tools-builtin",
  "serde",
@@ -930,15 +940,15 @@ dependencies = [
  "drust-core",
  "drust-kernel",
  "drust-llm",
- "drust-llm-anthropic",
- "drust-llm-deepseek",
- "drust-llm-openai",
+ "drust-llm-catalog",
  "drust-mcp",
  "drust-presets",
  "drust-projection",
  "drust-prompt",
+ "drust-ptc",
  "drust-sandbox",
  "drust-sandbox-windows",
+ "drust-schedule",
  "drust-session",
  "drust-team",
  "drust-telemetry",
@@ -969,6 +979,15 @@ dependencies = [
  "drust-sandbox",
  "sha2 0.10.9",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "drust-schedule"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

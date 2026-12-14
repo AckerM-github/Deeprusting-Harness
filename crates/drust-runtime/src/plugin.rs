@@ -1,5 +1,5 @@
 //! 能力插件：provider / tools / PTC / 团队 / 审批 / 沙箱 / 提问 / 压缩 / 剪枝 /
-//! 自动标题 / prompt / session / workspace / telemetry / projection / agent。
+//! 自动标题 / prompt / session / workspace / schedule / telemetry / projection / agent。
 //!
 //! 每个插件在构造时完成自己的准备工作（可能失败），在 `Plugin::apply` 里只
 //! 做一件事：把准备好的结果放进 kernel 服务表。这样 `apply` 永远不会失败，
@@ -18,6 +18,7 @@ use drust_llm::{LlmProvider, ProviderRegistry, ProviderSpec};
 use drust_presets::{ToolHost, HOST_PLUGIN_ID};
 use drust_ptc::{CodeRunner, PtcExecutor, RunCodeTool};
 use drust_sandbox::{Sandbox, SandboxMode};
+use drust_schedule::ScheduleService;
 use drust_team::{ParentInfo, SubagentHost, TeamService};
 use drust_tools::Registry;
 use serde_json::{json, Value};
@@ -64,6 +65,8 @@ pub const PROJECTION_PLUGIN_ID: &str = "runtime-projection";
 pub const MCP_PLUGIN_ID: &str = "runtime-mcp";
 /// PTC 执行器插件的 id。
 pub const PTC_PLUGIN_ID: &str = "runtime-ptc";
+/// 调度插件的 id。
+pub const SCHEDULE_PLUGIN_ID: &str = "runtime-schedule";
 
 /// 类型化服务：当前 provider。
 #[derive(Clone)]
@@ -883,6 +886,43 @@ impl ProjectionPlugin {
 impl Plugin for ProjectionPlugin {
     fn id(&self) -> &'static str {
         PROJECTION_PLUGIN_ID
+    }
+
+    fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
+        ctx.provide(self.service.clone());
+        Ok(())
+    }
+}
+
+/// 调度插件：把 [`ScheduleService`] 放进服务表。
+///
+/// 服务只提供任务表、到期判定、触发编排与触发审计；它不启动 ticker、不自己跑
+/// 会话（B15：定时只在桌面宿主存在，ticker 与窗口槽位归宿主适配）。行被删掉时
+/// 没有 `ScheduleService`，`Runtime.schedule` 为 `None`；宿主据此降级为不提供调度
+/// 能力，而不是拿到一个空实现。
+pub struct SchedulePlugin {
+    service: ScheduleService,
+}
+
+impl SchedulePlugin {
+    /// 用已构造好的调度服务创建插件。
+    pub fn new(service: ScheduleService) -> Self {
+        Self { service }
+    }
+}
+
+impl Plugin for SchedulePlugin {
+    fn id(&self) -> &'static str {
+        SCHEDULE_PLUGIN_ID
+    }
+
+    fn schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "description": "runtime-schedule 行不需要配置；删掉本行即关闭调度能力（Runtime.schedule 为 None）。",
+            "properties": {},
+            "additionalProperties": false
+        }))
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {

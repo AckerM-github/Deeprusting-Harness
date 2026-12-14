@@ -14,6 +14,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use drust_agent::{Agent, RunHooks};
 use drust_core::SessionId;
+use drust_runtime::drust_schedule::DueFire;
 use drust_runtime::drust_session::{
     EventIds, EventKind, Origin, RunStatus, ScheduleFiredData, SessionWriter, TurnReason,
 };
@@ -250,16 +251,17 @@ async fn pump_subagent_progress(
 
 /// 与 [`run_scheduled_turn`] 相同，但把这一轮暴露给调用方的取消令牌。
 ///
-/// 定时任务跑在后台，用户可能随时关掉或改动计划，调用方需要一个能中止正在跑的
+/// `fire` 是调度服务给出的到期快照（任务、槽位时间与跳过次数）。调度规则、持久化
+/// 与触发编排归 `ScheduleService`，这里只按 `origin = schedule` 开新会话并跑完一轮；
+/// 它是一次性调用，不启动 ticker、不假装有守护进程（B15：定时只在桌面宿主存在）。
+/// 用户可能随时关掉或改动计划，调用方需要一个能中止正在跑的
 /// 这一轮的把手；取消只影响这一轮，日志与其他流程与普通定时 turn 完全一致。
 pub async fn run_scheduled_turn_with_cancel(
     config: &HeadlessConfig,
-    prompt: &str,
-    schedule: &str,
-    scheduled_for: i64,
-    missed: u32,
+    fire: &DueFire,
     cancel: CancelToken,
 ) -> Result<TurnOutcome> {
+    let prompt = &fire.schedule.prompt;
     check(config, Some(prompt), None)?;
     let runtime_config =
         config.runtime_config_with_origin(config.provider(), None, Origin::Schedule);
@@ -271,9 +273,9 @@ pub async fn run_scheduled_turn_with_cancel(
     writer.append(
         EventIds::default(),
         EventKind::ScheduleFired(ScheduleFiredData {
-            schedule: schedule.to_string(),
-            scheduled_for,
-            missed,
+            schedule: fire.schedule.id.clone(),
+            scheduled_for: fire.scheduled_for,
+            missed: fire.missed,
         }),
     )?;
     let agent = runtime.agent.0.clone();
@@ -288,25 +290,12 @@ pub async fn run_scheduled_turn_with_cancel(
 
 /// 跑一次由定时任务触发的 turn。
 ///
-/// 会话是全新的，header 里写 `origin = schedule`；header（含 model.selected）由存储层
-/// 写入，紧接着才是 `schedule.fired`，让后来的读者知道这条 prompt 不是用户敲的。其余流程
-/// 与普通 turn 完全一致，包括 workspace diff。
-pub async fn run_scheduled_turn(
-    config: &HeadlessConfig,
-    prompt: &str,
-    schedule: &str,
-    scheduled_for: i64,
-    missed: u32,
-) -> Result<TurnOutcome> {
-    run_scheduled_turn_with_cancel(
-        config,
-        prompt,
-        schedule,
-        scheduled_for,
-        missed,
-        CancelToken::new(),
-    )
-    .await
+/// `fire` 来自 [`ScheduleService`](drust_runtime::drust_schedule::ScheduleService) 的
+/// 到期判定；会话是全新的，header 里写 `origin = schedule`；header（含 model.selected）
+/// 由存储层写入，紧接着才是 `schedule.fired`，让后来的读者知道这条 prompt 不是用户敲的。
+/// 其余流程与普通 turn 完全一致，包括 workspace diff。
+pub async fn run_scheduled_turn(config: &HeadlessConfig, fire: &DueFire) -> Result<TurnOutcome> {
+    run_scheduled_turn_with_cancel(config, fire, CancelToken::new()).await
 }
 
 /// 为本轮从 `runtime.workspace` 服务取 watcher。

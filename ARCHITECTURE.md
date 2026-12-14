@@ -528,15 +528,21 @@ headless 在 `agent.run` 之后与每个 goal 轮之后调用它；CLI 用 `--no
 ### 2.30 计划任务：桌面常驻 ticker 到点开新会话
 
 `<data>/schedules.json`（原子写、无 BOM、坏文件当空）存
-`Schedule { id, prompt, every_secs, at, paused, last_fired, next_at }`。桌面的
-`ScheduleHost` 每 30s tick 一次：`take_due` 先把 `last_fired` 落盘再返回，所以进程崩在
-「取任务」与「跑任务」之间会丢这一次（不会重复）；停机期间错过多次只补一次（`missed` 计数）。
+`Schedule { id, prompt, every_secs, at, paused, last_fired, next_at }`。规则、持久化与触发
+编排归 `drust-schedule` 的 `ScheduleService`：`runtime-schedule` 行把它装进 kernel 服务表
+（可缺省，删行后 `Runtime.schedule` 为 `None`）；桌面宿主经 `ScheduleDriver` 接上服务，
+自己只保留 30s ticker 与窗口级适配（会话槽、配置、`schedules-changed`/`sessions-changed`
+事件）。`take_due` 先把 `last_fired` 落盘再返回，所以进程崩在
+「取任务」与「跑任务」之间会丢这一次（不会重复）；停机期间错过多次只补一次（`missed` 计数）；
+同一任务上一轮没跑完时不重叠启动。
 
-到点的轮用 `drust_headless::run_scheduled_turn` 跑：会话头 `origin = "schedule"`。
+到点的轮由桌面宿主用 `drust_headless::run_scheduled_turn` 跑（`DueFire` 来自调度服务）：
+会话头 `origin = "schedule"`。
 会话打开时先由 `FsSessionStore::open` 写 `model.selected`，紧接着写
 `schedule.fired { schedule, scheduled_for, missed }`，然后才是普通的 `run.started`…；桌面另在 `<data>/schedule-fires.jsonl` 记一行
 `{type:"schedule.fired", schedule, session, scheduledFor, missed, firedAt, error?}` 便于对账。
-ticker 随窗口退出而停（不做后台守护进程）。
+ticker 随窗口退出而停（不做后台守护进程）；headless/CLI 不启动 ticker，
+`run_scheduled_turn` 只是一次性执行一轮。
 
 ### 2.31 MCP 管理面：宿主、状态与进程外重连
 

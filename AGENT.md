@@ -38,7 +38,8 @@ apps/desktop        Tauri v2 桌面端（Rust 侧窄命令 + React 前端）
 
 其余 crate：`drust-projection`（界面投影注册表）、`drust-prompt`（系统提示装配）、`drust-telemetry`（trace/usage/价目表）、
 `drust-sandbox{,-windows}`（沙箱 seam 与实现）、`drust-mcp`（MCP 客户端与管理面）、`drust-team`（子代理与团队）、
-`drust-workspace`（git 快照）、`drust-eval`（录制与离线回放）。
+`drust-workspace`（git 快照）、`drust-schedule`（计划任务的规则/持久化/触发编排，`runtime-schedule` 行提供服务）、
+`drust-eval`（录制与离线回放）。
 
 非 Rust 目录：`presets/`（内嵌 TOML）、`packaging/`（分发说明与启动脚本）、`scripts/`（打包）、`docs/`（仍然有效的设计文档）、`apps/desktop/shots/`（e2e 截图）。
 

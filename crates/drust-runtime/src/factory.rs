@@ -15,6 +15,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use drust_kernel::Plugin;
 use drust_llm::{LlmProvider, ProviderRegistry, ProviderSpec};
+use drust_schedule::ScheduleService;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
@@ -26,11 +27,11 @@ use crate::plugin::{
     AgentPlugin, ApprovalPlugin, ApprovalService, AskerPlugin, AskerService, AutoTitlePlugin,
     AutoTitleService, CompactionPlugin, CompactionService, ProjectionPlugin, PromptPlugin,
     ProviderPlugin, PrunePlugin, PruneService, PtcPlugin, SandboxPlugin, SandboxService,
-    SessionPlugin, TeamPlugin, TelemetryPlugin, ToolsPlugin, WorkspacePlugin, AGENT_PLUGIN_ID,
-    APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID, AUTO_TITLE_PLUGIN_ID, COMPACTION_PLUGIN_ID, MCP_PLUGIN_ID,
-    PROJECTION_PLUGIN_ID, PROMPT_PLUGIN_ID, PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, PTC_PLUGIN_ID,
-    SANDBOX_PLUGIN_ID, SESSION_PLUGIN_ID, TEAM_PLUGIN_ID, TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID,
-    WORKSPACE_PLUGIN_ID,
+    SchedulePlugin, SessionPlugin, TeamPlugin, TelemetryPlugin, ToolsPlugin, WorkspacePlugin,
+    AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID, AUTO_TITLE_PLUGIN_ID,
+    COMPACTION_PLUGIN_ID, MCP_PLUGIN_ID, PROJECTION_PLUGIN_ID, PROMPT_PLUGIN_ID,
+    PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, PTC_PLUGIN_ID, SANDBOX_PLUGIN_ID, SCHEDULE_PLUGIN_ID,
+    SESSION_PLUGIN_ID, TEAM_PLUGIN_ID, TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID, WORKSPACE_PLUGIN_ID,
 };
 use crate::projection::ProjectionService;
 use crate::session::SessionService;
@@ -115,7 +116,7 @@ impl FactoryRegistry {
     }
 
     /// 内置工厂表：provider / tools / 团队 / 审批 / 沙箱 / 提问 / 压缩 / 剪枝 /
-    /// 自动标题 / prompt / session / workspace / telemetry / projection / mcp / ptc / agent。
+    /// 自动标题 / prompt / session / workspace / telemetry / projection / mcp / ptc / schedule / agent。
     pub fn default_registry() -> Self {
         let mut registry = Self::new();
         registry
@@ -136,6 +137,7 @@ impl FactoryRegistry {
             .register(ProjectionFactory)
             .register(McpFactory)
             .register(PtcFactory)
+            .register(ScheduleFactory)
             .register(AgentFactory);
         registry
     }
@@ -249,6 +251,12 @@ struct PromptRowConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct AgentRowConfig {}
+
+/// schedule 行目前没有行配置：调度服务按数据目录持有任务表，这里只做
+/// `deny_unknown_fields` 校验，拼错的字段不会被忽略。
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ScheduleRowConfig {}
 
 /// PTC 行的可选配置：是否启用与用哪个 CodeRunner 后端。
 ///
@@ -728,6 +736,26 @@ impl RuntimeFactory for PtcFactory {
             None
         };
         Ok(Box::new(PtcPlugin::new(runner, timeout)))
+    }
+}
+
+struct ScheduleFactory;
+
+#[async_trait]
+impl RuntimeFactory for ScheduleFactory {
+    fn id(&self) -> &'static str {
+        SCHEDULE_PLUGIN_ID
+    }
+
+    async fn build(&self, env: &BuildEnv, config: &Value) -> Result<Box<dyn Plugin>, RuntimeError> {
+        let _: ScheduleRowConfig = row_config(SCHEDULE_PLUGIN_ID, config)?;
+        // 宿主注入优先（固定时钟或进程级共享引擎）；否则按数据目录新建一份。
+        let service = env
+            .config
+            .schedule_service
+            .clone()
+            .unwrap_or_else(|| ScheduleService::new(&env.config.data_dir));
+        Ok(Box::new(SchedulePlugin::new(service)))
     }
 }
 

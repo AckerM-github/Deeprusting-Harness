@@ -23,6 +23,9 @@ pub use drust_agent::{CompactionPolicy, RunResult};
 // 能力类型统一由 runtime 转出：headless 不再直接依赖这些 crate。
 /// 沙箱模式；由 runtime 转出，headless 不直接依赖 drust-sandbox。
 pub use drust_runtime::drust_sandbox::SandboxMode;
+/// 调度能力类型（`Schedule` / `ScheduleService` / `DueFire` 等）；由 runtime 的
+/// `drust-schedule` 能力 crate 转出，桌面宿主经它实现任务表与窗口 ticker 的衔接。
+pub use drust_runtime::drust_schedule;
 /// run 的终止状态与停止原因。
 pub use drust_runtime::drust_session::{RunStatus, TurnReason};
 /// 输出模式、输出观察者与遥测挂载点，装配时由 runtime 提供。

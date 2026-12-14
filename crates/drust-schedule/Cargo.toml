@@ -1,0 +1,16 @@
+[package]
+name = "drust-schedule"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "计划任务的规则、持久化与到期触发编排：与桌面、headless 解耦的调度能力"
+
+[dependencies]
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
+tempfile.workspace = true

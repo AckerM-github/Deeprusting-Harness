@@ -19,6 +19,7 @@ drust-prompt = { path = "../drust-prompt" }
 drust-ptc = { path = "../drust-ptc" }
 drust-sandbox = { path = "../drust-sandbox" }
 drust-sandbox-windows = { path = "../drust-sandbox-windows" }
+drust-schedule = { path = "../drust-schedule" }
 drust-session = { path = "../drust-session" }
 drust-team = { path = "../drust-team" }
 drust-telemetry = { path = "../drust-telemetry" }

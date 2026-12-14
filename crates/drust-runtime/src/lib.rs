@@ -17,6 +17,7 @@
 //! - runtime-prompt：提供 PromptService（系统提示与每轮上下文）；
 //! - runtime-session：提供 SessionService（会话打开、读取、折叠）；
 //! - runtime-workspace：提供 WorkspaceService（每轮工作区快照/diff，可缺省）；
+//! - runtime-schedule：提供 ScheduleService（任务表、到期判定与触发编排；不启动 ticker）；
 //! - runtime-telemetry：提供 TelemetryService（遥测 + 调用方 observer 的 fanout）；
 //! - runtime-ptc：提供 PtcService（PTC 执行器与 run_code 工具表；默认关闭）；
 //! - runtime-agent：提供 AgentService（装配好的 AgentLoop，依赖上面四项能力）；
@@ -66,12 +67,12 @@ pub use plugin::{
     AgentPlugin, AgentService, ApprovalPlugin, ApprovalService, AskerPlugin, AskerService,
     AutoTitlePlugin, AutoTitleService, CompactionPlugin, CompactionService, LlmService,
     ProjectionPlugin, PromptPlugin, PromptService, ProviderPlugin, PrunePlugin, PruneService,
-    PtcPlugin, PtcService, SandboxPlugin, SandboxService, SessionPlugin, TeamPlugin,
-    TelemetryPlugin, ToolsPlugin, ToolsService, WorkspacePlugin, AGENT_PLUGIN_ID,
+    PtcPlugin, PtcService, SandboxPlugin, SandboxService, SchedulePlugin, SessionPlugin,
+    TeamPlugin, TelemetryPlugin, ToolsPlugin, ToolsService, WorkspacePlugin, AGENT_PLUGIN_ID,
     APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID, AUTO_TITLE_PLUGIN_ID, COMPACTION_PLUGIN_ID, MCP_PLUGIN_ID,
     PROJECTION_PLUGIN_ID, PROMPT_PLUGIN_ID, PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, PTC_PLUGIN_ID,
-    SANDBOX_PLUGIN_ID, SESSION_PLUGIN_ID, TEAM_PLUGIN_ID, TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID,
-    WORKSPACE_PLUGIN_ID,
+    SANDBOX_PLUGIN_ID, SCHEDULE_PLUGIN_ID, SESSION_PLUGIN_ID, TEAM_PLUGIN_ID, TELEMETRY_PLUGIN_ID,
+    TOOLS_PLUGIN_ID, WORKSPACE_PLUGIN_ID,
 };
 pub use projection::ProjectionService;
 pub use prompt::DEFAULT_PERSONA;
@@ -86,6 +87,7 @@ pub use drust_llm;
 pub use drust_projection;
 pub use drust_ptc;
 pub use drust_sandbox;
+pub use drust_schedule;
 pub use drust_session;
 pub use drust_team;
 pub use drust_telemetry;

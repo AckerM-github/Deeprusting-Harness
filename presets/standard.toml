@@ -197,3 +197,14 @@ kind = "runtime"
 # MCP 是可选能力：这一行拥有 McpHost 连接、McpService 与 MCP 工具注册，删掉它
 # 就没有 MCP 服务与 MCP 工具，主循环与团队能力照常运行（B17 的下轮生效语义不变）。
 critical = false
+
+# Schedule capability: the service owns the schedule table, due computation,
+# persistence and trigger auditing. It never starts a ticker or a daemon on its
+# own; B15 keeps the 30 s ticker and the window slots in the desktop host and
+# headless/CLI stays one-shot. Removing this row leaves Runtime.schedule as
+# None without failing assembly.
+[[plugins]]
+id = "runtime-schedule"
+plugin = "runtime-schedule"
+kind = "runtime"
+critical = false
