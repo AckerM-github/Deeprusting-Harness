@@ -35,6 +35,7 @@
 
 mod config;
 mod factory;
+mod goal;
 mod hooks;
 mod mcp;
 mod plugin;
@@ -56,6 +57,7 @@ pub use drust_llm_catalog::default_provider_registry;
 /// 子会话 hooks 工厂的类型别名，供 embedder 构造 RuntimeConfig 时使用。
 pub use drust_team::HooksFactory;
 pub use factory::{BuildEnv, FactoryRegistry, RuntimeFactory};
+pub use goal::{GoalPlugin, GoalService, GOAL_PLUGIN_ID};
 pub use hooks::{FanoutHooks, OutputHooks};
 pub use mcp::{McpPlugin, McpRuntime, McpService};
 pub use plugin::{

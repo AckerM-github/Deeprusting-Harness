@@ -292,6 +292,7 @@ impl HeadlessConfig {
             ptc: self.ptc,
             ptc_backend: None,
             ptc_runners: None,
+            goal_rounds: self.goal_rounds,
             agent_factory: None,
             team_service: None,
             subagent_hooks: None,

@@ -131,6 +131,12 @@ kind = "runtime"
 critical = false
 
 [[plugins]]
+id = "runtime-goal"
+plugin = "runtime-goal"
+kind = "runtime"
+critical = false
+
+[[plugins]]
 id = "runtime-prompt"
 plugin = "runtime-prompt"
 kind = "runtime"

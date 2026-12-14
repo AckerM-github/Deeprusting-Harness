@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::config::{ApprovalMode, RuntimeConfig, RuntimeError, SandboxBackend};
+use crate::goal::{GoalPlugin, GoalRowConfig, GOAL_PLUGIN_ID};
 use crate::mcp::{McpPlugin, McpRuntime, McpService};
 use crate::plugin::{
     AgentPlugin, ApprovalPlugin, ApprovalService, AskerPlugin, AskerService, AutoTitlePlugin,
@@ -121,6 +122,7 @@ impl FactoryRegistry {
             .register(ProviderFactory)
             .register(ToolsFactory)
             .register(TeamFactory)
+            .register(GoalFactory)
             .register(ApprovalFactory)
             .register(SandboxFactory)
             .register(AskerFactory)
@@ -446,6 +448,20 @@ impl RuntimeFactory for TeamFactory {
             &env.provider,
             env.subagent_hooks.clone(),
         )?))
+    }
+}
+
+struct GoalFactory;
+
+#[async_trait]
+impl RuntimeFactory for GoalFactory {
+    fn id(&self) -> &'static str {
+        GOAL_PLUGIN_ID
+    }
+
+    async fn build(&self, env: &BuildEnv, config: &Value) -> Result<Box<dyn Plugin>, RuntimeError> {
+        let _: GoalRowConfig = row_config(GOAL_PLUGIN_ID, config)?;
+        Ok(Box::new(GoalPlugin::build(&env.config)))
     }
 }
 

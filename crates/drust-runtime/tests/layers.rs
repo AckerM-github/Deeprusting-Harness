@@ -14,7 +14,7 @@ use drust_kernel::{Bundle, BundleError, KernelError};
 use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest, ToolCall, Usage};
 use drust_runtime::{
     Runtime, RuntimeConfig, RuntimeError, AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID,
-    AUTO_TITLE_PLUGIN_ID, COMPACTION_PLUGIN_ID, PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID,
+    AUTO_TITLE_PLUGIN_ID, COMPACTION_PLUGIN_ID, GOAL_PLUGIN_ID, PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID,
     SESSION_PLUGIN_ID, TEAM_PLUGIN_ID, TELEMETRY_PLUGIN_ID,
 };
 use drust_session::{FinishReason, RunStatus, TurnReason};
@@ -565,6 +565,84 @@ async fn two_runtimes_do_not_share_the_team_cache() {
         !Arc::ptr_eq(&cache_a, &cache_b),
         "each runtime owns its own team cache"
     );
+}
+
+/// runtime-goal 服务：模型设定 goal 后按 goal_rounds 自动续跑，每轮都是真实 turn。
+#[tokio::test]
+async fn the_goal_service_continues_an_active_goal() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(Capture::new(vec![
+        tool_call_reply("goal", r#"{"action":"set","objective":"ship it"}"#),
+        reply("round one"),
+        reply("round two"),
+    ]));
+    let mut config = RuntimeConfig::new(dir.path()).with_provider(provider.clone());
+    config.goal_rounds = 2;
+
+    let mut runtime = Runtime::build(&config).await.unwrap();
+    let goal = runtime
+        .goal
+        .clone()
+        .expect("runtime-goal row provides the service");
+    assert_eq!(goal.max_rounds(), 2);
+    let mut writer = runtime.take_session_writer().unwrap();
+    let agent = runtime.agent.0.clone();
+
+    let first = agent.run(&mut writer, "start").await.expect("first turn");
+    assert_eq!(first.status, RunStatus::Completed);
+    let result = goal
+        .drive(agent.as_ref(), &mut writer, None, first)
+        .await
+        .expect("goal drive");
+    assert_eq!(result.final_text, "round two");
+
+    let loaded = runtime
+        .session
+        .read(dir.path(), writer.session_id())
+        .expect("session readable");
+    assert_eq!(
+        loaded
+            .events
+            .iter()
+            .filter(|event| event.kind.name() == "run.started")
+            .count(),
+        2,
+        "each continuation round is a real run"
+    );
+    assert_eq!(
+        loaded
+            .events
+            .iter()
+            .filter(|event| event.kind.name() == "user.message")
+            .count(),
+        2,
+        "each continuation adds a synthetic user message"
+    );
+    let text = serde_json::to_string(&loaded.events).expect("events serialize");
+    assert!(text.contains("自动继续 2/2"), "{text}");
+}
+
+/// 删掉 runtime-goal 行：不自动续跑，但 runtime 与当前轮照常。
+#[tokio::test]
+async fn removing_the_goal_row_degrades_to_single_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(Capture::new(vec![reply("ok")]));
+    let mut config = RuntimeConfig::new(dir.path()).with_provider(provider);
+    config.goal_rounds = 4;
+    let bundle = without_row(standard_merged(dir.path()), GOAL_PLUGIN_ID);
+
+    let mut runtime = Runtime::assemble_with(&config, &[bundle])
+        .await
+        .expect("without runtime-goal still assembles");
+    assert!(runtime.goal.is_none());
+    let mut writer = runtime.take_session_writer().unwrap();
+    let result = runtime
+        .agent
+        .0
+        .run(&mut writer, "hello")
+        .await
+        .expect("turn runs");
+    assert_eq!(result.final_text, "ok");
 }
 
 /// 删掉可缺省的上下文策略行：对应能力按约定降级为关闭/无人可问，其余照常运行。

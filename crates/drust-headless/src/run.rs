@@ -15,7 +15,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use drust_agent::{Agent, RunHooks};
 use drust_core::SessionId;
 use drust_runtime::drust_session::{
-    EventIds, EventKind, GoalState, Origin, RunStatus, ScheduleFiredData, SessionWriter, TurnReason,
+    EventIds, EventKind, Origin, RunStatus, ScheduleFiredData, SessionWriter, TurnReason,
 };
 use drust_runtime::{OutputMode, WorkspaceWatch};
 
@@ -151,6 +151,7 @@ pub async fn run_turn_with(
 ) -> Result<TurnOutcome> {
     check(config, Some(prompt), session)?;
     let mut runtime = build_runtime(config, session, observer.clone()).await?;
+    let goal = runtime.goal.clone();
     let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
     let agent = runtime.agent.0.clone();
     let mut watch = workspace_watch(&runtime, &writer);
@@ -161,15 +162,7 @@ pub async fn run_turn_with(
     }
     let result = result?;
     record_workspace(&mut watch, &mut writer)?;
-    let result = drive_goal(
-        config,
-        &runtime,
-        agent.as_ref(),
-        &mut writer,
-        &mut watch,
-        result,
-    )
-    .await?;
+    let result = continue_goal(goal, agent.as_ref(), &mut writer, &mut watch, result).await?;
     Ok(outcome(&writer, result))
 }
 
@@ -199,6 +192,7 @@ pub async fn run_turn_streaming(
     let observer: Arc<dyn RunHooks> = stream.clone();
     let mut runtime =
         build_runtime_with_bus(&stream_config, session, Some(observer), Some(bus)).await?;
+    let goal = runtime.goal.clone();
     let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
     stream.set_session_id(writer.session_id().as_str());
     let progress_tx = tx.clone();
@@ -210,15 +204,7 @@ pub async fn run_turn_streaming(
     let result = match first {
         Ok(result) => {
             record_workspace(&mut watch, &mut writer)?;
-            drive_goal(
-                &stream_config,
-                &runtime,
-                agent.as_ref(),
-                &mut writer,
-                &mut watch,
-                result,
-            )
-            .await
+            continue_goal(goal, agent.as_ref(), &mut writer, &mut watch, result).await
         }
         Err(err) => Err(err.into()),
     };
@@ -280,6 +266,7 @@ pub async fn run_scheduled_turn_with_cancel(
     let mut runtime = drust_runtime::Runtime::build(&runtime_config)
         .await
         .map_err(runtime_error)?;
+    let goal = runtime.goal.clone();
     let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
     writer.append(
         EventIds::default(),
@@ -295,15 +282,7 @@ pub async fn run_scheduled_turn_with_cancel(
     let mut watch = workspace_watch(&runtime, &writer);
     let result = agent.run(&mut writer, prompt).await?;
     record_workspace(&mut watch, &mut writer)?;
-    let result = drive_goal(
-        config,
-        &runtime,
-        agent.as_ref(),
-        &mut writer,
-        &mut watch,
-        result,
-    )
-    .await?;
+    let result = continue_goal(goal, agent.as_ref(), &mut writer, &mut watch, result).await?;
     Ok(outcome(&writer, result))
 }
 
@@ -438,52 +417,21 @@ async fn build_runtime_with_bus(
         .map_err(runtime_error)
 }
 
-/// 目标驱动：模型用 `goal` 工具设定目标后，自动继续若干轮。
-///
-/// 每轮都是一次真实 turn（日志里有 run.started 与 user.message），提示词说明
-/// 这是自动继续，避免把合成提示误当成用户的新指令。
-async fn drive_goal(
-    config: &HeadlessConfig,
-    runtime: &drust_runtime::Runtime,
+/// 经 runtime-goal 服务继续驱动目标；行被删掉时只保留当前轮。
+async fn continue_goal(
+    goal: Option<drust_runtime::GoalService>,
     agent: &dyn Agent,
     writer: &mut SessionWriter,
     watch: &mut Option<WorkspaceWatch>,
-    mut result: drust_agent::RunResult,
+    result: drust_agent::RunResult,
 ) -> Result<drust_agent::RunResult> {
-    let max_rounds = config.goal_rounds;
-    let mut rounds = 1u32;
-    while rounds < max_rounds && result.status == RunStatus::Completed {
-        let Some(goal) = active_goal(config, runtime, writer)? else {
-            break;
-        };
-        rounds += 1;
-        let prompt = continuation_prompt(&goal, rounds, max_rounds);
-        result = agent.run(writer, &prompt).await?;
-        record_workspace(watch, writer)?;
+    match goal {
+        Some(goal) => goal
+            .drive(agent, writer, watch.as_mut(), result)
+            .await
+            .map_err(runtime_error),
+        None => Ok(result),
     }
-    Ok(result)
-}
-
-/// 当前轮之后仍然有效的目标；没有目标或已暂停/完成时返回 `None`。
-fn active_goal(
-    config: &HeadlessConfig,
-    runtime: &drust_runtime::Runtime,
-    writer: &SessionWriter,
-) -> Result<Option<GoalState>> {
-    let loaded = runtime
-        .session
-        .read(&config.data_dir, writer.session_id())
-        .map_err(runtime_error)?;
-    let view = runtime.session.fold(&loaded.header, &loaded.events);
-    Ok(view.state.goal.filter(|goal| goal.status == "active"))
-}
-
-/// 自动继续的提示词：带轮次与目标原文，明确这是继续而不是新任务。
-fn continuation_prompt(goal: &GoalState, round: u32, max_rounds: u32) -> String {
-    format!(
-        "（自动继续 {round}/{max_rounds}）当前目标：{}\n继续推进这个目标；完成后用 goal 工具标记完成，若无法继续就停下并说明原因。",
-        goal.objective
-    )
 }
 
 /// 把运行时错误映射回 headless 的错误分类，让调用方看到的错误类别保持不变。
@@ -499,6 +447,7 @@ fn runtime_error(error: drust_runtime::RuntimeError) -> HeadlessError {
         RuntimeError::InvalidSessionId(id) => HeadlessError::InvalidSessionId(id),
         RuntimeError::Session(error) => HeadlessError::Session(error),
         RuntimeError::UnknownSession(id) => HeadlessError::UnknownSession(id),
+        RuntimeError::Agent(error) => HeadlessError::Agent(error),
         other => HeadlessError::BadUsage(format!("runtime: {other}")),
     }
 }
