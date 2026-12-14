@@ -27,6 +27,9 @@
 
 - **云形态的会话存储**：`SessionStore` 是 trait，`FsSessionStore` 与 `MemorySessionStore` 之外要加对象存储，
   前提是租约、跨设备同步与冲突合并的语义先定下来；现在的日志格式、锁与 fork 都假设单机文件。
+- **服务契约类型化收口（待做）**：把 Plugin 与 Service 的边界正式化——provider/消费者按类型化
+  `ServiceKey`（TypeId）声明与解析依赖，名字只作诊断；保留编译期装配边界，不引入动态加载/HMR。
+  详细计划与已拍板决策见 [`docs/SERVICE-CONTRACT-PLAN.md`](docs/SERVICE-CONTRACT-PLAN.md)。
 - **桌面 UI 的组件级测试**：纯函数（投影解析、markdown、切轮）已由 vitest 覆盖；组件层仍只有 CDP
   端到端。要做需要引入 DOM 测试环境，收益要单独评估，不默认引入。
 
