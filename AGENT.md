@@ -26,11 +26,12 @@ DeepRusting Harness：用 Rust 写的、日志优先（log-first）的编码 age
 drust-core          消息 / ID / 时间（无 IO、无 tokio）
 drust-session       JSONL 读写、事件 schema、fold 投影、fork
 drust-kernel        类型化 DI、插件 bundle 层叠、配置校验
-drust-llm*          provider seam 与三种 wire（openai / deepseek / anthropic）
+drust-llm*          provider seam、三种 wire（openai / deepseek / anthropic）与候选注册 crate drust-llm-catalog
 drust-tools*        工具 seam 与内置工具（fs / shell / 计划 / 目标 / web …）
 drust-agent         turn 循环：预算、上下文计划、压缩、审批、veto、起标题、目标
-drust-runtime       运行时装配：把预设文件里的行装成 provider/tools/policy/prompt/telemetry/…
-drust-presets       bundle 预设（内置 TOML + 类用户两层补丁 → 工具表）
+drust-runtime       运行时装配：把预设行装成 provider/tools/approval/sandbox/team/agent/goal/schedule/ptc/… 服务
+drust-presets       bundle 预设（内置 TOML + 两层用户补丁 → 声明式行 + 工具行工厂；不自建 kernel）
+drust-plugin-schema runtime 插件行配置 schema 的集中目录（插件与插件清单共用）
 drust-headless      跑一轮 / 流式 / 续跑 / fork / 评测的公共入口
 drust-cli           drust 可执行文件
 apps/desktop        Tauri v2 桌面端（Rust 侧窄命令 + React 前端）
@@ -165,7 +166,7 @@ JSONL——多会话不引入任何新日志格式。
 
 ## 7. 常见改动清单
 
-**加一个工具**：`drust-tools-builtin/src/<name>.rs` 实现 `Tool`（name/description/schema/requires_approval/call）→ 在 `register_builtin` 注册 → 需要副作用就返回 `with_effect` → 预设行（如 `tool-web`）→ 测试（成功 + 参数错 + 沙箱/审批路径）。
+**加一个工具**：`drust-tools-builtin/src/<name>.rs` 实现 `Tool`（name/description/schema/requires_approval/call）→ 若不是新组，挂到 `drust-presets/src/tools.rs` 的对应工具行（`tool-fs`/`tool-shell`/`tool-agent`/`tool-web` 等）→ 需要副作用就返回 `with_effect` → 预设行可单独禁用该组 → 测试（成功 + 参数错 + 沙箱/审批路径）。工具行在主 kernel 的共享 `ToolHost` 上注册，不经 `builtin_registry` 回退。
 
 **加一个事件**：`event.rs` 载荷 + 变体 + `name()` + `correlation()` → `fold` 分支（投影或显式 no-op）→ `SessionState` 字段 → `drust-projection` 需要就给投影 → 往返测试。
 
@@ -175,9 +176,9 @@ JSONL——多会话不引入任何新日志格式。
 
 **加一个桌面命令**：`commands.rs` 窄语义命令 + `lib.rs` 的 `generate_handler!` + `ui/src/bridge/{tauri,mock}.ts` 两套实现 + e2e 场景。
 
-**加一个 provider**：新 crate 实现 `LlmProvider` → `ProviderRegistry` 注册 → `--provider` → `model.selected` 只记 kind/model → 离线 wire 测试（SSE 分片、tool_calls、usage）。
+**加一个 provider**：新 crate 实现 `LlmProvider` + `ProviderFactory`（kind/元数据/`config_schema`）→ 在 `drust-llm-catalog` 注册候选（新 provider = 新 crate + 候选注册 + 可选预设行，不改 runtime/headless）→ `--provider` 或预设行 kind → `model.selected` 只记 kind/model → 离线 wire 测试（SSE 分片、tool_calls、usage）。
 
-**加一个 runtime 服务/插件**：`drust-runtime/src/factory.rs` 注册 `RuntimeFactory` → 预设文件加 `kind = "runtime"` 行 → 需要服务就在 `Runtime` 上 provide → 降级行为要有测试（删掉非 critical 行仍能跑）。
+**加一个 runtime 服务/插件**：`drust-runtime/src/factory.rs` 注册 `RuntimeFactory`（行配置 `deny_unknown_fields`）→ 在 `drust-plugin-schema` 登记该行 schema 并让插件 `schema()` 返回它 → 预设文件加 `kind = "runtime"` 行 → 需要服务就在 `Runtime` 上 provide → 降级行为要有测试（删掉非 critical 行仍能跑/明确报缺）。runtime 行缺 schema 会在装配期被 `MissingSchema` 拒绝。
 
 **加一个 crate**：根 `Cargo.toml` 的 `members` 自动包含 `crates/*`；`Cargo.toml` 用 workspace 依赖；不要引入重复功能。
 

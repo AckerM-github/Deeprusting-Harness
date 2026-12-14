@@ -158,6 +158,15 @@ impl NodeRunner {
         }
     }
 
+    /// 显式构造“没有 node”的运行器（测试/诊断）：`run` 必然返回
+    /// [`PtcError::NodeUnavailable`]，不依赖本机是否装了 node。
+    pub fn without_node() -> Self {
+        Self {
+            node: None,
+            timeout: DEFAULT_TIMEOUT,
+        }
+    }
+
     /// 探测到的 node 路径。
     pub fn node_path(&self) -> Option<&Path> {
         self.node.as_deref()
@@ -430,6 +439,30 @@ mod tests {
             .next()
             .flatten()
             .expect("node run_code should produce a result")
+    }
+
+    // 没有 node 时 run 返回稳定的 node_unavailable 错误码。
+    #[tokio::test]
+    async fn a_missing_node_reports_node_unavailable() {
+        let executor = executor_for(NodeRunner::without_node());
+        let run = run_program(&executor, "return 1;").await;
+        assert!(run.outcome.is_error);
+        assert_eq!(run.error_code.as_deref(), Some("node_unavailable"));
+    }
+
+    // 显式指向不存在的 node 路径：子进程起不来，报 io 错误而不是静默成功。
+    #[tokio::test]
+    async fn an_unusable_node_path_is_an_explicit_io_error() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let executor = executor_for(NodeRunner::with_node(dir.path().join("no-such-node")));
+        let run = run_program(&executor, "return 1;").await;
+        assert!(run.outcome.is_error);
+        assert_eq!(run.error_code.as_deref(), Some("io"));
+        assert!(
+            run.outcome.content.contains("spawn node"),
+            "{}",
+            run.outcome.content
+        );
     }
 
     // 真进程冒烟：默认测试集跳过，用 --ignored 显式运行；本机没有 node 时自跳过。

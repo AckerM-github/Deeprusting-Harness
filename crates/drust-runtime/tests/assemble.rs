@@ -35,17 +35,14 @@ impl LlmProvider for FakeProvider {
     }
 }
 
-/// 空配置必须得到与 `builtin_registry` 完全相同的工具集合。
+/// 空配置必须得到与内置工具集完全相同的工具集合。
 ///
 /// 这里不写死数量：内置工具集是 drust-tools-builtin 的事实，运行时只负责原样
 /// 装配，所以两边必须逐名相等（数量随内置工具增减，断言只比名字）。
 fn builtin_tool_names() -> Vec<String> {
-    drust_tools_builtin::builtin_registry()
-        .unwrap()
-        .names()
-        .into_iter()
-        .map(str::to_string)
-        .collect()
+    let mut registry = drust_tools::Registry::new();
+    drust_tools_builtin::register_builtin(&mut registry).unwrap();
+    registry.names().into_iter().map(str::to_string).collect()
 }
 
 /// 不指定会话 id：让 runtime 自己新建一个会话，测试不关心具体 id。
@@ -53,7 +50,7 @@ fn base_config(dir: &Path) -> RuntimeConfig {
     RuntimeConfig::new(dir).with_provider(Arc::new(FakeProvider))
 }
 
-// 空配置：工具集与 builtin_registry 逐名一致，provider 原样保留，默认不装沙箱。
+// 空配置：工具集与内置工具集逐名一致，provider 原样保留，默认不装沙箱。
 #[tokio::test]
 async fn empty_config_assembles_every_builtin_tool() {
     let dir = tempfile::tempdir().unwrap();

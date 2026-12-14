@@ -1,4 +1,4 @@
-//! 预设（presets）：把声明式插件 bundle 装配成可直接运行的 kernel。
+//! 预设（presets）：声明式插件行的叠层、清单与工具行工厂。
 //!
 //! 一个预设 = `drust_kernel` bundle 格式里的一个具名 bundle + 一套叠层规则。
 //! 内置预设编译期取自仓库 `presets/` 目录（见 [builtin_names]），随后可被数据目录里的
@@ -9,10 +9,9 @@
 //! `before`/`after` 仅在后一层显式给出时替换，行位置沿用首次出现的顺序。
 //! 装配从不回写任何文件，因此同一预设反复加载结果一致、不产生文件。
 //!
-//! [load] 负责叠层、建 kernel，并返回暴露插件 id 与共享工具表的 [Preset]；
-//! 工具插件之间通过 kernel 服务 [ToolHost] 汇合到同一张表。
-//! 行带 `kind`：[load] 只挂载 `tool` 行，运行时行由 runtime 工厂注册表装配；
-//! [layers] 则把原始分层 bundle 原样交给需要自己装配两类插件的宿主。
+//! [load] 只叠层并返回声明式行（[Preset]），不再自建 kernel；工具行由 runtime
+//! 挂到主 kernel，或由 [tool_registry] 为评测等不含 provider 的宿主直接构建工具表。
+//! 行带 `kind`：`tool` 行由本 crate 的工具工厂构建，`runtime` 行由 runtime 工厂注册表装配。
 
 /// 预设加载与装配过程中的错误类型。
 pub mod error;
@@ -20,7 +19,7 @@ pub mod error;
 pub mod host;
 /// 插件清单与用户层补丁的读写。
 pub mod inventory;
-/// 预设的叠层、加载与 kernel 装配。
+/// 预设的叠层、加载与工具表预览。
 pub mod preset;
 /// 内置工具插件组及其工厂。
 pub mod tools;
@@ -35,8 +34,8 @@ pub use inventory::{
 };
 /// 预设加载入口与结果类型。
 pub use preset::{
-    builtin_names, layers, load, load_with, locate_failure_in_layers, locate_plugin_line, Preset,
-    PresetOptions,
+    builtin_names, layers, load, load_with, locate_failure_in_layers, locate_plugin_line,
+    tool_registry, Preset, PresetOptions,
 };
 /// 本 crate 内置的工具插件组与工具行工厂入口。
 pub use tools::{

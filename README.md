@@ -61,7 +61,7 @@ drust --mode json run ...           # 每行一个 JSON 事件，便于管道处
 | `--no-subagents` | 开 | 不注册委派工具（`subagent` / `team` / 异步那组，整体关闭） |
 | `--async-agents` | 关 | 委派改成异步：`spawn_agent` / `wait_agent` / `list_agents` / `send_message` / `interrupt_agent`，`team` 仍保留 |
 | `--no-mcp` | 开 | 不加载 `<data-dir>/mcp.toml` |
-| `--preset standard` / `minimal` | 无（用内置工具表） | 用 bundle 预设决定工具来源；`drust presets` 可列出 |
+| `--preset standard` / `minimal` | standard | 能力行固定来自 standard；预设决定工具行来源（standard=全部工具行，minimal=只装文件工具）；`drust presets` 可列出 |
 | `--sandbox read-only` / `workspace-write` / `danger-full-access` | danger-full-access | 用 OS 级沙箱约束每个工具调用；workspace-write 的根是当前目录 |
 | `--plan` | 关 | 新一轮从只读计划开始：只能读/搜索/改待办，`exit_plan_mode` 之后才允许写文件与执行命令 |
 | `--goal-rounds <N>` | 1 | 会话里有 active 目标时自动续跑，最多 N 轮（每轮都是新的 run） |
@@ -236,16 +236,20 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "D:/work"]
 | `drust-core` | 消息、ID、时间。无 IO、无 tokio |
 | `drust-session` | JSONL 读写、事件 schema、`fold` 投影 |
 | `drust-telemetry` | trace 与 usage 落盘（只存 hash/计数）+ 价目表与用量汇总 |
-| `drust-llm` / `drust-llm-openai` | provider seam 与 OpenAI 兼容实现（SSE 增量解析） |
-| `drust-tools` / `drust-tools-builtin` | 工具 seam 与十五个内置工具（fs / shell / 持久 shell / 工作目录 / skill / memory / jobs / todo / present / 提问 / 计划与目标） |
+| `drust-llm` / `drust-llm-{openai,deepseek,anthropic}` | provider seam 与三种 wire 实现（SSE 增量解析） |
+| `drust-llm-catalog` | 内置 provider 候选的唯一注册点（新 provider 在此登记候选） |
+| `drust-tools` / `drust-tools-builtin` | 工具 seam 与十六个内置工具（fs / shell / 持久 shell / 工作目录 / skill / memory / jobs / todo / present / 提问 / 计划与目标 / web） |
 | `drust-sandbox` / `drust-sandbox-windows` | 沙箱 seam 与实现：Windows 受限 token；其它平台 `PathGuardSandbox`（`run()` 一律拒绝） |
 | `drust-agent` | turn 循环、预算、上下文计划、续跑、压缩、审批、起标题 |
 | `drust-kernel` | 类型化 DI 与插件装配（bundle / patch） |
-| `drust-runtime` | 运行时装配：provider / tools / policy / prompt 四个插件 + `assemble`，headless 与桌面共用 |
-| `drust-presets` | bundle 预设：内置 TOML + 两层用户补丁 → 工具注册表 |
+| `drust-runtime` | 运行时装配：provider / tools / approval / sandbox / team / prompt / session / telemetry / workspace / goal / ptc / schedule / agent 等能力插件 + `assemble`，headless 与桌面共用 |
+| `drust-plugin-schema` | runtime 插件行配置 schema 的集中目录（runtime 插件与插件清单共用） |
+| `drust-presets` | bundle 预设：内置 TOML + 两层用户补丁 → 声明式行清单 + 工具行工厂（不自建 kernel） |
 | `drust-mcp` | MCP 子进程客户端、host（连接/状态/重启）与工具适配 |
 | `drust-team` | 子代理与团队宿主（独立会话、深度上限、并发上限、继承沙箱/审批、取消传导、进度广播） |
 | `drust-workspace` | 工作区快照：git `status`/`diff` 的薄封装，给每轮 diff 用 |
+| `drust-schedule` | 计划任务规则、任务表持久化与触发编排（桌面保留 30s ticker 与窗口适配） |
+| `drust-ptc` | PTC 执行器、`run_code` 工具与 CodeRunner 后端（node；默认关闭） |
 | `drust-projection` | 界面投影注册表（日志 → 前端要的形状） |
 | `drust-prompt` | 系统提示装配（人格/环境/AGENTS.md/追加段） |
 | `drust-eval` | 录制与离线回放（`drust eval`） |

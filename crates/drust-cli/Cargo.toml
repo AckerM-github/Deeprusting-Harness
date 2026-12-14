@@ -21,7 +21,6 @@ drust-presets = { path = "../drust-presets" }
 drust-eval = { path = "../drust-eval" }
 drust-llm = { path = "../drust-llm" }
 drust-mcp = { path = "../drust-mcp" }
-drust-tools-builtin = { path = "../drust-tools-builtin" }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -276,7 +276,6 @@ dependencies = [
  "drust-mcp",
  "drust-presets",
  "drust-telemetry",
- "drust-tools-builtin",
  "serde_json",
  "tempfile",
  "tokio",

@@ -55,6 +55,9 @@ use drust_tools::{Registry, Result, Tool};
 
 /// 把默认工具集注册进给定表。
 ///
+/// 仅作测试与夹具的工具集参照；生产装配走预设工具行（`tool-fs` / `tool-agent` /
+/// `tool-shell` / `tool-web`），不再经这里兜底。
+///
 /// # Errors
 ///
 /// 任一工具名非法或重名时返回错误（表可能已被部分写入）。
@@ -79,23 +82,13 @@ pub fn register_builtin(registry: &mut Registry) -> Result<()> {
     ])
 }
 
-/// 新建一张只含默认工具集的工具表。
-///
-/// # Errors
-///
-/// 同 [register_builtin]。
-pub fn builtin_registry() -> Result<Registry> {
-    let mut registry = Registry::new();
-    register_builtin(&mut registry)?;
-    Ok(registry)
-}
-
 #[cfg(test)]
 mod tests {
     // 默认工具集的名字、数量与两个新工具的可达性。
     #[test]
     fn registers_the_default_tool_set() {
-        let registry = super::builtin_registry().unwrap();
+        let mut registry = drust_tools::Registry::new();
+        super::register_builtin(&mut registry).unwrap();
         assert_eq!(
             registry.names(),
             [

@@ -211,6 +211,26 @@ fn missed_occurrences_collapse_into_one_catch_up() {
     assert!(store.take_due(35).is_empty());
 }
 
+// 先持久化再触发：写盘失败时不返回到期任务，也不推进内存里的下一次触发。
+#[test]
+fn a_failed_persist_never_fires_the_slot() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut store = store_at(dir.path(), 0);
+    store
+        .create("beat", Some(10), None, None, 0)
+        .expect("create");
+    let path = schedules_path(dir.path());
+    fs::remove_file(&path).expect("remove table file");
+    // 用一个同名目录让原子 rename 失败，模拟写盘失败。
+    fs::create_dir(&path).expect("block the table path");
+    let before = store.schedules()[0].clone();
+
+    let fires = store.take_due(20);
+
+    assert!(fires.is_empty(), "unpersisted slots must not fire");
+    assert_eq!(store.schedules()[0], before, "memory must roll back");
+}
+
 #[test]
 fn missed_daily_occurrences_collapse_into_one_catch_up() {
     let dir = tempfile::tempdir().expect("temp dir");

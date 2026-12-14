@@ -13,7 +13,8 @@
 ## 1. 一句话结论
 
 主干已对齐：日志即事实、`fold` 纯函数、投影注册表、执行器 seam、沙箱三档、审批 fail-closed、
-`ToolEffect`、子代理继承沙箱/审批、jobs、skill/memory、usage/trace、离线评测、运行时插件化。
+`ToolEffect`、子代理继承沙箱/审批、jobs、skill/memory、usage/trace、离线评测、运行时插件化
+（19 条 runtime 行 + 工具行，全部带 schema）、Agent 循环编译期可替换。
 
 四项领先：预算（步数/token/时长/成本）、幂等键 + 崩溃续跑、usage 账本与 `drust usage`、模型侧 `team` 工具。
 
@@ -26,7 +27,9 @@
 | 投影注册表 | `drust-projection` | 10 个内置投影，UI 拿整值快照 |
 | 插件契约 + bundle 层叠 | `drust-kernel` | `id/requires/optional_requires/provides/schema/apply`；TOML merge_patch 分层 |
 | 显式生命周期 | `drust-kernel::ctx::Scope` | 登记式 `effect` + 逆序 `dispose`，比 fiber 树可测 |
-| 运行时装配即插件 | `drust-runtime` + `drust-presets` | 预设文件是唯一接线处；8 个 runtime 工厂 |
+| 运行时装配即插件 | `drust-runtime` + `drust-presets` + `drust-plugin-schema` | 预设文件是唯一接线处；19 个 runtime 行/工厂，工具行与能力行同挂主 kernel，所有行有 schema |
+| provider 候选插件化 | `drust-llm-catalog` + `drust-llm-*` | runtime 不再硬编码厂商列表；新 provider = 新 crate + 候选注册 + 行 |
+| 循环本身是插件 | `drust-agent::agent` + `runtime-agent` | 生产唯一 `AgentLoop` 实现；`Agent` trait / `AgentFactory` 支持装配期替换 |
 | 执行器 seam | `drust-agent::executor` | 分批/并行/超时/截断在 executor，loop 只是状态机 |
 | 工具效应 | `drust-tools::ToolEffect` | 工具不写日志，由 loop 写 `todo.written` 等 |
 | 审批 fail-closed | `drust-agent::approval` | 无 UI 时拒绝；超时 `unavailable` |
@@ -95,6 +98,26 @@ B1–B10 提交后做了一轮独立复核（`docs/REVIEW-B1-B10.md`），结论
 | 子代理进度第二轮丢 | 缓存命中时 `set_progress_bus(bus)`；`Lagged` 独立事件；`run --stream` | `drust-team/tests/progress_bus.rs`、`drust-cli/tests/cli.rs` |
 | 定时任务不可注入 | `Clock` + `start_with(interval)`；`schedule_update/cancel`；事件同步 | `apps/desktop` 17 tests |
 
+### 4.4 插件对齐工作单（P1–P13 已完成；P14 拦截链接入中）
+
+一次性工作单已按 AGENT.md §12 删除，结论并进 `ARCHITECTURE.md` §2.18 / §2.38 / §4.1 / §5.1：
+
+| 任务 | 落点 | 验收要点 |
+|---|---|---|
+| P1 runtime-agent 插件 | `runtime-agent` 行 + `AgentService`；headless 删 `build_agent` | `runtime/tests/layers.rs` 装配与降级测试 |
+| P2 Agent trait | `drust-agent::agent`（`Agent`/`AgentFactory`/`AgentSpec`）；team/eval 经工厂 | 第二实现替换测试 `runtime/tests/agent.rs` |
+| P3 策略拆分 | approval/sandbox/asker/compaction/prune/auto-title 六行/服务 | `runtime/tests/services.rs`、删行降级测试 |
+| P4 工具合流主 kernel | 工具行注册进 `ToolHost`；preset 不再自建 kernel；移除 `builtin_registry` 回退 | `runtime/tests/layers.rs`、`presets` 声明式测试 |
+| P5 provider 插件化 | `drust-llm-catalog` 候选注册 + 工厂元数据/schema | `runtime/tests/providers.rs` |
+| P6 team 服务 | `TeamService` + `runtime-team`；移除进程级缓存 | 多 runtime 隔离与委派测试 |
+| P7 PTC 插件化 | `PtcService`/`runtime-ptc`/`CodeRunner` 后端/`tool-run-code` 行；默认关 | `runtime/tests/ptc.rs` |
+| P8 workspace 服务 | `WorkspaceService` + `runtime-workspace` | `runtime/tests/workspace.rs` |
+| P9 goal 服务 | `GoalService` + `runtime-goal`；headless 不内建 goal 循环 | `runtime/tests/layers.rs` goal 测试 |
+| P10 schedule 服务 | `drust-schedule` + `ScheduleService`/`runtime-schedule`；桌面仅 ticker/宿主适配 | `drust-schedule/tests`、桌面 schedule 测试 |
+| P11 MCP host 化 | `McpService` + `runtime-mcp` 拥有连接与工具注册；无空兜底 | `runtime/tests/layers.rs` MCP 测试、B17 测试 |
+| P12 schema/配置收口 | `drust-plugin-schema` 集中 schema；`MissingSchema`；inventory 列全部行 | `runtime/tests/schema.rs`、`presets/tests/inventory.rs` |
+| P13 宿主瘦身/文档 | eval 经预设工具行；清理 legacy 装配与文档 | 本文件 + `ARCHITECTURE.md` + `AGENT.md` |
+
 ## 5. 仍然开放的差距
 
 不再维护「DSH 有什么我们缺什么」的全量清单——它会立刻过时。判断新差距时用这四条验收标准：
@@ -106,10 +129,10 @@ B1–B10 提交后做了一轮独立复核（`docs/REVIEW-B1-B10.md`），结论
 
 尚未做的架构项（按需再做，不要提前）：
 
-- 插件设置页：`plugin_schemas()` 的消费者还没写；
 - 单插件热更：`dispose` 目前是整内核粒度；
 - 第二存储后端（云形态）与跨设备同步；
-- PTC 执行器：没有真实 token 成本压力前不写第二个实现。
+- 父会话团队服务在桌面外的跨轮复用（`RuntimeConfig.team_service` 注入口已有，宿主尚未默认持有）；
+- 动态插件运行时、npm 安装/热重载、客户端 UI 插件运行时：明确非目标。
 
 ## 6. 证据位置
 

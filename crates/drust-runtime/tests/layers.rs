@@ -440,6 +440,23 @@ async fn removing_a_tool_row_removes_its_tools() {
     assert!(runtime.tools.names().contains(&"read_file"));
 }
 
+/// 非 critical 工具行（web / run_code）删掉后只少自己的工具，装配不失败。
+#[tokio::test]
+async fn removing_non_critical_tool_rows_degrades_without_failing() {
+    for (row, tool) in [("tool-web", "web_fetch"), ("tool-run-code", "run_code")] {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = without_row(standard_merged(dir.path()), row);
+        let runtime = Runtime::assemble_with(&base_config(dir.path()), &[bundle])
+            .await
+            .unwrap_or_else(|error| panic!("removing {row} must still assemble: {error}"));
+        assert!(
+            !runtime.tools.names().contains(&tool),
+            "{tool} must be gone"
+        );
+        assert!(runtime.tools.names().contains(&"read_file"));
+    }
+}
+
 /// 工具行挂在主 kernel 上，plugin_schemas() 能看到它们与自己的配置 schema。
 #[tokio::test]
 async fn plugin_schemas_include_tool_rows() {

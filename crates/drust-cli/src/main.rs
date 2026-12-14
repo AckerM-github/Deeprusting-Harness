@@ -507,6 +507,12 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
             })?;
             drust_eval::ReplayProvider::from_jsonl_str(&recordings_text)
                 .map_err(|err| HeadlessError::BadUsage(format!("bad recordings: {err}")))?;
+            // 评测是离线回放：经预设工具行构建工具表，不再走 tools-builtin 的硬编码回退。
+            let preset = config.preset.as_deref().unwrap_or("standard");
+            let tools =
+                drust_presets::tool_registry(Some(&config.data_dir), preset).map_err(|err| {
+                    HeadlessError::Preset(format!("could not build the evaluation tools: {err}"))
+                })?;
             // 录制文件上面已校验过；这里按 case 重新构造 provider，让每个 case 都从回放
             // 开头开始，不共享回放进度。
             let report = drust_eval::run_suite(
@@ -517,9 +523,7 @@ async fn run(cli: Cli) -> Result<ExitCode, HeadlessError> {
                             .expect("recordings were validated before the suite ran"),
                     ) as Arc<dyn LlmProvider>
                 },
-                drust_tools_builtin::builtin_registry().map_err(|err| {
-                    HeadlessError::BadUsage(format!("could not build the built-in tools: {err}"))
-                })?,
+                tools,
             )
             .await;
             if json {

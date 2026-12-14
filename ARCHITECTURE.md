@@ -293,6 +293,10 @@ headless 不再自己决定工具集、MCP、委派、沙箱、提示词，也�
 | AgentPlugin | `runtime-agent` | provider/tools/prompt/approval/sandbox/prune（可选 telemetry/asker/compaction/auto-title/team/mcp） | `AgentService`（`Arc<dyn Agent>`） |
 | ProjectionPlugin | `runtime-projection` | — | `ProjectionService` |
 | McpPlugin | `runtime-mcp` | 工具宿主（可缺省行） | `McpService` + MCP 工具注册进共享 `ToolHost` |
+| WorkspacePlugin | `runtime-workspace` | — | `WorkspaceService`（`workspace_diff` 开关；每轮取 watcher） |
+| GoalPlugin | `runtime-goal` | session（可选） | `GoalService`（active goal 自动续跑，可缺省） |
+| PtcPlugin | `runtime-ptc` | tools（可选 team/mcp） | `PtcService`（`run_code` 执行器与模型可见表；默认关闭） |
+| SchedulePlugin | `runtime-schedule` | — | `ScheduleService`（规则/持久化/触发编排；桌面宿主保留 ticker） |
 
 `Runtime::build(&RuntimeConfig)` / `assemble(&RuntimeConfig)` 只做「provider 兜底 → 按行序调用工厂 →
 `Kernel` 排序 apply → 从服务表读回 `Runtime`」。装配顺序由 `requires()` 拓扑排序保证，写错顺序会被
@@ -302,6 +306,11 @@ kernel 直接拒绝；`Runtime` 保留 kernel 并暴露 agent 等服务，调用
 循环本身也是插件：`drust-agent` 定义 `Agent` trait（run / resume / cancel）与装配声明 `AgentSpec`、
 工厂 `AgentFactory`。生产默认只有 `AgentLoopFactory -> AgentLoop` 一套实现；`RuntimeConfig.agent_factory`
 （或插件行选择的工厂）在装配期替换成另一实现，子代理宿主与评测也经同一个工厂获取循环，不做运行中热换。
+
+每个 runtime 插件都声明非空 `schema()`（统一目录在 `drust-plugin-schema`，与各行的
+`deny_unknown_fields` 配置结构体由测试逐字段对齐）；`RuntimeError::MissingSchema` 拒绝没有 schema 的
+runtime 行。`Runtime::plugin_schemas()` 过滤内部 `HostPlugin`，按应用顺序列出真正行的 schema；
+`drust_presets::inventory` 同样为工具行与 runtime 行填 schema，插件页因此可以编辑全部行。
 
 调用方仍保留两件事，这是边界不是遗漏：provider 怎么造（环境变量/密钥是入口约定）、hooks 怎么接
 （终端/窗口观测是入口职责）。`AgentLoop` 怎么建不再是入口职责。
@@ -414,14 +423,19 @@ provider 回报的 `usage` 只有 token；本地 vLLM / llama.cpp 连成本都�
 - `pause` / `resume` 要求已有目标；`clear` 写 `goal.changed{goal:null,rounds:0}`；
 - 只写 `goal.changed`，`tool.result` 由公共路径补齐（每个 `tool.call` 必有结果这条不变量不破）。
 
-`--goal-rounds N` 让 headless 在**同一轮 run 内**自动续跑：首轮 `Completed` 之后读日志里的 active 目标，
-还有轮次就再发一条「（自动继续 r/N）当前目标：…」的用户消息继续；没有目标就停在一轮。
-续跑的每轮都是新的 run（新 run/turn 事件），不是把多轮揉进一个 run，日志语义不变。
+`--goal-rounds N` 由 `runtime-goal` 行提供的 `GoalService` 驱动：首轮 `Completed` 之后读日志里的
+active 目标，还有轮次就再发一条「（自动继续 r/N）当前目标：…」的用户消息继续；没有目标就停在一轮。
+续跑的每轮都是新的 run（新 run/turn 事件），不是把多轮揉进一个 run，日志语义不变；headless 只调用
+`runtime.goal.drive(...)`，不再内建 goal 过程。删掉 `runtime-goal` 行时 `runtime.goal` 为 `None`，
+退化为单轮（`GoalService` 仍带每轮 workspace 记录钩子）。
 
 ### 2.25 多 provider 注册表：按 kind 构造，配置换线不重编译
 
 `drust-llm` 定义 `ProviderSpec{kind, model, base_url?, api_key?, options}` 与
-`ProviderFactory`/`ProviderRegistry`；注册表按 `kind` 查工厂、构造 `Arc<dyn LlmProvider>`。
+`ProviderFactory`/`ProviderRegistry`；`ProviderFactory` 带 `display_name`/`description`/`config_schema`
+元数据，注册表按 `kind` 查工厂、构造 `Arc<dyn LlmProvider>`。内置候选集中登记在 `drust-llm-catalog`
+（runtime 不再硬编码厂商列表）；`RuntimeConfig.provider_registry` 允许宿主/测试注入整表替换候选。
+新 provider = 新 crate 实现 `ProviderFactory` + 在 catalog 登记候选 +（可选）预设行，不改 runtime/headless。
 内置三家：`openai`（chat/completions）、`deepseek`（复用 OpenAI wire，默认
 `https://api.deepseek.com/v1`）、`anthropic`（原生 Messages API：`message_start` /
 `content_block_delta`(text|thinking|input_json_delta) / `message_delta` / `message_stop`，
@@ -455,14 +469,17 @@ B2 之后 `crates/drust-headless` 只剩"参数 → `RuntimeConfig` → turn dri
 thiserror / tokio（session、llm、tools、projection、sandbox、telemetry 都经 `drust_runtime::drust_*`
 re-export 使用，不再直接依赖）。
 
-`presets/standard.toml` 现在两条腿都写全：四条工具行（`kind = "tool"`，默认）+
-八条运行时行（`kind = "runtime"`：provider / tools / policy / prompt / session /
-projection / telemetry / mcp）。`drust_kernel::PluginKind{Tool, Runtime}` 挂在
+`presets/standard.toml` 现在两条腿都写全：五条工具行（`kind = "tool"`：fs / agent / shell /
+web_fetch / 默认关闭的 run_code）+ 十九条运行时行（`kind = "runtime"`：provider / tools /
+approval / sandbox / team / asker / compaction / prune / auto-title / goal / prompt /
+session / workspace / telemetry / agent / projection / mcp / ptc / schedule）。
+`drust_kernel::PluginKind{Tool, Runtime}` 挂在
 `BundleEntry.kind` 上（`#[serde(default)]`，旧文件照读），`Bundle::merged()` 负责把
 多层叠成一个 bundle，`drust_presets::layers()` 依次叠内置层、用户预设、`plugins.toml`。
-装配由 `drust_runtime::FactoryRegistry::default_registry()` 的 8 个 `RuntimeFactory`
+装配由 `drust_runtime::FactoryRegistry::default_registry()` 的 19 个 `RuntimeFactory`
 完成；`Runtime::assemble_with` 把服务装进 `Services`，`Runtime` 交回
-`session` / `telemetry` / `projection` / `mcp` 四个服务与 `hooks()`、`take_session_writer()`。
+`session` / `telemetry` / `projection` / `mcp` / `agent` / `team` / `workspace` / `goal` /
+`schedule` / `ptc` 等服务与 `hooks()`、`take_session_writer()`。
 
 降级语义是这一节的重点：`runtime-telemetry` 行标了 `critical = false`，删掉它 build 照样成功，
 只是 `telemetry` 与 `hooks()` 为 None、不建 traces/usage，一轮仍然能跑完（测试
@@ -471,16 +488,17 @@ projection / telemetry / mcp）。`drust_kernel::PluginKind{Tool, Runtime}` 挂�
 （测试 `removing_the_session_row_reports_missing_session_service`）。
 
 服务契约是 trait + 实现分离：`SessionStore`/`FsSessionStore` 与 `SessionService`、
-`TelemetryService`（内含 `TelemetryHooks`）、`ProjectionService`、`McpService`。
+`TelemetryService`（内含 `TelemetryHooks`）、`ProjectionService`、`McpService`、
+`TeamService`、`WorkspaceService`、`GoalService`、`ScheduleService`、`PtcService`。
 headless 仍是 turn driver 的宿主（B2a 的决定），但不再知道这些服务怎么造。
 
 ### 2.28 插件契约：可选依赖、能力声明、配置校验、降级报告
 
 `Plugin` 多了三个 additive 的默认实现，旧插件一行不改：
 
-- `optional_requires()`：缺失时该插件被 skip 并记进报告，而不是 build 失败；
-  满足规则是「活跃插件 id」或「活跃插件 `provides()` 里的名字」。skip 用不动点
-  迭代，provider 被 skip 会级联 skip 依赖它的插件。
+- `optional_requires()`：缺失时插件照常 `apply`（自行用 `Ctx::get` 判断降级），不会 build 失败；
+  缺失名记进 `BuildReport::missing_optional`，供插件页/诊断显示降级原因。满足规则是
+  「已挂载插件 id」或「某个插件的 `provides()` 里的名字」；满足时提供方会排在使用方之前。
 - `provides()`：声明自己提供的能力名，供 `optional_requires` 匹配与排序使用。
 - `requires()` 仍是硬依赖：缺失即 `MissingRequirement`，且「mount 了但被 skip」也算缺失。
 
@@ -498,8 +516,8 @@ let (result, report) = builder.build_report();
 JSON Pointer（`/plugins/3/config/model`，`~` 与 `/` 按 RFC 6901 转义），`null` 配置视作 `{}`。
 
 `fail_fast(false)` 让一台插件失败后继续装配，`build_report()` 返回
-`BuildReport { applied, skipped: [{id, missing}], failed: [{id, error}] }`；
-一个都没成功时才是 `NothingApplied`（全部被 optional skip 仍算成功）。
+`BuildReport { applied, skipped（历史字段恒空）, missing_optional: [{id, missing}], failed: [{id, error}] }`；
+一个都没成功时才是 `NothingApplied`。
 
 `Ctx::provide_raw(name, Value)` / `get_raw(name)` 是字符串键的松散通道，与类型化服务表
 是两个命名空间，互不覆盖——用于插件间传「不想为它定义一个 struct」的配置/结果。
@@ -511,11 +529,12 @@ JSON Pointer（`/plugins/3/config/model`，`~` 与 `/` 按 RFC 6901 转义），
 `ChangeStatus` 是 added/modified/deleted/renamed/untracked。非 git 仓库或没装 git 时返回 None，
 整条链静默降级（不是错误）。
 
-`drust_runtime::WorkspaceWatch` 把它接到 turn 上：`new(root)` 先拍首个快照，
-`record(&mut writer)` 在一轮结束后拍第二个，有差异就写一条
-`workspace.changed`（free 关联、fold 替换上一轮的 diff），没有差异什么都不写。
-headless 在 `agent.run` 之后与每个 goal 轮之后调用它；CLI 用 `--no-workspace-diff`、
-配置用 `workspace_diff = false` 关掉（headless 测试关掉，避免脏仓库让事件数不确定）。
+`runtime-workspace` 行提供 `WorkspaceService`（`workspace_diff` 开关来自 `RuntimeConfig` 或行配置），
+`watch_for(&writer)` 每轮按会话 header 的 cwd 取一个新 `WorkspaceWatch`：`new(root)` 先拍首个快照，
+`record(&mut writer)` 在一轮结束后拍第二个，有差异就写一条 `workspace.changed`（free 关联、fold 替换
+上一轮的 diff），没有差异什么都不写。headless 的所有 turn 路径都经 `runtime.workspace` 取 watcher；
+CLI 用 `--no-workspace-diff`、配置用 `workspace_diff = false` 关掉；删掉 `runtime-workspace` 行时
+`runtime.workspace` 为 `None`，不产生 workspace 事件。
 
 投影 `workspace` 把它变成 `{files, additions, deletions}`；桌面检查器里是「工作区改动」
 小节（文件数、增删行、逐文件状态），不写回日志——日志里只有事件本身。
@@ -577,15 +596,18 @@ server 的工具，`apply` 时注册进共享 `ToolHost` 并把 `McpService` 放
 两层：`drust-ptc` 的 `PtcExecutor` 用 node 子进程跑模型写的程序，程序里的每次工具调用
 按逐行 JSON（`{"call":"tool","id","name","arguments"}` → 宿主执行 → `{"id","ok","content"}`）
 回灌给宿主；`AgentLoop` 的工具表同时换成只含 `run_code` 的注册表（`PtcExecutor::registry()`，
-里面的 `RunCodeStub` 被直接调用只会报错，因为真正执行者是 executor）。`allow_all_registered`
+里面的 `RunCodeTool` 被直接调用只会报错，因为真正执行者是 executor）。`allow_all_registered`
 允许程序调用所有已注册工具，但审批与沙箱仍逐次生效；`--ptc` 默认关，开着就需要本机有 node。
+`runtime-ptc` 插件行提供 `PtcService`（`enabled = false` 缺省；`ptc_backend`/`ptc_runners` 可选），
+`tool-run-code` 工具行是 `run_code` 的显式工具声明（默认 `enabled = false`，不改变普通工具表）。
 **不内嵌 JS 运行时**：语言与进程模型是宿主的选择，不是日志格式的选择。
 
 ### 2.33 插件设置页与单插件重载
 
 `drust_presets::inventory(data_dir, name)` 把合并后的每一行原样交给 UI：`PluginRow { id, plugin,
-kind, critical, config, schema }`，工具行真装配一次拿 `Kernel::plugin_schemas()` 与该行的
-applied/skipped/failed（`PluginReport`），运行时行没有 schema。桌面 `plugins_get` 读它，
+kind, critical, config, schema }`，工具行经工具行工厂拿 schema 并做预检，runtime 行从
+`drust-plugin-schema` 的共享目录拿 schema（缺失即报错）；`PluginReport` 列出工具行与 runtime 行的
+applied/skipped/failed。桌面 `plugins_get` 读它，
 `plugins_set` 把改过的行写成**用户层补丁**（`<data>/plugins.toml`，同 id 用 `merge_patch` 就地合并，
 未改的行不写），所以内置预设不动、下一轮对话生效；保存前 UI 会丢弃「原配置里没有的键」的布尔
 默认值，避免把缺省 true 写成 false。
@@ -664,6 +686,31 @@ applied/skipped/failed（`PluginReport`），运行时行没有 schema。桌面 
 
 界面侧（P2）把 `turn-event` 当主路径：按会话归位状态、侧栏显示运行脉冲、检查器「运行中」列出每个
 在跑的会话、审批/提问对话框标注来自哪个会话。
+
+### 2.38 能力皆插件对齐（P1–P13；P14 拦截链随后接入）
+
+L1 **能力插件化**：provider 候选（`drust-llm-catalog`）、工具行、审批、沙箱、提问、压缩、剪枝、
+自动标题、提示词、会话、遥测、投影、MCP、团队、PTC、工作区、目标、计划任务、Agent 循环
+本身都是「预设行 + kernel 插件 + 类型化服务」；新能力 = 新 crate/插件实现 + 工厂注册 + 默认候选/预设
+行，不改 kernel/headless/UI 业务分支。所有行有非空 schema 且与行配置结构体对齐；删非 critical 行
+要么产生明确 `MissingService`/依赖错误，要么按约定降级（工具行缺省、asker/压缩/标题/goal/team/
+workspace/mcp/ptc/telemetry 缺省或关闭），不 panic、不静默假实现。
+
+L2 **循环可扩展**：生产只保留 `AgentLoop` 一套实现，`Agent` trait + `AgentFactory`/`AgentSpec`
+允许编译期/装配期经插件行替换循环；`runtime-agent` 通过服务注入全部依赖，子代理宿主与评测也经同一
+工厂获取循环，不做运行时热换。
+
+扩展机制分工：`RunHooks` **只观察**（流式、进度、用量、遥测），`EventBus` **广播/既有 veto**
+（审批之后、执行之前，否决写 `hook.denied`）；类型化的循环内拦截链由 P14 接入。
+
+明确非目标（写死在这里，免得下次再讨论）：cordis fiber、JS 插件运行时、npm 动态安装/热重载、
+客户端 UI 插件运行时/插槽、第二套生产 agent loop、第二份会话状态、整行覆盖 patch、Tailwind/shadcn。
+
+宿主边界：`drust-headless` / `drust-cli` / `apps/desktop` / `drust-eval` 只做配置、生命周期宿主与调用。
+评测经预设工具行构建工具表（`drust_presets::tool_registry`）与 `AgentLoopFactory`；桌面计划任务保留
+30s ticker 与窗口适配，核心规则/持久化/触发编排在 `drust-schedule`/`ScheduleService`；`drust mcp
+status/restart` 是进程外管理面，直接使用 `drust-mcp` 的 `McpHost`，不装配 runtime。
+
 ## 3. 事件与关联
 
 - envelope：`seq / ts / run_id? / turn_id? / step_id? / trace_id?` + `type` + `data`。
@@ -684,19 +731,19 @@ applied/skipped/failed（`PluginReport`），运行时行没有 schema。桌面 
 - bundle 是 `[[plugins]]` 的层叠：同 id 后层即 patch（`config` 用 JSON Merge Patch 叠、
   `plugin` 变了直接报错），`before` / `after` 与 `requires` 一起参与拓扑排序，
   `critical = false` 的缺失插件告警后跳过。
-- 契约补全（B3）：`optional_requires()` 与 `provides()` 是 additive 的，可选依赖缺失时插件被
-  skip 并级联跳过依赖它的插件（硬依赖缺失仍是错误）；`Builder::validate_config(true)` 用自研
+- 契约补全（B3）：`optional_requires()` 与 `provides()` 是 additive 的，可选依赖缺失时插件照常
+  apply 并把缺失记进 `missing_optional`（硬依赖缺失仍是错误）；`Builder::validate_config(true)` 用自研
   JSON-Schema 子集（type/required/properties/additionalProperties/enum/minimum/maximum）校验配置，
   错误带 plugin id 与 JSON Pointer；`Ctx::provide_raw/get_raw` 提供字符串键的松散通道（与类型化
   服务表分开命名空间）；`fail_fast(false)` + `build_report()` 一次尝试全部插件并报告
-  applied/skipped/failed，全失败才算失败。
+  applied/missing_optional/failed，全失败才算失败。
 
 ### 4.1 presets：bundle 的唯一真实入口
 
 `drust-presets` 只负责声明式预设：读内置 TOML 与两层用户补丁，合并同 id 行并给出
 行清单；它不再自己组 kernel，也不再把工具表塞进第二层 sub-kernel：
 
-1. **内置层**：`presets/standard.toml`（fs + shell）与 `presets/minimal.toml`（只有 fs），
+1. **内置层**：`presets/standard.toml`（全部工具行 + 19 条能力行）与 `presets/minimal.toml`（只有 fs 工具行），
    用 `include_str!` 编译进二进制——预设不需要安装，也不会因为文件丢失而无法启动。
 2. **用户预设**：`<data_dir>/presets/<name>.toml`，同 id 即 patch。
 3. **用户插件**：`<data_dir>/plugins.toml`，最后一层，通常是"关掉某个我不想要的东西"。
@@ -714,12 +761,14 @@ applied/skipped/failed（`PluginReport`），运行时行没有 schema。桌面 
 而 `tool-shell` 的**配置**键叫 `require_approval`（默认 true）——它只声明"这个工具该不该问人"，
 真正问不问由宿主传给 loop 的 `ApprovalPolicy` 决定。两个 `critical` 同义不同责，所以刻意没沿用旧名。
 
-`drust_runtime` 是唯一的使用点：`Runtime::build` 调 `drust_presets::layers()` 把内置层、
+运行时是主要使用点：`Runtime::build` 调 `drust_presets::layers()` 把内置层、
 用户预设与 `plugins.toml` 叠成 bundle；能力行固定来自 standard，`--preset` 只选择工具行
 来自哪个内置预设（缺省 standard）。所有行都挂到同一个主 kernel，按 `FactoryRegistry`
 （runtime 工厂）与 `build_tool_plugin`（工具行工厂）构建，`plugin_schemas()` 因此能看到
 工具行与运行时行的 schema。**预设加载先于 provider 构造**，所以 `--preset nope` 报的是
 "未知预设"而不是"缺少 API Key"。见 §2.27。
+评测（`drust eval`）不启动 runtime，经 `drust_presets::tool_registry(data_dir, preset)` 用同一批
+工具行工厂与 `ToolHost` 构建工具表，再经 `AgentLoopFactory` 跑回放。
 
 ### 4.2 生命周期：清理是登记出来的，不是猜出来的
 
@@ -744,6 +793,7 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
 - 具体工具在 `drust-tools-builtin`，共十六个：read_file / write_file / edit_file / list_dir / shell /
   shell_persistent / working_directory / skill / memory / jobs / todo_write / present /
   `ask_user_question`（由循环代答，见 2.16）/ `web_fetch` / `exit_plan_mode` / `goal`（后两个由循环代答，见 2.23、2.24）。
+  `run_code` 是 `drust-ptc` 提供的可选工具，默认不注册（见 5.1）。
   委派工具（`subagent`/`team`，或异步的 `spawn_agent`/`wait_agent`/`list_agents`/`send_message`/`interrupt_agent`）
   由 `drust-team` 注册，不算内置，见 2.20。
   - `shell_persistent`：同一个命令解释器跨多次调用保持状态（`$x`、`cd`）。哨兵行读退出码，
@@ -763,23 +813,32 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
   而是返回 `ToolEffect{kind, data}`，由 loop 在 `tool.result` 落盘之后追加对应事件：
   `todo.written` / `deliverable.presented`。这样"工具结果"与"状态变化"顺序固定、都可重放。
 
-### 5.1 工具从哪来：三处，都不写日志
+### 5.1 工具从哪来：三类工具行/插件，都写进同一张 `ToolHost`
 
-`drust-headless::build_tools` 是唯一的装配点，顺序固定：
+工具不再经 headless 的 `build_tools` 或第二层工具 sub-kernel 装配：主 kernel 先挂 `presets::HostPlugin`
+提供共享 `ToolHost`，然后按行/插件把工具注册进同一张表，`runtime-tools` 收口成 `ToolsService`
+（共享宿主句柄），`runtime-agent` / `runtime-team` / `runtime-ptc` 在各自 apply 时取快照：
 
-1. **内置**：`drust-tools-builtin` 的十六个工具（shell/shell_persistent 与 jobs start 声明需要确认）；走 preset 时由
-   `tool-fs` / `tool-shell` / `tool-agent` / `tool-web` 四个插件组分别注册，组可单独禁用。
-2. **MCP**（`config.mcp` 且 `<data_dir>/mcp.toml` 存在）：`drust-mcp` 拉起 stdio 服务器、
-   握手、`tools/list`，每个上游工具适配成 `mcp__<server>__<tool>`（名字超 64 字符截断）。
-   宿主、状态尾巴与重连见 §2.31（`drust mcp status` / `restart <NAME>`）。
-3. **委派**（`config.subagents`）：`drust-team` 注册两个工具，**都拿注册前的 registry 快照**，
-   所以子代理能用全部普通工具，却永远拿不到 `subagent` / `team`——嵌套深度由宿主 `with_max_depth` 兜底。
+1. **工具行**（`kind = "tool"`，由 `drust_presets::build_tool_plugin` 构建）：`tool-fs` /
+   `tool-agent` / `tool-shell` / `tool-web` / `tool-run-code`。组可单独禁用或缺省；`tool-run-code`
+   默认 `enabled = false`，普通工具表仍是十六个工具。审批与沙箱声明随工具声明走，执行门禁在 loop。
+2. **MCP**（`runtime-mcp` 行，`mcp` 开关 + `<data_dir>/mcp.toml` 存在）：`drust-mcp` 拉起 stdio 服务器、
+   握手、`tools/list`，每个上游工具适配成 `mcp__<server>__<tool>`（名字超 64 字符截断）。`McpPlugin`
+   在连接期收集工具，apply 时注册进 `ToolHost` 并提供 `McpService`；删行就没有 MCP 能力（无空宿主
+   兜底）。宿主、状态尾巴与重连见 §2.31（`drust mcp status` / `restart <NAME>` 是进程外管理面，
+   直接使用 `drust-mcp` 管理 API，不装配 runtime）。
+3. **委派**（`config.subagents`，`runtime-team` 行）：`drust-team` 的 `TeamPlugin` 在注册子代理工具之前
+   取当前表快照，所以子代理能用全部普通工具（含工具行与 MCP 工具），却永远拿不到 `subagent` / `team`——
+   嵌套深度由宿主 `with_max_depth` 兜底。
    - `subagent {prompt, system?}`：一次一个子任务，返回最终文本；
    - `team {tasks:[{prompt,system?,model?}], max_concurrency?}`：一次多个子任务，`Semaphore` 限并发
      （默认 4，上限 8），结果按请求顺序返回；每个成功子任务返回三条 effect：
      `task.state` → `task.handoff` → `task.handoff.result`（先建 task，fold 才不会记 issue）。
    子代理**继承父的 sandbox 与审批策略**；父轮次取消时，子轮次由同一条 100ms 取消轮询停掉。
    子会话是 `origin=subagent` 的真实日志，但不进侧栏（`list_sessions` 过滤），只在 `task.*` 与检查器里出现。
+
+`runtime-ptc` 开启时模型可见表换成只含 `run_code` 的 `PtcService` 表，程序内工具调用经 `PtcExecutor`
+回到 `ToolHost` 快照并逐次走审批/沙箱；默认关闭。
 
 工具只是"能做什么"的清单；谁能用、要不要确认、并发不安全全是 loop 的判断。
 

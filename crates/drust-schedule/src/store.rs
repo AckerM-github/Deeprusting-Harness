@@ -292,6 +292,8 @@ impl ScheduleStore {
     /// 在调用方 spawn 任何一轮之前先持久化，因此标记与触发之间崩溃也不会重复跑同一个槽位
     /// （代价是可能漏掉这一次，见 ARCHITECTURE §2.30）。
     pub fn take_due(&mut self, now: i64) -> Vec<DueFire> {
+        // 先记下旧表：落盘失败时回滚，绝不把“未持久化”的到期槽位拿去触发。
+        let before = self.schedules.clone();
         let mut fires = Vec::new();
         for schedule in &mut self.schedules {
             if let Some((scheduled_for, missed)) = schedule.due_parts(now) {
@@ -306,6 +308,8 @@ impl ScheduleStore {
         if !fires.is_empty() {
             if let Err(err) = self.persist() {
                 eprintln!("[drust-schedule] cannot persist schedules: {err}");
+                self.schedules = before;
+                return Vec::new();
             }
         }
         fires

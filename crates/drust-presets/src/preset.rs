@@ -6,10 +6,14 @@
 //! 关键不变量：加载只读，缺用户层不算错误，也绝不创建任何文件/目录。
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use drust_kernel::{Bundle, BundleEntry, KernelError, PluginKind};
+use drust_kernel::{Bundle, BundleEntry, Ctx, KernelError, PluginKind, Services};
+use drust_tools::Registry;
 
 use crate::error::PresetError;
+use crate::host::ToolHost;
+use crate::tools::build_tool_plugin;
 
 /// 标准预设，编译期从仓库 `presets/standard.toml` 嵌入二进制。
 const STANDARD_PRESET: &str = include_str!("../../../presets/standard.toml");
@@ -169,6 +173,47 @@ fn layers_with_paths(
 /// 与 [load] 相同。
 pub fn load_with(options: &PresetOptions) -> Result<Preset, PresetError> {
     load(options.data_dir.as_deref(), &options.name)
+}
+
+/// 只按预设的工具行构建一张工具表（评测等不启动 runtime 的宿主）。
+///
+/// 与主 kernel 使用同一批工具行工厂与 [ToolHost]；不读 provider、不写文件。
+/// 非 critical 行缺工厂时跳过，critical 行缺工厂或配置/应用失败返回错误。
+///
+/// # Errors
+///
+/// - [`PresetError::UnknownPreset`] / [`PresetError::Io`] / [`PresetError::Toml`]：同 [load]；
+/// - [`PresetError::Kernel`]：工具行配置非法、应用失败或 critical 行缺工厂。
+pub fn tool_registry(data_dir: Option<&Path>, name: &str) -> Result<Registry, PresetError> {
+    let preset = load(data_dir, name)?;
+    let services = Arc::new(Services::new());
+    let host = ToolHost::new(Registry::new());
+    services.provide(host.clone());
+    for row in preset.tool_rows() {
+        let plugin = match build_tool_plugin(&row.plugin, &row.config)? {
+            Some(plugin) => plugin,
+            None if row.critical => {
+                return Err(PresetError::Kernel(KernelError::Bundle(
+                    drust_kernel::BundleError::MissingFactory {
+                        id: row.id.clone(),
+                        plugin: row.plugin.clone(),
+                    },
+                )))
+            }
+            None => {
+                tracing::warn!(
+                    id = %row.id,
+                    plugin = %row.plugin,
+                    "tool factory is unknown; skipping non-critical row"
+                );
+                continue;
+            }
+        };
+        let ctx = Ctx::new(Arc::clone(&services), plugin.id());
+        plugin.apply(&ctx, &row.config)?;
+    }
+    let registry = host.registry().clone();
+    Ok(registry)
 }
 
 // 用字节串匹配而不是字符串：避免为两个固定名字分配，也保证 match 是常量模式。

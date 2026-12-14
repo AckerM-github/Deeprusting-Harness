@@ -25,7 +25,6 @@ drust-session = { path = "../drust-session" }
 drust-team = { path = "../drust-team" }
 drust-telemetry = { path = "../drust-telemetry" }
 drust-tools = { path = "../drust-tools" }
-drust-tools-builtin = { path = "../drust-tools-builtin" }
 drust-workspace = { path = "../drust-workspace" }
 async-trait.workspace = true
 serde.workspace = true
@@ -38,5 +37,6 @@ tracing.workspace = true
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Time"] }
 
 [dev-dependencies]
+drust-tools-builtin = { path = "../drust-tools-builtin" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
