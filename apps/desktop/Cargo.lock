@@ -962,7 +962,6 @@ dependencies = [
  "drust-team",
  "drust-telemetry",
  "drust-tools",
- "drust-tools-builtin",
  "drust-workspace",
  "serde",
  "serde_json",
