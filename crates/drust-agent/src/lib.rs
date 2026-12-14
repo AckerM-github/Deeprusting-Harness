@@ -8,6 +8,7 @@
 //! 关键不变量：每个决定都基于已落盘事件；日志只有一个写入口，循环不绕过
 //! `SessionWriter` 落盘。
 
+mod agent;
 mod approval;
 mod budget;
 mod compact;
@@ -21,6 +22,8 @@ mod question;
 mod runner;
 mod title;
 
+/// Agent 抽象、装配声明与可替换实现的工厂。
+pub use agent::{Agent, AgentFactory, AgentLoopFactory, AgentSpec};
 /// 审批 seam：审批请求、审批策略与内置 approver。
 pub use approval::{approval_id_for, AllowAll, ApprovalPolicy, ApprovalRequest, Approver, DenyAll};
 /// 预算上限、用量记账与停止原因。

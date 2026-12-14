@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedSender;
 
-use drust_agent::{AgentLoop, RunHooks};
+use drust_agent::{Agent, RunHooks};
 use drust_core::SessionId;
 use drust_runtime::drust_session::{
     EventIds, EventKind, GoalState, Origin, RunStatus, ScheduleFiredData, SessionWriter, TurnReason,
@@ -431,7 +431,7 @@ async fn build_runtime_with_bus(
 async fn drive_goal(
     config: &HeadlessConfig,
     runtime: &drust_runtime::Runtime,
-    agent: &AgentLoop,
+    agent: &dyn Agent,
     writer: &mut SessionWriter,
     watch: &mut WorkspaceWatch,
     mut result: drust_agent::RunResult,

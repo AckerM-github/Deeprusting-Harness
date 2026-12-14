@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use drust_agent::{
-    ApprovalPolicy, Approver, BudgetLimits, CompactionPolicy, DenyAll, PrunePolicy, RunHooks,
-    SharedQuestionAsker, TitlePolicy,
+    AgentFactory, AgentLoopFactory, ApprovalPolicy, Approver, BudgetLimits, CompactionPolicy,
+    DenyAll, PrunePolicy, RunHooks, SharedQuestionAsker, TitlePolicy,
 };
 use drust_kernel::{BundleError, KernelError};
 use drust_llm::{LlmError, LlmProvider, ProviderSpec};
@@ -105,6 +105,11 @@ pub struct RuntimeConfig {
     pub limits: BudgetLimits,
     /// 是否把工具表换成 PTC 的 `run_code`：默认关闭（B19）。
     pub ptc: bool,
+    /// 可替换的 agent 实现工厂；`None` 时用生产默认实现 [AgentLoopFactory]。
+    ///
+    /// 替换发生在装配期（编译期选定的实现），不做运行中热换；子代理与主循环
+    /// 共用同一个工厂。
+    pub agent_factory: Option<Arc<dyn AgentFactory>>,
     /// 子会话的 hooks 工厂；由 embedder 提供，让子 agent 的遥测落到同一账本。
     pub subagent_hooks: Option<drust_team::HooksFactory>,
     /// 子代理进行中进度的会话级总线；None 表示没人观察（只留终态日志）。
@@ -162,6 +167,7 @@ impl RuntimeConfig {
             plan_mode: false,
             limits: BudgetLimits::default(),
             ptc: false,
+            agent_factory: None,
             subagent_hooks: None,
             subagent_progress: None,
             turn_context: None,
@@ -216,6 +222,13 @@ impl RuntimeConfig {
             },
         }
     }
+
+    /// 生效的 agent 实现工厂：注入优先，否则用生产默认实现。
+    pub fn agent_factory(&self) -> Arc<dyn AgentFactory> {
+        self.agent_factory
+            .clone()
+            .unwrap_or_else(|| Arc::new(AgentLoopFactory))
+    }
 }
 
 impl fmt::Debug for RuntimeConfig {
@@ -243,6 +256,7 @@ impl fmt::Debug for RuntimeConfig {
             .field("plan_mode", &self.plan_mode)
             .field("limits", &self.limits)
             .field("ptc", &self.ptc)
+            .field("agent_factory", &self.agent_factory.is_some())
             .field("subagent_hooks", &self.subagent_hooks.is_some())
             .field("subagent_progress", &self.subagent_progress.is_some())
             .field("turn_context", &self.turn_context)

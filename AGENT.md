@@ -87,11 +87,12 @@ core ← session ← kernel / llm / tools ← agent ← runtime / presets ← he
 
 **B8 沙箱 fail-closed**：没有等价隔离设施的平台上，`PathGuardSandbox::run()` 一律拒绝；不许假装执行过。默认权限是 workspace-write，放宽必须显式。
 
-**B9 能力走预设**：新增工具/provider/telemetry/投影的接线点只有预设文件（`presets/*.toml` + `<data-dir>/plugins.toml` 补丁）。不要在 `build_agent`/桌面里写 if 分支给某个能力开后门。
+**B9 能力走预设**：新增工具/provider/telemetry/投影的接线点只有预设文件（`presets/*.toml` + `<data-dir>/plugins.toml` 补丁）。不要在 runtime 装配/桌面里写 if 分支给某个能力开后门。
 
 **B10 桌面是客户端**：UI 不做业务规则；Rust 侧只暴露窄语义命令（见 `apps/desktop/src/commands.rs`）。页面代码里不得出现 `if (window.__TAURI__)`，桥接差异只在 `ui/src/bridge/`。
 
-**B11 不要引入**：cordis fiber / JS 插件运行时 / 整行覆盖 patch / Tailwind / shadcn / 第二套 agent loop / 第二份会话状态。
+**B11 不要引入**：cordis fiber / JS 插件运行时 / 整行覆盖 patch / Tailwind / shadcn / 运行时动态换 agent 循环 / 第二份会话状态。
+生产默认只保留一套 agent 循环实现（`AgentLoop`）；`Agent` trait + `AgentFactory` 只允许在编译期/装配期由插件行选择另一实现，不做运行中热换。
 
 **B12 隐私**：日志与 trace 不记 API key；`model.selected` 只记 kind 与 model；提交前扫 `C:\Users\`、用户名、`sk-`、`ghp_`、`AKIA`。
 

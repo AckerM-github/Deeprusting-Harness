@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use drust_agent::{AgentLoop, RunResult};
+use drust_agent::{AgentFactory, AgentLoopFactory, AgentSpec, RunResult};
 use drust_core::{now_ms, SessionId};
 use drust_llm::LlmProvider;
 use drust_session::{Origin, RunStatus, SessionHeader, SessionWriter};
@@ -132,10 +132,8 @@ pub async fn run_case(case: &Case, provider: Arc<dyn LlmProvider>, tools: Regist
         }
     };
 
-    match AgentLoop::new(provider, REPLAY_MODEL, tools)
-        .run(&mut writer, &case.prompt)
-        .await
-    {
+    let agent = AgentLoopFactory.build(AgentSpec::new(provider, REPLAY_MODEL, tools));
+    match agent.run(&mut writer, &case.prompt).await {
         Ok(run) => outcome_for(case, &run),
         Err(error) => failed_outcome(case, format!("agent run failed: {error}")),
     }

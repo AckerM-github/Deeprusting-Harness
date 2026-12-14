@@ -8,8 +8,8 @@
 use std::sync::Arc;
 
 use drust_agent::{
-    AgentLoop, ApprovalPolicy, BudgetLimits, CompactionPolicy, EventBus, PrunePolicy, RunHooks,
-    SharedQuestionAsker, TitlePolicy, ToolExecutor,
+    Agent, AgentFactory, AgentSpec, ApprovalPolicy, BudgetLimits, CompactionPolicy, EventBus,
+    PrunePolicy, RunHooks, SharedQuestionAsker, TitlePolicy, ToolExecutor,
 };
 use drust_core::SessionId;
 use drust_kernel::{Ctx, Plugin};
@@ -61,7 +61,7 @@ pub struct LlmService(
 #[derive(Clone)]
 pub struct AgentService(
     /// 循环本体；一次装配只有一个，可被多次 run/resume 调用。
-    pub Arc<AgentLoop>,
+    pub Arc<dyn Agent>,
 );
 
 /// 类型化服务：已注册好的工具表。
@@ -186,6 +186,8 @@ impl ToolsPlugin {
                 tools.clone(),
                 config.sessions_dir(),
             )
+            // 子代理与主循环共用同一个实现工厂：替换循环是编译期选项，不能只换一半。
+            .with_agent_factory(config.agent_factory())
             .with_max_depth(2)
             // 子 agent 必须和父 agent 一样受沙箱与审批约束，否则可以用委派绕过。
             .with_approval(config.approval_policy());
@@ -335,6 +337,7 @@ pub struct AgentPlugin {
     limits: BudgetLimits,
     plan_mode: bool,
     ptc: bool,
+    factory: Arc<dyn AgentFactory>,
     event_bus: Option<Arc<EventBus>>,
     observer: Option<Arc<dyn RunHooks>>,
 }
@@ -347,13 +350,14 @@ impl AgentPlugin {
             limits: config.limits,
             plan_mode: config.plan_mode,
             ptc: config.ptc,
+            factory: config.agent_factory(),
             event_bus: config.event_bus.clone(),
             observer: config.observer.clone(),
         }
     }
 
     /// 用注入的服务构造循环；缺必需服务时返回 kernel 的 MissingService。
-    fn assemble(&self, ctx: &Ctx) -> drust_kernel::Result<AgentLoop> {
+    fn assemble(&self, ctx: &Ctx) -> drust_kernel::Result<Arc<dyn Agent>> {
         let provider = ctx.require::<LlmService>()?.0.clone();
         let tools = ctx.require::<ToolsService>()?.0.clone();
         let policy = (*ctx.require::<PolicyService>()?).clone();
@@ -380,37 +384,21 @@ impl AgentPlugin {
         } else {
             (tools, None)
         };
-        let mut agent = AgentLoop::new(provider, self.model.clone(), tools)
-            .with_system(prompt.system)
-            .with_limits(self.limits)
-            .with_turn_context(prompt.turn_context.unwrap_or_default())
-            .with_approval(policy.approval)
-            .with_prune_policy(policy.prune);
-        if let Some(bus) = self.event_bus.clone() {
-            agent = agent.with_event_bus(bus);
-        }
-        if let Some(hooks) = hooks {
-            agent = agent.with_hooks(hooks);
-        }
-        if self.plan_mode {
-            agent = agent.with_plan_mode(true);
-        }
-        if let Some(policy) = policy.compaction {
-            agent = agent.with_compaction(policy);
-        }
-        if let Some(title) = policy.auto_title {
-            agent = agent.with_auto_title(title);
-        }
-        if let Some(sandbox) = policy.sandbox {
-            agent = agent.with_sandbox(sandbox);
-        }
-        if let Some(asker) = policy.asker {
-            agent = agent.with_question_asker(asker);
-        }
-        if let Some(executor) = executor {
-            agent = agent.with_executor(executor);
-        }
-        Ok(agent)
+        let mut spec = AgentSpec::new(provider, self.model.clone(), tools);
+        spec.system = prompt.system;
+        spec.limits = self.limits;
+        spec.turn_context = prompt.turn_context;
+        spec.approval = Some(policy.approval);
+        spec.prune = Some(policy.prune);
+        spec.event_bus = self.event_bus.clone();
+        spec.hooks = hooks;
+        spec.plan_mode = self.plan_mode;
+        spec.compaction = policy.compaction;
+        spec.auto_title = policy.auto_title;
+        spec.sandbox = policy.sandbox;
+        spec.question_asker = policy.asker;
+        spec.executor = executor;
+        Ok(self.factory.build(spec))
     }
 }
 
@@ -434,7 +422,7 @@ impl Plugin for AgentPlugin {
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
         let agent = self.assemble(ctx)?;
-        ctx.provide(AgentService(Arc::new(agent)));
+        ctx.provide(AgentService(agent));
         Ok(())
     }
 }

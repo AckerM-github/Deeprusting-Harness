@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use drust_agent::{
-    AgentLoop, ApprovalPolicy, ApprovalRequest, ContextPlan, EventBus, RunHooks, RunResult,
+    Agent, AgentFactory, AgentLoopFactory, AgentSpec, ApprovalPolicy, ApprovalRequest, ContextPlan,
+    EventBus, RunHooks, RunResult,
 };
 use drust_core::{now_ms, CallId, Message, RunId, SessionId};
 use drust_llm::{LlmProvider, ModelReply};
@@ -56,6 +57,8 @@ pub struct SubagentHost {
     sandbox: Option<Arc<dyn Sandbox>>,
     approval: Option<ApprovalPolicy>,
     event_bus: Option<Arc<EventBus>>,
+    /// 子循环的实现工厂；默认生产唯一实现，装配期可由 runtime 注入替代实现。
+    agent_factory: Arc<dyn AgentFactory>,
 }
 
 impl SubagentHost {
@@ -77,7 +80,14 @@ impl SubagentHost {
             sandbox: None,
             approval: None,
             event_bus: None,
+            agent_factory: Arc::new(AgentLoopFactory),
         }
+    }
+
+    /// 指定子循环的实现工厂；不设置时用生产默认的 [AgentLoopFactory]。
+    pub fn with_agent_factory(mut self, factory: Arc<dyn AgentFactory>) -> Self {
+        self.agent_factory = factory;
+        self
     }
 
     /// 设置允许的最大委派深度，默认 2。
@@ -327,23 +337,15 @@ impl SubagentHost {
             limits,
         } = spec;
         let model = model.unwrap_or_else(|| self.model.clone());
-        let mut agent = AgentLoop::new(self.provider.clone(), model, self.tools.clone())
-            .with_system(system)
-            .with_limits(limits);
-        let hooks = self.compose_hooks(&session_id, progress);
-        if let Some(hooks) = hooks {
-            agent = agent.with_hooks(hooks);
-        }
-        if let Some(sandbox) = &self.sandbox {
-            agent = agent.with_sandbox(Arc::clone(sandbox));
-        }
-        if let Some(policy) = &self.approval {
-            agent = agent.with_approval(policy.clone());
-        }
-        if let Some(bus) = &self.event_bus {
-            // 子代理的工具调用同样受父会话策略约束：否决不执行，只写 hook.denied。
-            agent = agent.with_event_bus(Arc::clone(bus));
-        }
+        let mut spec = AgentSpec::new(self.provider.clone(), model, self.tools.clone());
+        spec.system = system;
+        spec.limits = limits;
+        spec.hooks = self.compose_hooks(&session_id, progress);
+        spec.sandbox = self.sandbox.clone();
+        spec.approval = self.approval.clone();
+        // 子代理的工具调用同样受父会话策略约束：否决不执行，只写 hook.denied。
+        spec.event_bus = self.event_bus.clone();
+        let agent = self.agent_factory.build(spec);
 
         let child_cancel = agent.cancel_handle();
         let mut prompt = prompt;
@@ -359,9 +361,14 @@ impl SubagentHost {
                     break;
                 }
             }
-            let run =
-                Self::run_child_turn(&agent, &mut writer, &prompt, &child_cancel, cancel.as_ref())
-                    .await?;
+            let run = Self::run_child_turn(
+                agent.as_ref(),
+                &mut writer,
+                &prompt,
+                &child_cancel,
+                cancel.as_ref(),
+            )
+            .await?;
             steps = steps.saturating_add(run.steps);
             tool_calls = tool_calls.saturating_add(run.tool_calls);
             input_tokens = input_tokens.saturating_add(run.usage.input_tokens);
@@ -411,7 +418,7 @@ impl SubagentHost {
     /// 子代理用自己的取消句柄，停止方式与用户主动停止一致；调用方的旗标
     /// 每 100ms 轮询一次。
     async fn run_child_turn(
-        agent: &AgentLoop,
+        agent: &dyn Agent,
         writer: &mut SessionWriter,
         prompt: &str,
         child_cancel: &Arc<AtomicBool>,

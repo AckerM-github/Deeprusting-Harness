@@ -273,8 +273,8 @@ pub enum QuestionAnswer { Answered(String), Dismissed, TimedOut, Unavailable }
 
 ### 2.18 运行时装配：能力全是插件
 
-headless 不再自己决定工具集、MCP、委派、沙箱、提示词。`drust-runtime` 把装配拆成四个插件，
-挂在一个 `drust-kernel` 内核上：
+headless 不再自己决定工具集、MCP、委派、沙箱、提示词，也不再自己构造循环。`drust-runtime` 把装配
+拆成插件，挂在一个 `drust-kernel` 内核上：
 
 | 插件 | id | 依赖 | 提供 |
 |---|---|---|---|
@@ -282,13 +282,23 @@ headless 不再自己决定工具集、MCP、委派、沙箱、提示词。`drus
 | ToolsPlugin | `runtime-tools` | provider | `ToolsService`（preset/内置 → MCP → 委派） |
 | PolicyPlugin | `runtime-policy` | tools | `PolicyService`（审批/沙箱/提问/压缩/裁剪/标题） |
 | PromptPlugin | `runtime-prompt` | — | `PromptService`（系统提示 + 每轮上下文） |
+| SessionPlugin | `runtime-session` | — | `SessionService`（会话打开、读取、折叠） |
+| TelemetryPlugin | `runtime-telemetry` | — | `TelemetryService`（遥测 + observer fanout） |
+| AgentPlugin | `runtime-agent` | provider/tools/policy/prompt（可选 telemetry） | `AgentService`（`Arc<dyn Agent>`） |
+| ProjectionPlugin | `runtime-projection` | — | `ProjectionService` |
+| McpPlugin | `runtime-mcp` | — | `McpService`（真正的连接在 tools 行） |
 
-`assemble(&RuntimeConfig)` 只做「provider 兜底 → 三个工厂 → `Kernel::builder().mount×4.build()` →
-从服务表读回 `Runtime`」。装配顺序由 `requires()` 拓扑排序保证，写错顺序会被 kernel 直接拒绝；
-`Runtime` 不持有 `Kernel`，调用方（headless / 桌面）只拿十个值去构造 `AgentLoop`。
+`Runtime::build(&RuntimeConfig)` / `assemble(&RuntimeConfig)` 只做「provider 兜底 → 按行序调用工厂 →
+`Kernel` 排序 apply → 从服务表读回 `Runtime`」。装配顺序由 `requires()` 拓扑排序保证，写错顺序会被
+kernel 直接拒绝；`Runtime` 保留 kernel 并暴露 agent 等服务，调用方（headless / 桌面）从 `runtime.agent`
+取已装配好的循环。
 
-调用方仍保留三件事，这是边界不是遗漏：provider 怎么造（环境变量/密钥是入口约定）、hooks 怎么接
-（终端/窗口观测是入口职责）、`AgentLoop` 怎么建（循环不是插件）。
+循环本身也是插件：`drust-agent` 定义 `Agent` trait（run / resume / cancel）与装配声明 `AgentSpec`、
+工厂 `AgentFactory`。生产默认只有 `AgentLoopFactory -> AgentLoop` 一套实现；`RuntimeConfig.agent_factory`
+（或插件行选择的工厂）在装配期替换成另一实现，子代理宿主与评测也经同一个工厂获取循环，不做运行中热换。
+
+调用方仍保留两件事，这是边界不是遗漏：provider 怎么造（环境变量/密钥是入口约定）、hooks 怎么接
+（终端/窗口观测是入口职责）。`AgentLoop` 怎么建不再是入口职责。
 
 ### 2.19 权限默认：窗口收紧到工作区
 

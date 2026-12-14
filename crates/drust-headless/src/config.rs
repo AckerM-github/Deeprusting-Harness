@@ -287,6 +287,7 @@ impl HeadlessConfig {
             plan_mode: self.plan_mode,
             limits: self.limits,
             ptc: self.ptc,
+            agent_factory: None,
             subagent_hooks: None,
             subagent_progress: None,
             mcp: self.mcp,
