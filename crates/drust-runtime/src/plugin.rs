@@ -16,6 +16,7 @@ use drust_kernel::{Ctx, Plugin};
 use drust_llm::{LlmProvider, ProviderRegistry, ProviderSpec};
 use drust_llm_anthropic::AnthropicFactory;
 use drust_llm_deepseek::DeepSeekFactory;
+use drust_presets::{ToolHost, HOST_PLUGIN_ID};
 use drust_sandbox::{Sandbox, SandboxMode};
 use drust_team::{ParentInfo, ProgressTx, SubagentHost, TeamRuntime};
 use drust_tools::Registry;
@@ -176,19 +177,33 @@ impl Plugin for ProviderPlugin {
     }
 }
 
-/// 工具插件：把 base registry、MCP 工具、subagent 工具合成一张最终表。
+/// 工具插件：在工具行之后收口共享工具表，并合入 MCP / subagent 工具。
+///
+/// 基础工具由主 kernel 上的工具行先注册进 [ToolHost]；本插件在 apply 阶段
+/// （工具行已全部应用）把 MCP 与 subagent 工具补进同一张表，再把最终快照作为
+/// [ToolsService] 交给后续插件（如 runtime-agent）。
 pub struct ToolsPlugin {
-    tools: Registry,
+    config: RuntimeConfig,
+    provider: Arc<dyn LlmProvider>,
+    hooks: Option<drust_team::HooksFactory>,
+    /// 子代理工具的父会话 id；`subagents = false` 时为 `None`。
+    parent: Option<SessionId>,
+    /// 构造期算好的审批策略，供子代理宿主继承。
+    approval: ApprovalPolicy,
+    /// 构造期按配置建好的沙箱，供子代理宿主继承。
+    sandbox: Option<Arc<dyn Sandbox>>,
     /// MCP 宿主；ToolsPlugin 是真正连接 MCP 的地方，所以也由它提供
     /// McpService，runtime-mcp 行只做兜底。
     mcp: McpService,
+    /// 构造期连接 MCP 时拿到的工具；apply 时再合入共享工具表。
+    mcp_tools: Registry,
 }
 
 impl ToolsPlugin {
-    /// 按配置构建最终工具表。
+    /// 按配置准备工具收口参数并连接 MCP。
     ///
-    /// 顺序与历史行为一致：preset/内置 → MCP → subagent；subagent host 收到的
-    /// 是注册之前的工具快照，所以子 agent 永远不能再派生子 agent。
+    /// 基础工具不再在这里构造：它们由主 kernel 上的工具行注册。真正合表发生在
+    /// [Plugin::apply]，那时工具行已全部应用。
     pub async fn build(
         config: &RuntimeConfig,
         provider: &Arc<dyn LlmProvider>,
@@ -205,63 +220,34 @@ impl ToolsPlugin {
         provider: &Arc<dyn LlmProvider>,
         hooks: Option<drust_team::HooksFactory>,
     ) -> Result<Self, RuntimeError> {
-        let mut tools = base_tools(config)?;
-        // 先连 MCP 再注册：连接失败要么按 startup 策略失败，要么进 status。
+        // 先连 MCP：连接失败要么按 startup 策略失败，要么进 status。
         let mcp = McpService(Arc::new(McpRuntime::start(config).await?));
-        mcp.0.register_tools(&mut tools).await?;
-        if config.subagents {
+        let mut mcp_tools = Registry::new();
+        mcp.0.register_tools(&mut mcp_tools).await?;
+        let parent = if config.subagents {
             let session_id = config
                 .session_id
                 .as_deref()
                 .ok_or(RuntimeError::MissingSessionId)?;
-            let parent = SessionId::parse(session_id)
-                .map_err(|error| RuntimeError::InvalidSessionId(error.to_string()))?;
-            let mut host = SubagentHost::new(
-                provider.clone(),
-                config.model.clone(),
-                tools.clone(),
-                config.sessions_dir(),
+            Some(
+                SessionId::parse(session_id)
+                    .map_err(|error| RuntimeError::InvalidSessionId(error.to_string()))?,
             )
-            // 子代理与主循环共用同一个实现工厂：替换循环是编译期选项，不能只换一半。
-            .with_agent_factory(config.agent_factory())
-            .with_max_depth(2)
-            // 子 agent 必须和父 agent 一样受沙箱与审批约束，否则可以用委派绕过。
-            .with_approval(config.approval_policy());
-            if let Some(sandbox) = build_sandbox(&config.sandbox, SandboxBackend::Auto)? {
-                host = host.with_sandbox(sandbox);
-            }
-            if let Some(factory) = hooks {
-                // 每个子会话单独建 hooks：它自带 session_id 与单轮状态，不能共用。
-                host = host.with_hooks_factory(factory);
-            }
-            if let Some(bus) = config.event_bus.clone() {
-                // 子 agent 默认继承父总线：策略 hook 不该靠委派绕过。
-                host = host.with_event_bus(bus);
-            }
-            let host = Arc::new(host);
-            let info = ParentInfo {
-                session_id: parent,
-                depth: 0,
-                cwd: config.cwd.clone(),
-            };
-            if config.async_agents {
-                // 异步委派：每一轮装配都要共享同一个运行时，否则上一轮 spawn 的
-                // 子代理在下一轮的 list/wait 里就消失了。
-                let runtime = team_runtime(
-                    session_id,
-                    Arc::clone(&host),
-                    info.clone(),
-                    config.subagent_progress.clone(),
-                )?;
-                for tool in runtime.tools() {
-                    tools.register(tool)?;
-                }
-            } else {
-                tools.register(host.tool(info.clone()))?;
-            }
-            tools.register(host.team_tool(info))?;
-        }
-        Ok(Self { tools, mcp })
+        } else {
+            None
+        };
+        let approval = config.approval_policy();
+        let sandbox = build_sandbox(&config.sandbox, SandboxBackend::Auto)?;
+        Ok(Self {
+            config: config.clone(),
+            provider: provider.clone(),
+            hooks,
+            parent,
+            approval,
+            sandbox,
+            mcp,
+            mcp_tools,
+        })
     }
 }
 
@@ -271,15 +257,104 @@ impl Plugin for ToolsPlugin {
     }
 
     fn requires(&self) -> &'static [&'static str] {
-        &[PROVIDER_PLUGIN_ID]
+        &[PROVIDER_PLUGIN_ID, HOST_PLUGIN_ID]
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
-        ctx.provide(ToolsService(self.tools.clone()));
+        let host = ctx.require::<ToolHost>()?;
+        let mut tools = host.registry();
+        // MCP 工具先于 subagent 工具进入表里（与历史顺序一致）。
+        for name in self.mcp_tools.names() {
+            if let Some(tool) = self.mcp_tools.get(name) {
+                tools
+                    .register(tool)
+                    .map_err(|source| self.apply_error(source))?;
+            }
+        }
+        if let Some(parent) = &self.parent {
+            // subagent host 收到注册子代理工具之前的快照，所以子 agent 不能再派生子代理。
+            let child_tools = tools.clone();
+            let mut host = SubagentHost::new(
+                self.provider.clone(),
+                self.config.model.clone(),
+                child_tools,
+                self.config.sessions_dir(),
+            )
+            // 子代理与主循环共用同一个实现工厂：替换循环是编译期选项，不能只换一半。
+            .with_agent_factory(self.config.agent_factory())
+            .with_max_depth(2)
+            // 子 agent 必须和父 agent 一样受沙箱与审批约束，否则可以用委派绕过。
+            .with_approval(self.approval.clone());
+            if let Some(sandbox) = &self.sandbox {
+                host = host.with_sandbox(Arc::clone(sandbox));
+            }
+            if let Some(factory) = &self.hooks {
+                // 每个子会话单独建 hooks：它自带 session_id 与单轮状态，不能共用。
+                host = host.with_hooks_factory(factory.clone());
+            }
+            if let Some(bus) = self.config.event_bus.clone() {
+                // 子 agent 默认继承父总线：策略 hook 不该靠委派绕过。
+                host = host.with_event_bus(bus);
+            }
+            let subagent_host = Arc::new(host);
+            let info = ParentInfo {
+                session_id: parent.clone(),
+                depth: 0,
+                cwd: self.config.cwd.clone(),
+            };
+            if self.config.async_agents {
+                // 异步委派：每一轮装配都要共享同一个运行时，否则上一轮 spawn 的
+                // 子代理在下一轮的 list/wait 里就消失了。
+                let session_id = self.config.session_id.as_deref().unwrap_or_default();
+                let runtime = team_runtime(
+                    session_id,
+                    Arc::clone(&subagent_host),
+                    info.clone(),
+                    self.config.subagent_progress.clone(),
+                )
+                .map_err(|error| self.apply_error(error))?;
+                for tool in runtime.tools() {
+                    tools
+                        .register(tool)
+                        .map_err(|source| self.apply_error(source))?;
+                }
+            } else {
+                tools
+                    .register(subagent_host.tool(info.clone()))
+                    .map_err(|source| self.apply_error(source))?;
+            }
+            tools
+                .register(subagent_host.team_tool(info))
+                .map_err(|source| self.apply_error(source))?;
+        }
+        let final_tools = tools.clone();
+        drop(tools);
+        ctx.provide(ToolsService(final_tools));
         ctx.provide(self.mcp.clone());
         Ok(())
     }
 }
+
+impl ToolsPlugin {
+    // 把收口阶段的工具/子代理装配错误统一包成带插件 id 的 Apply 失败。
+    fn apply_error(&self, error: impl std::fmt::Display + 'static) -> drust_kernel::KernelError {
+        drust_kernel::KernelError::Apply {
+            id: TOOLS_PLUGIN_ID.to_string(),
+            source: Box::new(ApplySource(error.to_string())),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ApplySource(String);
+
+impl std::fmt::Display for ApplySource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ApplySource {}
 
 /// 审批插件：把声明式审批档位放进服务表。
 pub struct ApprovalPlugin {
@@ -734,14 +809,4 @@ fn team_runtime(
     };
     table.insert(session_id.to_string(), Arc::clone(&runtime));
     Ok(runtime)
-}
-
-/// 基础工具表：preset 的工具，或内置四组。
-fn base_tools(config: &RuntimeConfig) -> Result<Registry, RuntimeError> {
-    match &config.preset {
-        Some(name) => Ok(drust_presets::load(Some(&config.data_dir), name)
-            .map_err(|error| RuntimeError::Preset(error.to_string()))?
-            .tools()),
-        None => Ok(drust_tools_builtin::builtin_registry()?),
-    }
 }

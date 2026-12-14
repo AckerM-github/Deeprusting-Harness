@@ -13,8 +13,8 @@ use serde_json::Value;
 
 use crate::PresetError;
 
-/// 提供 [ToolHost] 的内部插件 id。
-pub(crate) const HOST_PLUGIN_ID: &str = "preset-host";
+/// 提供 [ToolHost] 的宿主插件 id；工具插件都显式依赖它。
+pub const HOST_PLUGIN_ID: &str = "preset-host";
 
 /// 持有工具表的 kernel 服务，工具插件都往这里注册。
 ///
@@ -56,11 +56,11 @@ impl ToolHost {
     }
 }
 
-/// 安装一个空 [ToolHost] 服务的内部插件。
+/// 安装一个空 [ToolHost] 服务的宿主插件。
 ///
-/// 它先于所有预设行挂载，保证工具插件在第一次 [Plugin::apply] 时就能取到该服务。
-/// 它不贡献任何工具，且对 [crate::Preset::ids] 隐藏。
-pub(crate) struct HostPlugin;
+/// 由装配器（runtime）在主 kernel 上挂载一次，保证工具插件在第一次
+/// [Plugin::apply] 时就能取到该服务。它不贡献任何工具。
+pub struct HostPlugin;
 
 impl Plugin for HostPlugin {
     fn id(&self) -> &'static str {

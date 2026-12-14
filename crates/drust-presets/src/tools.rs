@@ -10,12 +10,12 @@ use std::sync::Arc;
 use drust_kernel::{Ctx, KernelError, Plugin, Registry as FactoryRegistry, Result as KernelResult};
 use drust_tools::{Result as ToolResult, Tool, ToolContext, ToolOutcome};
 use drust_tools_builtin::{
-    AskUserQuestion, EditFile, Jobs, ListDir, Memory, PersistentShell, Present, ReadFile, Shell,
-    Skill, TodoWrite, WebFetch, WorkingDirectory, WriteFile,
+    AskUserQuestion, EditFile, ExitPlanMode, Goal, Jobs, ListDir, Memory, PersistentShell, Present,
+    ReadFile, Shell, Skill, TodoWrite, WebFetch, WorkingDirectory, WriteFile,
 };
 use serde_json::{json, Value};
 
-use crate::host::ToolHost;
+use crate::host::{ToolHost, HOST_PLUGIN_ID};
 
 /// 文件工具组的插件 id。
 const FS_PLUGIN_ID: &str = "tool-fs";
@@ -66,6 +66,10 @@ impl Default for FsTools {
 impl Plugin for FsTools {
     fn id(&self) -> &'static str {
         FS_PLUGIN_ID
+    }
+
+    fn requires(&self) -> &'static [&'static str] {
+        &[HOST_PLUGIN_ID]
     }
 
     fn schema(&self) -> Option<Value> {
@@ -140,6 +144,10 @@ impl Plugin for ShellTools {
         SHELL_PLUGIN_ID
     }
 
+    fn requires(&self) -> &'static [&'static str] {
+        &[HOST_PLUGIN_ID]
+    }
+
     fn schema(&self) -> Option<Value> {
         Some(json!({
             "type": "object",
@@ -203,6 +211,10 @@ impl Plugin for AgentTools {
         AGENT_PLUGIN_ID
     }
 
+    fn requires(&self) -> &'static [&'static str] {
+        &[HOST_PLUGIN_ID]
+    }
+
     fn schema(&self) -> Option<Value> {
         Some(json!({
             "type": "object",
@@ -224,6 +236,8 @@ impl Plugin for AgentTools {
         let tools = vec![
             Arc::new(AskUserQuestion) as Arc<dyn Tool>,
             Arc::new(EditFile) as Arc<dyn Tool>,
+            Arc::new(ExitPlanMode) as Arc<dyn Tool>,
+            Arc::new(Goal) as Arc<dyn Tool>,
             Arc::new(TodoWrite) as Arc<dyn Tool>,
             Arc::new(Present) as Arc<dyn Tool>,
             Arc::new(WorkingDirectory) as Arc<dyn Tool>,
@@ -263,6 +277,10 @@ impl Default for WebTools {
 impl Plugin for WebTools {
     fn id(&self) -> &'static str {
         WEB_PLUGIN_ID
+    }
+
+    fn requires(&self) -> &'static [&'static str] {
+        &[HOST_PLUGIN_ID]
     }
 
     fn schema(&self) -> Option<Value> {
@@ -324,6 +342,35 @@ pub(crate) fn factory_registry() -> FactoryRegistry {
     registry.register("web_fetch", Arc::new(web_fetch_factory));
     registry.register("noop", Arc::new(noop_factory));
     registry
+}
+
+/// 本 crate 提供的内置工具行工厂名，已排序。
+pub fn tool_factory_names() -> Vec<&'static str> {
+    vec!["agent", "fs", "noop", "shell", "web_fetch"]
+}
+
+/// 按工厂名构建一个工具行插件；未知工厂返回 `Ok(None)`，配置错误返回
+/// kernel 错误（`Apply` / `Config`）。
+///
+/// 这是 runtime 把工具行挂到主 kernel 的唯一入口：drust-presets 不再自己组
+/// kernel，也不再把工具表塞进第二层 sub-kernel。
+///
+/// # Errors
+///
+/// 行配置无法解析时返回带插件 id 的 [drust_kernel::KernelError]。
+pub fn build_tool_plugin(
+    plugin: &str,
+    config: &Value,
+) -> Result<Option<Box<dyn Plugin>>, KernelError> {
+    let built = match plugin {
+        "fs" => fs_factory(config),
+        "shell" => shell_factory(config),
+        "agent" => agent_factory(config),
+        "web_fetch" => web_fetch_factory(config),
+        "noop" => noop_factory(config),
+        _ => return Ok(None),
+    }?;
+    Ok(Some(built))
 }
 
 fn fs_factory(config: &Value) -> KernelResult<Box<dyn Plugin>> {

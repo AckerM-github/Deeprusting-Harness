@@ -55,9 +55,10 @@ pub struct PluginInventory {
 
 /// 读出预设的插件清单。
 ///
-/// 工具行会真装配一次（只读、不建文件），因此 schema 与运行期完全一致；
-/// 运行时行只列配置，schema 恒为 None——它们的 apply 需要 provider 等真实服务，
-/// 不在这个只读视图里做。装配失败时 report.error 带错误文本，行清单仍返回。
+/// 工具行会通过工具行工厂构建一次插件（只读、不建文件）以取到与运行期一致的
+/// schema；运行时行只列配置，schema 目前恒为 None（它们的 apply 需要 provider
+/// 等真实服务，由运行时装配器负责）。工具行工厂缺失或配置非法时 report.error
+/// 带错误文本，行清单仍返回。
 ///
 /// # Errors
 ///
@@ -79,22 +80,33 @@ pub fn inventory(data_dir: Option<&Path>, name: &str) -> Result<PluginInventory,
         .collect();
 
     let mut report = PluginReport::default();
-    match preset::load(data_dir, name) {
-        Ok(loaded) => {
-            let kernel = loaded.kernel();
-            report.applied = kernel.applied().iter().map(|id| id.to_string()).collect();
-            for (id, schema) in kernel.plugin_schemas() {
-                if let Some(row) = rows.iter_mut().find(|row| row.id == id) {
-                    row.schema = schema;
-                }
+    for row in &mut rows {
+        if row.kind != "tool" {
+            continue;
+        }
+        match crate::tools::build_tool_plugin(&row.plugin, &row.config) {
+            Ok(Some(plugin)) => {
+                row.schema = plugin.schema();
+                report.applied.push(row.id.clone());
             }
-            for row in &rows {
-                if row.kind == "tool" && !report.applied.iter().any(|id| id == &row.id) {
+            Ok(None) => {
+                if row.critical {
+                    if report.error.is_none() {
+                        report.error = Some(format!(
+                            "missing tool factory {} for row {}",
+                            row.plugin, row.id
+                        ));
+                    }
+                } else {
                     report.skipped.push(row.id.clone());
                 }
             }
+            Err(error) => {
+                if report.error.is_none() {
+                    report.error = Some(error.to_string());
+                }
+            }
         }
-        Err(error) => report.error = Some(error.to_string()),
     }
 
     Ok(PluginInventory {

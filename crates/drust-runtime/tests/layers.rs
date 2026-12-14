@@ -426,6 +426,100 @@ async fn removing_the_session_row_reports_missing_session_service() {
     }
 }
 
+/// 显式删掉一条工具行：它的工具从最终工具表里消失，其余工具不受影响。
+#[tokio::test]
+async fn removing_a_tool_row_removes_its_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = without_row(standard_merged(dir.path()), "tool-shell");
+    let runtime = Runtime::assemble_with(&base_config(dir.path()), &[bundle])
+        .await
+        .expect("without tool-shell still assembles");
+
+    assert!(!runtime.tools.names().contains(&"shell"));
+    assert!(!runtime.tools.names().contains(&"shell_persistent"));
+    assert!(runtime.tools.names().contains(&"read_file"));
+}
+
+/// 工具行挂在主 kernel 上，plugin_schemas() 能看到它们与自己的配置 schema。
+#[tokio::test]
+async fn plugin_schemas_include_tool_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::build(&base_config(dir.path()))
+        .await
+        .expect("standard runtime");
+    let schemas = runtime.plugin_schemas();
+
+    for id in ["tool-fs", "tool-shell", "tool-agent", "tool-web"] {
+        let (_, schema) = schemas
+            .iter()
+            .find(|(plugin, _)| *plugin == id)
+            .unwrap_or_else(|| panic!("missing schema for {id}"));
+        assert!(schema.is_some(), "{id} must expose its schema");
+    }
+    assert!(
+        schemas.iter().any(|(plugin, _)| *plugin == "runtime-agent"),
+        "runtime rows stay visible too"
+    );
+}
+
+/// 用户层通过数据目录 patch 工具行：禁用 shell 组后工具表里不再有 shell。
+#[tokio::test]
+async fn a_data_dir_preset_layer_can_disable_a_tool_group() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("presets")).unwrap();
+    std::fs::write(
+        dir.path().join("presets/standard.toml"),
+        r#"
+[[plugins]]
+id = "tool-shell"
+plugin = "shell"
+
+[plugins.config]
+enabled = false
+"#,
+    )
+    .unwrap();
+
+    let runtime = Runtime::build(&base_config(dir.path()))
+        .await
+        .expect("patched standard runtime");
+    assert!(!runtime.tools.names().contains(&"shell"));
+    assert!(runtime.tools.names().contains(&"read_file"));
+}
+
+/// 未知排序目标明确报错并定位到用户层文件与行号。
+#[tokio::test]
+async fn an_unknown_order_target_is_reported_with_its_file_and_line() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("plugins.toml"),
+        "[[plugins]]\nid = \"tool-fs\"\nplugin = \"fs\"\nbefore = [\"not-a-plugin\"]\n",
+    )
+    .unwrap();
+
+    let error = Runtime::build(&base_config(dir.path()))
+        .await
+        .expect_err("unknown order target must fail");
+    match error {
+        RuntimeError::KernelAt {
+            failure,
+            path,
+            line,
+        } => {
+            assert!(path.ends_with("plugins.toml"), "{path:?}");
+            assert_eq!(line, 2);
+            match *failure {
+                KernelError::UnknownOrderTarget { plugin, target } => {
+                    assert_eq!(plugin, "tool-fs");
+                    assert_eq!(target, "not-a-plugin");
+                }
+                other => panic!("unexpected kernel error: {other}"),
+            }
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
 /// 删掉可缺省的上下文策略行：对应能力按约定降级为关闭/无人可问，其余照常运行。
 #[tokio::test]
 async fn removing_optional_policy_rows_degrades_explicitly() {

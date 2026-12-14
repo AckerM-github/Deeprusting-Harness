@@ -194,6 +194,7 @@ async fn the_kernel_applies_plugins_in_dependency_order() {
 
     // 故意把挂载顺序打乱：依赖顺序必须由 requires 决定，而不是由挂载顺序。
     let kernel = Kernel::builder()
+        .mount(Mounted::bare(drust_presets::HostPlugin))
         .mount(Mounted::bare(agent))
         .mount(Mounted::bare(prompt))
         .mount(Mounted::bare(prune))
@@ -208,6 +209,7 @@ async fn the_kernel_applies_plugins_in_dependency_order() {
     assert_eq!(
         applied,
         vec![
+            drust_presets::HOST_PLUGIN_ID,
             PROVIDER_PLUGIN_ID,
             TOOLS_PLUGIN_ID,
             PROMPT_PLUGIN_ID,
@@ -237,6 +239,7 @@ async fn dispose_clears_every_runtime_service() {
     let agent = AgentPlugin::build(&config);
 
     let mut kernel = Kernel::builder()
+        .mount(Mounted::bare(drust_presets::HostPlugin))
         .mount(Mounted::bare(ProviderPlugin::new(provider)))
         .mount(Mounted::bare(tools))
         .mount(Mounted::bare(approval))

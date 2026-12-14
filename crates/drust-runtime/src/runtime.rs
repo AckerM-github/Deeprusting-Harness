@@ -20,7 +20,7 @@ use crate::plugin::{
     default_provider_registry, AgentService, ApprovalService, AskerService, AutoTitleService,
     CompactionService, LlmService, PromptService, PruneService, SandboxService, ToolsService,
     AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID,
-    TELEMETRY_PLUGIN_ID,
+    TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID,
 };
 use crate::projection::ProjectionService;
 use crate::session::{FsSessionStore, SessionService};
@@ -243,13 +243,13 @@ impl Runtime {
         self.kernel.plugin_schemas()
     }
 
-    /// 用内置 standard 能力层装配运行时。
+    /// 用内置能力层与选中的工具预设装配运行时。
     ///
-    /// 能力层固定走 standard：preset 字段只决定工具集，不决定能力插件；否则
-    /// minimal 之类没有 runtime 行的 preset 会导致缺少会话等服务。
+    /// 能力行固定来自 `standard`（否则 minimal 之类没有 runtime 行会缺服务）；
+    /// `preset` 字段决定工具行来自哪个内置预设（缺省 standard，`minimal` 只装
+    /// 文件工具）。工具行与能力行都挂到同一个主 kernel 上。
     pub async fn build(config: &RuntimeConfig) -> Result<Runtime, RuntimeError> {
-        let layers = drust_presets::layers(Some(&config.data_dir), "standard")
-            .map_err(|error| RuntimeError::Preset(error.to_string()))?;
+        let layers = layers_for_runtime(config)?;
         Self::assemble_with(config, &layers).await
     }
 
@@ -263,16 +263,15 @@ impl Runtime {
     ) -> Result<Runtime, RuntimeError> {
         let providers = default_provider_registry();
         let merged = Bundle::merged(layers)?;
-        let rows: Vec<&BundleEntry> = merged
-            .plugins
-            .iter()
-            .filter(|row| row.kind == PluginKind::Runtime)
-            .collect();
+        let rows: Vec<&BundleEntry> = merged.plugins.iter().collect();
 
         // provider 行可以改 kind/model/base_url/api_key：先看这一行，再回退到注入
         // 实例或 provider_spec。会话 header、子代理与工具都用解析后的模型名，
         // 否则「只改预设就换模型」只会换掉 LlmService。
-        let row_provider = match rows.iter().find(|row| row.plugin == PROVIDER_PLUGIN_ID) {
+        let row_provider = match rows
+            .iter()
+            .find(|row| row.kind == PluginKind::Runtime && row.plugin == PROVIDER_PLUGIN_ID)
+        {
             Some(row) => provider_from_row(config, &providers, &row.config)?,
             None => None,
         };
@@ -296,7 +295,9 @@ impl Runtime {
 
         effective.session_id = Some(session_id.clone());
 
-        let has_telemetry = rows.iter().any(|row| row.plugin == TELEMETRY_PLUGIN_ID);
+        let has_telemetry = rows
+            .iter()
+            .any(|row| row.kind == PluginKind::Runtime && row.plugin == TELEMETRY_PLUGIN_ID);
         let hooks = config.subagent_hooks.clone().or_else(|| {
             has_telemetry.then(|| subagent_hooks(&effective, provider.name(), &session_id))
         });
@@ -317,23 +318,49 @@ impl Runtime {
                     id: row.id.clone(),
                 }));
             }
-            let Some(factory) = registry.get(&row.plugin) else {
-                if row.critical {
-                    return Err(RuntimeError::Bundle(
-                        drust_kernel::BundleError::MissingFactory {
-                            id: row.id.clone(),
-                            plugin: row.plugin.clone(),
-                        },
-                    ));
+            let plugin: Box<dyn Plugin> = match row.kind {
+                PluginKind::Runtime => {
+                    let Some(factory) = registry.get(&row.plugin) else {
+                        if row.critical {
+                            return Err(RuntimeError::Bundle(
+                                drust_kernel::BundleError::MissingFactory {
+                                    id: row.id.clone(),
+                                    plugin: row.plugin.clone(),
+                                },
+                            ));
+                        }
+                        tracing::warn!(
+                            id = %row.id,
+                            plugin = %row.plugin,
+                            "runtime plugin factory is unknown; skipping non-critical row"
+                        );
+                        continue;
+                    };
+                    factory.build(&env, &row.config).await?
                 }
-                tracing::warn!(
-                    id = %row.id,
-                    plugin = %row.plugin,
-                    "runtime plugin factory is unknown; skipping non-critical row"
-                );
-                continue;
+                PluginKind::Tool => {
+                    match drust_presets::build_tool_plugin(&row.plugin, &row.config) {
+                        Ok(Some(plugin)) => plugin,
+                        Ok(None) => {
+                            if row.critical {
+                                return Err(RuntimeError::Bundle(
+                                    drust_kernel::BundleError::MissingFactory {
+                                        id: row.id.clone(),
+                                        plugin: row.plugin.clone(),
+                                    },
+                                ));
+                            }
+                            tracing::warn!(
+                                id = %row.id,
+                                plugin = %row.plugin,
+                                "tool plugin factory is unknown; skipping non-critical row"
+                            );
+                            continue;
+                        }
+                        Err(failure) => return Err(locate_runtime_failure(config, failure)),
+                    }
+                }
             };
-            let plugin = factory.build(&env, &row.config).await?;
             if plugin.id() != row.id {
                 return Err(RuntimeError::Bundle(
                     drust_kernel::BundleError::IdMismatch {
@@ -351,7 +378,10 @@ impl Runtime {
             .collect();
         // 非 critical 行失败只记进报告并继续，critical 行失败则中止并回滚；
         // 这样删掉 runtime-telemetry 之类可选能力仍能起运行时。
-        let mut builder = Kernel::builder().fail_fast(false);
+        // 共享工具宿主必须先于工具行应用；工具行都通过 requires 显式依赖它。
+        let mut builder = Kernel::builder()
+            .fail_fast(false)
+            .mount_critical(Mounted::bare(drust_presets::HostPlugin), true);
         for (row, plugin) in built {
             builder = builder.mount_critical(
                 Mounted {
@@ -363,39 +393,38 @@ impl Runtime {
             for target in &row.before {
                 match static_ids.get(target.as_str()) {
                     Some(id) => builder = builder.order_hint(id, ""),
-                    None => tracing::warn!(
-                        id = %row.id,
-                        target = %target,
-                        "runtime order hint points at a plugin that was not built"
-                    ),
+                    None => {
+                        let failure = drust_kernel::KernelError::UnknownOrderTarget {
+                            plugin: row.id.clone(),
+                            target: target.clone(),
+                        };
+                        return Err(locate_runtime_failure(config, failure));
+                    }
                 }
             }
             for target in &row.after {
                 match static_ids.get(target.as_str()) {
                     Some(id) => builder = builder.order_hint("", id),
-                    None => tracing::warn!(
-                        id = %row.id,
-                        target = %target,
-                        "runtime order hint points at a plugin that was not built"
-                    ),
+                    None => {
+                        let failure = drust_kernel::KernelError::UnknownOrderTarget {
+                            plugin: row.id.clone(),
+                            target: target.clone(),
+                        };
+                        return Err(locate_runtime_failure(config, failure));
+                    }
                 }
+            }
+            // 工具行必须先于 runtime-tools 收口工具表（不论用户层把它们声明在
+            // 哪一行；runtime-tools 缺失时它本来就会在依赖检查里报错）。
+            if row.kind == PluginKind::Tool
+                && row.id != TOOLS_PLUGIN_ID
+                && static_ids.contains_key(TOOLS_PLUGIN_ID)
+            {
+                builder = builder.order_hint(TOOLS_PLUGIN_ID, "");
             }
         }
         let (kernel, _report) = builder.build_report();
-        let kernel = kernel.map_err(|failure| {
-            match drust_presets::locate_failure_in_layers(
-                Some(&config.data_dir),
-                "standard",
-                &failure,
-            ) {
-                Some((path, line)) => RuntimeError::KernelAt {
-                    failure: Box::new(failure),
-                    path,
-                    line,
-                },
-                None => RuntimeError::Kernel(failure),
-            }
-        })?;
+        let kernel = kernel.map_err(|failure| locate_runtime_failure(config, failure))?;
         Self::from_kernel(kernel, Some(writer))
     }
 }
@@ -423,4 +452,59 @@ fn resolve_provider(
         .as_ref()
         .ok_or(RuntimeError::MissingProvider)?;
     providers.build(spec).map_err(RuntimeError::Provider)
+}
+
+/// 组装本次运行时使用的层：能力行始终来自 standard，工具行来自选中的预设。
+///
+/// 选择标准预设时直接使用 capability 层（含用户补丁）；选择其它预设时把
+/// standard 里的 runtime 行与该预设里的 tool 行拼在一起，两个方向都保留用户
+/// 层（`presets/<name>.toml` 与 `plugins.toml`）的补丁。
+fn layers_for_runtime(config: &RuntimeConfig) -> Result<Vec<Bundle>, RuntimeError> {
+    let capability = drust_presets::layers(Some(&config.data_dir), "standard")
+        .map_err(|error| RuntimeError::Preset(error.to_string()))?;
+    let selected = config.preset.as_deref().unwrap_or("standard");
+    if selected == "standard" {
+        return Ok(capability);
+    }
+    let tools = drust_presets::layers(Some(&config.data_dir), selected)
+        .map_err(|error| RuntimeError::Preset(error.to_string()))?;
+    let runtime_layers = capability.into_iter().map(|layer| Bundle {
+        plugins: layer
+            .plugins
+            .into_iter()
+            .filter(|row| row.kind == PluginKind::Runtime)
+            .collect(),
+    });
+    let tool_layers = tools.into_iter().map(|layer| Bundle {
+        plugins: layer
+            .plugins
+            .into_iter()
+            .filter(|row| row.kind == PluginKind::Tool)
+            .collect(),
+    });
+    Ok(runtime_layers.chain(tool_layers).collect())
+}
+
+// kernel 失败时尽量映射回用户层文件与行号；先按选中的预设找，再退回 standard。
+fn locate_runtime_failure(
+    config: &RuntimeConfig,
+    failure: drust_kernel::KernelError,
+) -> RuntimeError {
+    let selected = config.preset.as_deref().unwrap_or("standard");
+    let mut names = vec![selected];
+    if selected != "standard" {
+        names.push("standard");
+    }
+    for name in names {
+        if let Some((path, line)) =
+            drust_presets::locate_failure_in_layers(Some(&config.data_dir), name, &failure)
+        {
+            return RuntimeError::KernelAt {
+                failure: Box::new(failure),
+                path,
+                line,
+            };
+        }
+    }
+    RuntimeError::Kernel(failure)
 }

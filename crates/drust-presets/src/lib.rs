@@ -27,8 +27,8 @@ pub mod tools;
 
 /// 预设加载/装配错误。
 pub use error::PresetError;
-/// 持有共享工具表的 kernel 服务。
-pub use host::ToolHost;
+/// 持有共享工具表的 kernel 服务与提供它的宿主插件。
+pub use host::{HostPlugin, ToolHost, HOST_PLUGIN_ID};
 /// 宿主展示插件清单、写回用户层补丁用的类型与入口。
 pub use inventory::{
     inventory, save_plugin_patch, PluginInventory, PluginPatch, PluginReport, PluginRow,
@@ -38,8 +38,8 @@ pub use preset::{
     builtin_names, layers, load, load_with, locate_failure_in_layers, locate_plugin_line, Preset,
     PresetOptions,
 };
-/// 本 crate 内置的工具插件组。
-pub use tools::{FsTools, NoopPlugin, ShellTools, WebTools};
+/// 本 crate 内置的工具插件组与工具行工厂入口。
+pub use tools::{build_tool_plugin, tool_factory_names, FsTools, NoopPlugin, ShellTools, WebTools};
 
 /// 本 crate 随附预设所用的插件工厂注册表。
 ///

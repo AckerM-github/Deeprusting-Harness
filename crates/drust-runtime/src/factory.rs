@@ -168,7 +168,6 @@ where
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ToolsRowConfig {
-    preset: Option<String>,
     subagents: Option<bool>,
     async_agents: Option<bool>,
     mcp: Option<bool>,
@@ -374,9 +373,6 @@ impl RuntimeFactory for ToolsFactory {
     async fn build(&self, env: &BuildEnv, config: &Value) -> Result<Box<dyn Plugin>, RuntimeError> {
         let row: ToolsRowConfig = row_config(TOOLS_PLUGIN_ID, config)?;
         let mut config = env.config.clone();
-        if let Some(preset) = row.preset {
-            config.preset = Some(preset);
-        }
         if let Some(subagents) = row.subagents {
             config.subagents = subagents;
         }

@@ -279,7 +279,7 @@ headless 不再自己决定工具集、MCP、委派、沙箱、提示词，也�
 | 插件 | id | 依赖 | 提供 |
 |---|---|---|---|
 | ProviderPlugin | `runtime-provider` | — | `LlmService` |
-| ToolsPlugin | `runtime-tools` | provider | `ToolsService`（preset/内置 → MCP → 委派） |
+| ToolsPlugin | `runtime-tools` | provider + 工具宿主 | `ToolsService`（工具行 → MCP → 委派的最终收口） |
 | ApprovalPlugin | `runtime-approval` | — | `ApprovalService`（审批策略） |
 | SandboxPlugin | `runtime-sandbox` | — | `SandboxService`（后端可选：auto / path-guard / windows，fail-closed） |
 | AskerPlugin | `runtime-asker` | — | `AskerService`（可缺省：删行后无人可问） |
@@ -680,29 +680,31 @@ applied/skipped/failed（`PluginReport`），运行时行没有 schema。桌面 
 
 ### 4.1 presets：bundle 的唯一真实入口
 
-`drust-presets` 把"插件装配"落到可运行的工具集上，四层叠成一个 kernel：
+`drust-presets` 只负责声明式预设：读内置 TOML 与两层用户补丁，合并同 id 行并给出
+行清单；它不再自己组 kernel，也不再把工具表塞进第二层 sub-kernel：
 
 1. **内置层**：`presets/standard.toml`（fs + shell）与 `presets/minimal.toml`（只有 fs），
    用 `include_str!` 编译进二进制——预设不需要安装，也不会因为文件丢失而无法启动。
 2. **用户预设**：`<data_dir>/presets/<name>.toml`，同 id 即 patch。
 3. **用户插件**：`<data_dir>/plugins.toml`，最后一层，通常是"关掉某个我不想要的东西"。
 
-`load(data_dir, name)` 返回 `Preset`：`ids()`（真实执行顺序）、`tools()`（工具注册表快照）、`tool_specs()`、`kernel()`。
-两个实现细节值得记住：
-
-- kernel 没有"预置服务"的 API，所以先 `mount(Mounted::bare(HostPlugin))` 提供空的 `ToolHost`，
-  再挂 bundle 行；`ids()` 过滤掉这个内部插件，所以它恰好等于 bundle 里写的 id。
-- 用户层组装失败时，错误统一投影成 `PresetError::Toml { path, message }` 并**带上文件路径**：
-  "哪个文件写错了"比"哪个 enum 变体"对用户有用得多。
+`load(data_dir, name)` 返回 `Preset`：`rows()`（合并后的声明式行）、`tool_rows()`、`ids()`。
+工具行由 `drust_presets::build_tool_plugin(plugin, config)` 构建后直接挂到 `drust_runtime`
+的主 kernel 上；`ToolHost` 由主 kernel 先挂载的 `HostPlugin` 提供，每个工具插件都通过
+`requires` 依赖它，`runtime-tools` 在所有工具行之后收口并合入 MCP/subagent 工具。
+用户层 TOML 解析失败时错误统一投影成 `PresetError::Toml { path, message }` 并**带上文件路径**；
+插件配置/内核错误由 runtime 在装配后经 `locate_failure_in_layers` 映射回具体文件与行号。
 
 命名上有一处容易混：bundle 行上的 `critical` 表示"工厂缺失是否致命"，
 而 `tool-shell` 的**配置**键叫 `require_approval`（默认 true）——它只声明"这个工具该不该问人"，
 真正问不问由宿主传给 loop 的 `ApprovalPolicy` 决定。两个 `critical` 同义不同责，所以刻意没沿用旧名。
 
 `drust_runtime` 是唯一的使用点：`Runtime::build` 调 `drust_presets::layers()` 把内置层、
-用户预设与 `plugins.toml` 叠成 bundle，再按 `FactoryRegistry`（8 个 runtime 工厂）装配。
-headless 只把 `--preset` 写进 `RuntimeConfig`；**预设加载先于 provider 构造**，所以
-`--preset nope` 报的是"未知预设"而不是"缺少 API Key"。见 §2.27。
+用户预设与 `plugins.toml` 叠成 bundle；能力行固定来自 standard，`--preset` 只选择工具行
+来自哪个内置预设（缺省 standard）。所有行都挂到同一个主 kernel，按 `FactoryRegistry`
+（runtime 工厂）与 `build_tool_plugin`（工具行工厂）构建，`plugin_schemas()` 因此能看到
+工具行与运行时行的 schema。**预设加载先于 provider 构造**，所以 `--preset nope` 报的是
+"未知预设"而不是"缺少 API Key"。见 §2.27。
 
 ### 4.2 生命周期：清理是登记出来的，不是猜出来的
 
