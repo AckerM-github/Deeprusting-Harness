@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use drust_agent::{
-    ApprovalPolicy, Approver, CompactionPolicy, DenyAll, PrunePolicy, RunHooks,
+    ApprovalPolicy, Approver, BudgetLimits, CompactionPolicy, DenyAll, PrunePolicy, RunHooks,
     SharedQuestionAsker, TitlePolicy,
 };
 use drust_kernel::{BundleError, KernelError};
@@ -101,6 +101,10 @@ pub struct RuntimeConfig {
     pub auto_title: Option<TitlePolicy>,
     /// 每个新轮次是否以计划模式（只读）开始，直到调用 `exit_plan_mode`。
     pub plan_mode: bool,
+    /// 单轮预算上限；由 runtime-agent 插件装配进循环。
+    pub limits: BudgetLimits,
+    /// 是否把工具表换成 PTC 的 `run_code`：默认关闭（B19）。
+    pub ptc: bool,
     /// 子会话的 hooks 工厂；由 embedder 提供，让子 agent 的遥测落到同一账本。
     pub subagent_hooks: Option<drust_team::HooksFactory>,
     /// 子代理进行中进度的会话级总线；None 表示没人观察（只留终态日志）。
@@ -156,6 +160,8 @@ impl RuntimeConfig {
             prune: PrunePolicy::default(),
             auto_title: None,
             plan_mode: false,
+            limits: BudgetLimits::default(),
+            ptc: false,
             subagent_hooks: None,
             subagent_progress: None,
             turn_context: None,
@@ -235,6 +241,8 @@ impl fmt::Debug for RuntimeConfig {
             .field("prune", &self.prune)
             .field("auto_title", &self.auto_title)
             .field("plan_mode", &self.plan_mode)
+            .field("limits", &self.limits)
+            .field("ptc", &self.ptc)
             .field("subagent_hooks", &self.subagent_hooks.is_some())
             .field("subagent_progress", &self.subagent_progress.is_some())
             .field("turn_context", &self.turn_context)

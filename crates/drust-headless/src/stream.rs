@@ -363,7 +363,8 @@ impl TurnEvent {
 /// 把 loop 回调转成 channel 上的事件。
 pub struct StreamHooks {
     tx: UnboundedSender<TurnEvent>,
-    session_id: String,
+    /// 会话 id 可以在装配之后才确定（装配会先打开会话）；运行开始前必须写入。
+    session_id: Mutex<String>,
     input_tokens: AtomicU64,
     output_tokens: AtomicU64,
     run_id: Mutex<Option<String>>,
@@ -374,10 +375,22 @@ impl StreamHooks {
     pub fn new(session_id: impl Into<String>, tx: UnboundedSender<TurnEvent>) -> Self {
         Self {
             tx,
-            session_id: session_id.into(),
+            session_id: Mutex::new(session_id.into()),
             input_tokens: AtomicU64::new(0),
             output_tokens: AtomicU64::new(0),
             run_id: Mutex::new(None),
+        }
+    }
+
+    /// 为尚未打开会话的调用方构造事件流；打开会话后调用 [set_session_id]。
+    pub fn deferred(tx: UnboundedSender<TurnEvent>) -> Self {
+        Self::new(String::new(), tx)
+    }
+
+    /// 补上会话 id；必须在 loop 开始产生事件之前调用。
+    pub fn set_session_id(&self, session_id: impl Into<String>) {
+        if let Ok(mut slot) = self.session_id.lock() {
+            *slot = session_id.into();
         }
     }
 
@@ -410,8 +423,13 @@ impl RunHooks for StreamHooks {
         if let Ok(mut slot) = self.run_id.lock() {
             *slot = Some(run.to_string());
         }
+        let session_id = self
+            .session_id
+            .lock()
+            .map(|id| id.clone())
+            .unwrap_or_default();
         self.send(TurnEvent::TurnStarted {
-            session_id: self.session_id.clone(),
+            session_id,
             run_id: run.to_string(),
         });
     }

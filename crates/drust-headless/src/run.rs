@@ -17,7 +17,7 @@ use drust_core::SessionId;
 use drust_runtime::drust_session::{
     EventIds, EventKind, GoalState, Origin, RunStatus, ScheduleFiredData, SessionWriter, TurnReason,
 };
-use drust_runtime::{FanoutHooks, OutputMode, WorkspaceWatch};
+use drust_runtime::{OutputMode, WorkspaceWatch};
 
 use crate::config::HeadlessConfig;
 use crate::error::{HeadlessError, Result};
@@ -152,8 +152,7 @@ pub async fn run_turn_with(
     check(config, Some(prompt), session)?;
     let mut runtime = build_runtime(config, session, observer.clone()).await?;
     let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
-    let hooks = runtime.hooks().or(observer);
-    let agent = build_agent(config, &runtime, hooks);
+    let agent = runtime.agent.0.clone();
     let mut watch = workspace_watch(config, &writer);
     let result = agent.run(&mut writer, prompt).await;
     // 失败/中止的轮次也要留下工作区改动，否则卡片只在成功的轮次出现。
@@ -162,7 +161,15 @@ pub async fn run_turn_with(
     }
     let result = result?;
     watch.record(&mut writer)?;
-    let result = drive_goal(config, &runtime, &agent, &mut writer, &mut watch, result).await?;
+    let result = drive_goal(
+        config,
+        &runtime,
+        agent.as_ref(),
+        &mut writer,
+        &mut watch,
+        result,
+    )
+    .await?;
     Ok(outcome(&writer, result))
 }
 
@@ -186,14 +193,17 @@ pub async fn run_turn_streaming(
     // 它转成 turn 事件。日志里只保留最终的 task.state 效果，这里的进度一律不落盘。
     let (bus, progress_events) =
         tokio::sync::broadcast::channel::<drust_runtime::drust_team::AgentProgress>(128);
-    let mut runtime = build_runtime_with_bus(&stream_config, session, None, Some(bus)).await?;
-    let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
-    let progress_tx = tx.clone();
-    let stream = Arc::new(StreamHooks::new(writer.session_id().as_str(), tx));
-    let progress_pump = tokio::spawn(pump_subagent_progress(progress_events, progress_tx));
+    // 观察者必须在装配前交给 runtime（agent 与遥测都由插件装配），但 session_id
+    // 要到 runtime 打开会话之后才知道，所以先用延迟绑定的事件流。
+    let stream = Arc::new(StreamHooks::deferred(tx.clone()));
     let observer: Arc<dyn RunHooks> = stream.clone();
-    let hooks = combine_hooks(runtime.hooks(), Some(observer));
-    let agent = build_agent(&stream_config, &runtime, hooks);
+    let mut runtime =
+        build_runtime_with_bus(&stream_config, session, Some(observer), Some(bus)).await?;
+    let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
+    stream.set_session_id(writer.session_id().as_str());
+    let progress_tx = tx.clone();
+    let progress_pump = tokio::spawn(pump_subagent_progress(progress_events, progress_tx));
+    let agent = runtime.agent.0.clone();
     cancel.bind(agent.cancel_handle());
     let mut watch = workspace_watch(&stream_config, &writer);
     let first = agent.run(&mut writer, prompt).await;
@@ -203,7 +213,7 @@ pub async fn run_turn_streaming(
             drive_goal(
                 &stream_config,
                 &runtime,
-                &agent,
+                agent.as_ref(),
                 &mut writer,
                 &mut watch,
                 result,
@@ -279,14 +289,21 @@ pub async fn run_scheduled_turn_with_cancel(
             missed,
         }),
     )?;
-    let hooks = runtime.hooks();
-    let agent = build_agent(config, &runtime, hooks);
+    let agent = runtime.agent.0.clone();
     // 取消句柄必须在 run 之前绑定，否则启动瞬间的取消会落空。
     cancel.bind(agent.cancel_handle());
     let mut watch = workspace_watch(config, &writer);
     let result = agent.run(&mut writer, prompt).await?;
     watch.record(&mut writer)?;
-    let result = drive_goal(config, &runtime, &agent, &mut writer, &mut watch, result).await?;
+    let result = drive_goal(
+        config,
+        &runtime,
+        agent.as_ref(),
+        &mut writer,
+        &mut watch,
+        result,
+    )
+    .await?;
     Ok(outcome(&writer, result))
 }
 
@@ -369,8 +386,7 @@ pub async fn resume_turn_with(
     check(config, None, Some(session))?;
     let mut runtime = build_runtime(config, Some(session), observer.clone()).await?;
     let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
-    let hooks = runtime.hooks().or(observer);
-    let agent = build_agent(config, &runtime, hooks);
+    let agent = runtime.agent.0.clone();
     let mut watch = workspace_watch(config, &writer);
     let result = agent.resume(&mut writer).await;
     if result.is_err() {
@@ -406,24 +422,6 @@ async fn build_runtime_with_bus(
     drust_runtime::Runtime::build(&runtime_config)
         .await
         .map_err(runtime_error)
-}
-
-/// 把 runtime 自带的 hooks 与调用方的观察者合成一条链。
-///
-/// 没有遥测行时 runtime 不产生 hooks，此时观察者单独生效；两者都有时每个事件
-/// 只各收到一次。
-fn combine_hooks(
-    runtime_hooks: Option<Arc<dyn RunHooks>>,
-    observer: Option<Arc<dyn RunHooks>>,
-) -> Option<Arc<dyn RunHooks>> {
-    match (runtime_hooks, observer) {
-        (Some(runtime_hooks), Some(observer)) => {
-            Some(Arc::new(FanoutHooks::new(vec![runtime_hooks, observer])))
-        }
-        (Some(hooks), None) => Some(hooks),
-        (None, Some(hooks)) => Some(hooks),
-        (None, None) => None,
-    }
 }
 
 /// 目标驱动：模型用 `goal` 工具设定目标后，自动继续若干轮。
@@ -472,69 +470,6 @@ fn continuation_prompt(goal: &GoalState, round: u32, max_rounds: u32) -> String 
         "（自动继续 {round}/{max_rounds}）当前目标：{}\n继续推进这个目标；完成后用 goal 工具标记完成，若无法继续就停下并说明原因。",
         goal.objective
     )
-}
-
-/// 装配一次 turn 需要的整套 agent。
-///
-/// 除 `AgentLoop` 的 `with_*` 落位之外，工具集合、MCP、子 agent、沙箱、
-/// 审批与提示词全部来自 runtime 的插件装配；这里只把运行时结果按
-/// `AgentLoop` 要求的顺序摆好，不再做任何能力决策。
-fn build_agent(
-    config: &HeadlessConfig,
-    runtime: &drust_runtime::Runtime,
-    hooks: Option<Arc<dyn RunHooks>>,
-) -> AgentLoop {
-    // PTC 模式下模型只看到 `run_code`：工具表换成只含它的注册表，执行器换成
-    // PTC，程序里的每次工具调用再由宿主按原注册表执行（仍受审批与沙箱约束）。
-    let (tools, ptc_executor) = if config.ptc {
-        let executor = Arc::new(
-            drust_ptc::PtcExecutor::new(
-                Arc::new(drust_ptc::NodeRunner::new()),
-                runtime.tools.clone(),
-                std::time::Duration::from_secs(120),
-            )
-            .allow_all_registered(),
-        );
-        let registry = executor.registry();
-        (
-            registry,
-            Some(executor as Arc<dyn drust_agent::ToolExecutor>),
-        )
-    } else {
-        (runtime.tools.clone(), None)
-    };
-    let mut agent = AgentLoop::new(runtime.provider.clone(), config.default_model(), tools)
-        .with_system(runtime.system.clone())
-        .with_limits(config.limits)
-        .with_turn_context(runtime.turn_context.clone().unwrap_or_default())
-        .with_approval(runtime.approval.clone())
-        .with_prune_policy(runtime.prune);
-    if let Some(bus) = config.event_bus.clone() {
-        // 宿主注入的策略总线：同步 veto；handler panic 由总线自己跳过并告警。
-        agent = agent.with_event_bus(bus);
-    }
-    if let Some(hooks) = hooks {
-        agent = agent.with_hooks(hooks);
-    }
-    if config.plan_mode {
-        agent = agent.with_plan_mode(true);
-    }
-    if let Some(policy) = runtime.compaction {
-        agent = agent.with_compaction(policy);
-    }
-    if let Some(title) = runtime.auto_title {
-        agent = agent.with_auto_title(title);
-    }
-    if let Some(sandbox) = runtime.sandbox.clone() {
-        agent = agent.with_sandbox(sandbox);
-    }
-    if let Some(asker) = runtime.asker.clone() {
-        agent = agent.with_question_asker(asker);
-    }
-    if let Some(executor) = ptc_executor {
-        agent = agent.with_executor(executor);
-    }
-    agent
 }
 
 /// 把运行时错误映射回 headless 的错误分类，让调用方看到的错误类别保持不变。

@@ -9,11 +9,13 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use drust_agent::{AgentLoop, ApprovalPolicy, BudgetLimits};
+use drust_agent::{ApprovalPolicy, BudgetLimits};
 use drust_kernel::{Bundle, BundleError};
-use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest, Usage};
-use drust_runtime::{Runtime, RuntimeConfig, RuntimeError, SESSION_PLUGIN_ID, TELEMETRY_PLUGIN_ID};
-use drust_session::{FinishReason, RunStatus};
+use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest, ToolCall, Usage};
+use drust_runtime::{
+    Runtime, RuntimeConfig, RuntimeError, AGENT_PLUGIN_ID, SESSION_PLUGIN_ID, TELEMETRY_PLUGIN_ID,
+};
+use drust_session::{FinishReason, RunStatus, TurnReason};
 
 /// 不接网络的 provider：任何请求都直接失败。
 struct FakeProvider;
@@ -77,6 +79,65 @@ fn reply(text: &str) -> ModelReply {
         usage: Some(Usage {
             input_tokens: 3,
             output_tokens: 2,
+        }),
+    }
+}
+
+/// 记录每次请求并依次吐出脚本回复的 provider；用来断言配置真的进了请求。
+struct Capture {
+    replies: Mutex<VecDeque<ModelReply>>,
+    requests: Mutex<Vec<ModelRequest>>,
+}
+
+impl Capture {
+    fn new(replies: Vec<ModelReply>) -> Self {
+        Self {
+            replies: Mutex::new(replies.into()),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn requests(&self) -> Vec<ModelRequest> {
+        self.requests.lock().expect("requests lock").clone()
+    }
+}
+
+#[async_trait]
+impl LlmProvider for Capture {
+    fn name(&self) -> &str {
+        "capture"
+    }
+
+    async fn stream(
+        &self,
+        request: ModelRequest,
+        tx: tokio::sync::mpsc::Sender<LlmEvent>,
+    ) -> Result<ModelReply, LlmError> {
+        self.requests.lock().expect("requests lock").push(request);
+        let reply = self
+            .replies
+            .lock()
+            .map_err(|_| LlmError::Protocol("capture provider poisoned".into()))?
+            .pop_front()
+            .ok_or_else(|| LlmError::Protocol("no scripted reply left".into()))?;
+        let _ = tx.send(LlmEvent::TextDelta(reply.text.clone())).await;
+        Ok(reply)
+    }
+}
+
+fn tool_call_reply(name: &str, arguments: &str) -> ModelReply {
+    ModelReply {
+        text: String::new(),
+        reasoning: String::new(),
+        tool_calls: vec![ToolCall {
+            id: "call_1".to_string(),
+            name: name.to_string(),
+            arguments: arguments.to_string(),
+        }],
+        finish_reason: FinishReason::ToolCalls,
+        usage: Some(Usage {
+            input_tokens: 10,
+            output_tokens: 5,
         }),
     }
 }
@@ -224,14 +285,7 @@ async fn a_runtime_without_the_telemetry_row_still_runs_a_turn() {
         .take_session_writer()
         .expect("assembly opens one session");
     let session_id = writer.session_id().clone();
-    let agent = AgentLoop::new(
-        runtime.provider.clone(),
-        "scripted-model",
-        runtime.tools.clone(),
-    )
-    .with_system(runtime.system.clone())
-    .with_limits(BudgetLimits::default())
-    .with_approval(runtime.approval.clone());
+    let agent = runtime.agent.0.clone();
 
     let result = agent
         .run(&mut writer, "hello")
@@ -254,6 +308,100 @@ async fn a_runtime_without_the_telemetry_row_still_runs_a_turn() {
     assert!(names.contains(&"assistant.message"), "log: {names:?}");
     assert!(!dir.path().join("traces").exists());
     assert!(!dir.path().join("usage").exists());
+}
+
+/// runtime-agent 行被删掉后不能再静默用旧路径跑：装配必须报缺 AgentService。
+#[tokio::test]
+async fn removing_the_agent_row_reports_missing_agent_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = without_row(standard_merged(dir.path()), AGENT_PLUGIN_ID);
+
+    let error = Runtime::assemble_with(&base_config(dir.path()), &[bundle])
+        .await
+        .expect_err("a runtime without an agent service must fail");
+
+    match error {
+        RuntimeError::MissingService { service, row } => {
+            assert_eq!(service, "AgentService");
+            assert_eq!(row, AGENT_PLUGIN_ID);
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+/// agent 行装配出的循环必须拿到 RuntimeConfig 的系统提示、计划模式与步数上限。
+#[tokio::test]
+async fn the_agent_uses_system_plan_mode_and_limits_from_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(Capture::new(vec![tool_call_reply("no_such_tool", "{}")]));
+    let mut config = RuntimeConfig::new(dir.path()).with_provider(provider.clone());
+    config.system = Some("be brief".to_string());
+    config.plan_mode = true;
+    config.limits = BudgetLimits {
+        max_steps: Some(1),
+        ..BudgetLimits::default()
+    };
+
+    let mut runtime = Runtime::build(&config).await.unwrap();
+    let mut writer = runtime.take_session_writer().unwrap();
+    let result = runtime
+        .agent
+        .0
+        .run(&mut writer, "hello")
+        .await
+        .expect("turn runs");
+
+    let requests = provider.requests();
+    assert_eq!(
+        requests.len(),
+        1,
+        "the step limit stops before a second call"
+    );
+    let system = requests[0].system.clone().expect("system prompt");
+    assert!(system.starts_with("be brief"), "{system}");
+    assert!(system.contains("计划模式"), "{system}");
+    assert_eq!(
+        result.reason,
+        TurnReason::MaxSteps { limit: 1 },
+        "the configured step limit must reach the loop"
+    );
+    let loaded = runtime
+        .session
+        .read(dir.path(), writer.session_id())
+        .expect("session readable");
+    assert!(
+        loaded
+            .events
+            .iter()
+            .any(|event| event.kind.name() == "plan.mode"),
+        "plan mode must be recorded"
+    );
+}
+
+/// PTC 开关经由 RuntimeConfig 进 agent 行：模型只看到 run_code。
+#[tokio::test]
+async fn the_agent_uses_ptc_from_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(Capture::new(vec![reply("ok")]));
+    let mut config = RuntimeConfig::new(dir.path()).with_provider(provider.clone());
+    config.ptc = true;
+
+    let mut runtime = Runtime::build(&config).await.unwrap();
+    let mut writer = runtime.take_session_writer().unwrap();
+    runtime
+        .agent
+        .0
+        .run(&mut writer, "hello")
+        .await
+        .expect("turn runs");
+
+    let requests = provider.requests();
+    let names: Vec<&str> = requests[0]
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["run_code"], "ptc hides every other tool");
 }
 
 /// 验收 (b)：删掉 runtime-session 行后不能静默继续，必须报缺 SessionService。

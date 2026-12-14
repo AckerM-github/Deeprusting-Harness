@@ -17,8 +17,8 @@ use crate::config::{RuntimeConfig, RuntimeError};
 use crate::factory::{provider_from_row, BuildEnv, FactoryRegistry};
 use crate::mcp::McpService;
 use crate::plugin::{
-    default_provider_registry, LlmService, PolicyService, PromptService, ToolsService,
-    PROVIDER_PLUGIN_ID, TELEMETRY_PLUGIN_ID,
+    default_provider_registry, AgentService, LlmService, PolicyService, PromptService,
+    ToolsService, AGENT_PLUGIN_ID, PROVIDER_PLUGIN_ID, TELEMETRY_PLUGIN_ID,
 };
 use crate::projection::ProjectionService;
 use crate::session::{FsSessionStore, SessionService};
@@ -29,6 +29,8 @@ use crate::telemetry::{subagent_hooks, TelemetryService};
 /// 除 agent 需要的字段外，这里还保留装配阶段得到的服务：会话、遥测、投影、
 /// MCP。headless 不再自己构造其中任何一个，只按需取用。
 pub struct Runtime {
+    /// 装配好的 agent 循环；runtime-agent 行被删除时装配直接报缺服务。
+    pub agent: AgentService,
     /// 当前 provider。
     pub provider: Arc<dyn LlmProvider>,
     /// 最终工具表。
@@ -88,6 +90,7 @@ impl fmt::Debug for Runtime {
             .field("telemetry", &self.telemetry.is_some())
             .field("projection", &self.projection)
             .field("mcp", &self.mcp.is_some())
+            .field("agent", &"<runtime-agent>")
             .field("writer", &self.writer.is_some())
             .field("kernel", &self.kernel)
             .finish()
@@ -144,6 +147,12 @@ impl Runtime {
             })?;
         let telemetry = kernel.get::<TelemetryService>();
         let mcp = kernel.get::<McpService>();
+        let agent = kernel
+            .get::<AgentService>()
+            .ok_or(RuntimeError::MissingService {
+                service: "AgentService",
+                row: AGENT_PLUGIN_ID,
+            })?;
         // MCP 的状态转换（starting/ready/failed/stopped）是会话事实：装配层拿到写入器后
         // 立刻补写这一批；之后增删/重连产生的转换留到下一次装配再落盘。
         if let (Some(writer), Some(mcp)) = (writer.as_mut(), mcp.as_ref()) {
@@ -167,6 +176,7 @@ impl Runtime {
             }
         }
         Ok(Self {
+            agent: (*agent).clone(),
             provider: llm.0.clone(),
             tools: tools.0.clone(),
             approval: policy.approval.clone(),

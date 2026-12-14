@@ -21,9 +21,10 @@ use serde_json::Value;
 use crate::config::{ApprovalMode, RuntimeConfig, RuntimeError};
 use crate::mcp::{McpPlugin, McpRuntime, McpService};
 use crate::plugin::{
-    PolicyPlugin, ProjectionPlugin, PromptPlugin, ProviderPlugin, SessionPlugin, TelemetryPlugin,
-    ToolsPlugin, MCP_PLUGIN_ID, POLICY_PLUGIN_ID, PROJECTION_PLUGIN_ID, PROMPT_PLUGIN_ID,
-    PROVIDER_PLUGIN_ID, SESSION_PLUGIN_ID, TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID,
+    AgentPlugin, PolicyPlugin, ProjectionPlugin, PromptPlugin, ProviderPlugin, SessionPlugin,
+    TelemetryPlugin, ToolsPlugin, AGENT_PLUGIN_ID, MCP_PLUGIN_ID, POLICY_PLUGIN_ID,
+    PROJECTION_PLUGIN_ID, PROMPT_PLUGIN_ID, PROVIDER_PLUGIN_ID, SESSION_PLUGIN_ID,
+    TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID,
 };
 use crate::projection::ProjectionService;
 use crate::session::SessionService;
@@ -107,7 +108,7 @@ impl FactoryRegistry {
     }
 
     /// 内置工厂表：provider / tools / policy / prompt / session / telemetry /
-    /// projection / mcp。
+    /// projection / mcp / agent。
     pub fn default_registry() -> Self {
         let mut registry = Self::new();
         registry
@@ -118,7 +119,8 @@ impl FactoryRegistry {
             .register(SessionFactory)
             .register(TelemetryFactory)
             .register(ProjectionFactory)
-            .register(McpFactory);
+            .register(McpFactory)
+            .register(AgentFactory);
         registry
     }
 }
@@ -179,6 +181,12 @@ struct PromptRowConfig {
     turn_context: Option<String>,
     plan_mode: Option<bool>,
 }
+
+/// agent 行目前没有行配置：循环参数（模型/预算/计划模式/PTC 等）来自
+/// [RuntimeConfig]，这里只做 `deny_unknown_fields` 校验，拼错的字段不会被忽略。
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct AgentRowConfig {}
 
 /// provider 行的可选配置：换供应商/模型只改这一行，不必重编译。
 ///
@@ -458,6 +466,20 @@ impl RuntimeFactory for McpFactory {
         // 而 apply 不会覆盖已有的 McpService。
         let empty = McpService(Arc::new(McpRuntime::empty()));
         Ok(Box::new(McpPlugin::build(empty)))
+    }
+}
+
+struct AgentFactory;
+
+#[async_trait]
+impl RuntimeFactory for AgentFactory {
+    fn id(&self) -> &'static str {
+        AGENT_PLUGIN_ID
+    }
+
+    async fn build(&self, env: &BuildEnv, config: &Value) -> Result<Box<dyn Plugin>, RuntimeError> {
+        let _: AgentRowConfig = row_config(AGENT_PLUGIN_ID, config)?;
+        Ok(Box::new(AgentPlugin::build(&env.config)))
     }
 }
 

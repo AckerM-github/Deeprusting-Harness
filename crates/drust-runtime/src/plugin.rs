@@ -1,4 +1,5 @@
-//! 能力插件：provider / tools / policy / prompt / session / telemetry / projection。
+//! 能力插件：provider / tools / policy / prompt / session / telemetry / projection /
+//! agent。
 //!
 //! 每个插件在构造时完成自己的准备工作（可能失败），在 `Plugin::apply` 里只
 //! 做一件事：把准备好的结果放进 kernel 服务表。这样 `apply` 永远不会失败，
@@ -7,7 +8,8 @@
 use std::sync::Arc;
 
 use drust_agent::{
-    ApprovalPolicy, CompactionPolicy, PrunePolicy, SharedQuestionAsker, TitlePolicy,
+    AgentLoop, ApprovalPolicy, BudgetLimits, CompactionPolicy, EventBus, PrunePolicy, RunHooks,
+    SharedQuestionAsker, TitlePolicy, ToolExecutor,
 };
 use drust_core::SessionId;
 use drust_kernel::{Ctx, Plugin};
@@ -28,6 +30,8 @@ use crate::telemetry::TelemetryService;
 
 /// provider 插件的 id。
 pub const PROVIDER_PLUGIN_ID: &str = "runtime-provider";
+/// agent 插件的 id。
+pub const AGENT_PLUGIN_ID: &str = "runtime-agent";
 /// 工具插件的 id。
 pub const TOOLS_PLUGIN_ID: &str = "runtime-tools";
 /// 策略插件的 id。
@@ -48,6 +52,16 @@ pub const MCP_PLUGIN_ID: &str = "runtime-mcp";
 pub struct LlmService(
     /// 已构造好的 provider。
     pub Arc<dyn LlmProvider>,
+);
+
+/// 类型化服务：装配好的 agent 循环。
+///
+/// 循环本身由 runtime-agent 行提供；headless 等宿主只拿到它并调用 run/resume，
+/// 不再自己构造循环或拼接能力参数。
+#[derive(Clone)]
+pub struct AgentService(
+    /// 循环本体；一次装配只有一个，可被多次 run/resume 调用。
+    pub Arc<AgentLoop>,
 );
 
 /// 类型化服务：已注册好的工具表。
@@ -307,6 +321,120 @@ impl Plugin for PromptPlugin {
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
         ctx.provide(self.prompt.clone());
+        Ok(())
+    }
+}
+
+/// agent 插件：按运行时配置与已装配的服务构造 [AgentLoop] 并注册为服务。
+///
+/// 构造参数（模型、预算、计划模式、PTC、事件总线与调用方观察者）在工厂阶段
+/// 从 [RuntimeConfig] 取好；provider、工具、策略、提示词与遥测在 apply 阶段经
+/// kernel 服务表注入，所以依赖顺序由 `requires` / `optional_requires` 保证。
+pub struct AgentPlugin {
+    model: String,
+    limits: BudgetLimits,
+    plan_mode: bool,
+    ptc: bool,
+    event_bus: Option<Arc<EventBus>>,
+    observer: Option<Arc<dyn RunHooks>>,
+}
+
+impl AgentPlugin {
+    /// 从运行时配置准备装配参数；真正的服务注入发生在 [Plugin::apply]。
+    pub fn build(config: &RuntimeConfig) -> Self {
+        Self {
+            model: config.model.clone(),
+            limits: config.limits,
+            plan_mode: config.plan_mode,
+            ptc: config.ptc,
+            event_bus: config.event_bus.clone(),
+            observer: config.observer.clone(),
+        }
+    }
+
+    /// 用注入的服务构造循环；缺必需服务时返回 kernel 的 MissingService。
+    fn assemble(&self, ctx: &Ctx) -> drust_kernel::Result<AgentLoop> {
+        let provider = ctx.require::<LlmService>()?.0.clone();
+        let tools = ctx.require::<ToolsService>()?.0.clone();
+        let policy = (*ctx.require::<PolicyService>()?).clone();
+        let prompt = (*ctx.require::<PromptService>()?).clone();
+        // 遥测行存在时由它统一 fan-out 内置遥测与调用方 observer；行被删掉时
+        // 只剩 observer 本身，流式/嵌入观察者不能因此丢失。
+        let hooks = ctx
+            .get::<TelemetryService>()
+            .map(|service| service.hooks())
+            .or_else(|| self.observer.clone());
+        // PTC 模式下模型只看到 run_code：工具表换成只含它的注册表，执行器换成
+        // PTC，程序里的每次工具调用再由宿主按原注册表执行（仍受审批与沙箱约束）。
+        let (tools, executor) = if self.ptc {
+            let executor = Arc::new(
+                drust_ptc::PtcExecutor::new(
+                    Arc::new(drust_ptc::NodeRunner::new()),
+                    tools,
+                    std::time::Duration::from_secs(120),
+                )
+                .allow_all_registered(),
+            );
+            let registry = executor.registry();
+            (registry, Some(executor as Arc<dyn ToolExecutor>))
+        } else {
+            (tools, None)
+        };
+        let mut agent = AgentLoop::new(provider, self.model.clone(), tools)
+            .with_system(prompt.system)
+            .with_limits(self.limits)
+            .with_turn_context(prompt.turn_context.unwrap_or_default())
+            .with_approval(policy.approval)
+            .with_prune_policy(policy.prune);
+        if let Some(bus) = self.event_bus.clone() {
+            agent = agent.with_event_bus(bus);
+        }
+        if let Some(hooks) = hooks {
+            agent = agent.with_hooks(hooks);
+        }
+        if self.plan_mode {
+            agent = agent.with_plan_mode(true);
+        }
+        if let Some(policy) = policy.compaction {
+            agent = agent.with_compaction(policy);
+        }
+        if let Some(title) = policy.auto_title {
+            agent = agent.with_auto_title(title);
+        }
+        if let Some(sandbox) = policy.sandbox {
+            agent = agent.with_sandbox(sandbox);
+        }
+        if let Some(asker) = policy.asker {
+            agent = agent.with_question_asker(asker);
+        }
+        if let Some(executor) = executor {
+            agent = agent.with_executor(executor);
+        }
+        Ok(agent)
+    }
+}
+
+impl Plugin for AgentPlugin {
+    fn id(&self) -> &'static str {
+        AGENT_PLUGIN_ID
+    }
+
+    fn requires(&self) -> &'static [&'static str] {
+        &[
+            PROVIDER_PLUGIN_ID,
+            TOOLS_PLUGIN_ID,
+            POLICY_PLUGIN_ID,
+            PROMPT_PLUGIN_ID,
+        ]
+    }
+
+    fn optional_requires(&self) -> &'static [&'static str] {
+        &[TELEMETRY_PLUGIN_ID]
+    }
+
+    fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
+        let agent = self.assemble(ctx)?;
+        ctx.provide(AgentService(Arc::new(agent)));
         Ok(())
     }
 }

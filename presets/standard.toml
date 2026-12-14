@@ -11,7 +11,8 @@
 #
 # Tool rows are assembled by drust-presets and feed the tool host. Runtime rows
 # are assembled by drust-runtime and install the capability services (provider,
-# tools, policy, prompt, session, telemetry, projection, mcp) into the kernel.
+# tools, policy, prompt, session, telemetry, agent, projection, mcp) into the
+# kernel.
 # A user plugins.toml can patch either kind by id: the first occurrence of an id
 # fixes its kind, so a patch row only needs the fields it wants to change.
 #
@@ -90,6 +91,12 @@ id = "runtime-telemetry"
 plugin = "runtime-telemetry"
 kind = "runtime"
 critical = false
+
+[[plugins]]
+id = "runtime-agent"
+plugin = "runtime-agent"
+kind = "runtime"
+critical = true
 
 [[plugins]]
 id = "runtime-projection"

@@ -10,6 +10,7 @@
 //! - runtime-prompt：提供 PromptService（系统提示与每轮上下文）；
 //! - runtime-session：提供 SessionService（会话打开、读取、折叠）；
 //! - runtime-telemetry：提供 TelemetryService（遥测 + 调用方 observer 的 fanout）；
+//! - runtime-agent：提供 AgentService（装配好的 AgentLoop，依赖上面四项能力）；
 //! - runtime-projection：提供 ProjectionService（结构化会话视图）；
 //! - runtime-mcp：提供 McpService（MCP 宿主；真正的连接在 runtime-tools 行）。
 //!
@@ -45,10 +46,11 @@ pub use factory::{BuildEnv, FactoryRegistry, RuntimeFactory};
 pub use hooks::{FanoutHooks, OutputHooks};
 pub use mcp::{McpPlugin, McpRuntime, McpService};
 pub use plugin::{
-    default_provider_registry, LlmService, PolicyPlugin, PolicyService, ProjectionPlugin,
-    PromptPlugin, PromptService, ProviderPlugin, SessionPlugin, TelemetryPlugin, ToolsPlugin,
-    ToolsService, MCP_PLUGIN_ID, POLICY_PLUGIN_ID, PROJECTION_PLUGIN_ID, PROMPT_PLUGIN_ID,
-    PROVIDER_PLUGIN_ID, SESSION_PLUGIN_ID, TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID,
+    default_provider_registry, AgentPlugin, AgentService, LlmService, PolicyPlugin, PolicyService,
+    ProjectionPlugin, PromptPlugin, PromptService, ProviderPlugin, SessionPlugin, TelemetryPlugin,
+    ToolsPlugin, ToolsService, AGENT_PLUGIN_ID, MCP_PLUGIN_ID, POLICY_PLUGIN_ID,
+    PROJECTION_PLUGIN_ID, PROMPT_PLUGIN_ID, PROVIDER_PLUGIN_ID, SESSION_PLUGIN_ID,
+    TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID,
 };
 pub use projection::ProjectionService;
 pub use prompt::DEFAULT_PERSONA;

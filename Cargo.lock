@@ -320,7 +320,6 @@ version = "0.1.0"
 dependencies = [
  "drust-agent",
  "drust-core",
- "drust-ptc",
  "drust-runtime",
  "serde",
  "serde_json",
@@ -487,6 +486,7 @@ dependencies = [
  "drust-presets",
  "drust-projection",
  "drust-prompt",
+ "drust-ptc",
  "drust-sandbox",
  "drust-sandbox-windows",
  "drust-session",

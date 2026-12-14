@@ -285,6 +285,8 @@ impl HeadlessConfig {
             subagents: self.subagents,
             async_agents: self.async_agents,
             plan_mode: self.plan_mode,
+            limits: self.limits,
+            ptc: self.ptc,
             subagent_hooks: None,
             subagent_progress: None,
             mcp: self.mcp,
