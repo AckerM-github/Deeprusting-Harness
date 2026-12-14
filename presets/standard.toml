@@ -9,16 +9,17 @@
 #   after    ids this plugin must be applied after
 #   critical whether a missing factory is a fatal error
 #
-# Tool rows are assembled by drust-presets and feed the tool host. Runtime rows
-# are assembled by drust-runtime and install the capability services (provider,
-# tools, policy, prompt, session, telemetry, agent, projection, mcp) into the
-# kernel.
+# Tool rows are built by drust-presets (tool factories) and mounted by
+# drust-runtime on the main kernel's shared ToolHost. Runtime rows install the
+# capability services (provider, tools, approval, sandbox, team, asker,
+# compaction, prune, auto-title, goal, interceptors, prompt, session, workspace,
+# telemetry, ptc, agent, projection, mcp, schedule) into the same kernel.
 # A user plugins.toml can patch either kind by id: the first occurrence of an id
 # fixes its kind, so a patch row only needs the fields it wants to change.
 #
-# The shell row is deliberately the second row: its "before" hint moves it
-# ahead of the file tools, which is exactly the kind of ordering a bundle can
-# express without code changes.
+# The shell row is deliberately declared after the file tools: its "before"
+# hint moves it ahead of tool-fs, which is exactly the kind of ordering a bundle
+# can express without code changes.
 
 [[plugins]]
 id = "tool-fs"
@@ -63,10 +64,14 @@ critical = false
 [plugins.config]
 enabled = false
 
-# Runtime capability rows. Declaration order is the build order; dependencies
-# are declared by the plugins themselves (tools requires provider, policy
-# requires tools). Telemetry is non-critical on purpose: a host that removes
-# that row still runs a turn, it just gets no streaming trace or usage ledger.
+# Runtime capability rows. The kernel applies them in dependency order
+# (requires / optional_requires + before/after hints; declaration order is the
+# tie-breaker): runtime-agent requires provider/tools/prompt/approval/sandbox/
+# prune, runtime-team requires provider/tools/approval/sandbox, and optional
+# providers such as mcp/interceptors/ptc/team are ordered before their
+# consumers when present. Tool rows are always placed before runtime-tools.
+# Non-critical rows are optional: removing one degrades explicitly (see the
+# comments on each row) instead of failing assembly.
 
 # Provider variants (deepseek / anthropic / openai) are registered as candidates
 # in drust-llm-catalog; this row selects one by kind through that registration.
@@ -104,8 +109,8 @@ plugin = "runtime-team"
 kind = "runtime"
 critical = false
 
-# 下面三行是可缺省的上下文策略：行被删掉时按约定降级（无人可问 / 关闭压缩 /
-# 关闭自动标题），不会拖垮整轮运行。
+# 下面四行是上下文策略：asker / compaction / auto-title 可缺省（删行后分别降级为
+# 无人可问 / 关闭压缩 / 关闭自动标题），prune 是 runtime-agent 的必需依赖（critical）。
 [[plugins]]
 id = "runtime-asker"
 plugin = "runtime-asker"
