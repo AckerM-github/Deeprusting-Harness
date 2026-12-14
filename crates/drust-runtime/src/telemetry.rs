@@ -328,11 +328,19 @@ pub(crate) fn build_service(
     let row: TelemetryRowConfig = row_config("runtime-telemetry", config)?;
     let mode = row.output.unwrap_or(env.config.output);
     let price = price_table(&env.config, &env.config.model);
+    // provider 标签与 model.selected 同源：从候选构建时记注册表 kind，注入实例
+    // 才退回 provider 自己上报的名字。
+    let provider = env
+        .config
+        .provider_spec
+        .as_ref()
+        .map(|spec| spec.kind.clone())
+        .unwrap_or_else(|| env.provider.name().to_string());
     let telemetry = TelemetryHooks::new(
         OutputHooks::new(mode),
         &env.config.data_dir,
         env.session_id.clone(),
-        env.provider.name(),
+        provider,
         env.config.model.clone(),
     )
     .with_price(price);

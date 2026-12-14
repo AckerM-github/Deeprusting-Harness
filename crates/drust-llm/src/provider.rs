@@ -11,7 +11,8 @@ use crate::types::{LlmEvent, ModelReply, ModelRequest};
 /// [`LlmError::Cancelled`]。
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
-    /// 稳定的 provider ID，用于日志与会话事件。
+    /// 稳定的 provider ID；注入实例时用于日志与会话事件，从候选构建时
+    /// `model.selected` 记注册表 kind。
     fn name(&self) -> &str;
 
     /// 流式执行一次模型调用。

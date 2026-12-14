@@ -14,8 +14,6 @@ use drust_agent::{
 use drust_core::SessionId;
 use drust_kernel::{Ctx, Plugin};
 use drust_llm::{LlmProvider, ProviderRegistry, ProviderSpec};
-use drust_llm_anthropic::AnthropicFactory;
-use drust_llm_deepseek::DeepSeekFactory;
 use drust_presets::{ToolHost, HOST_PLUGIN_ID};
 use drust_sandbox::{Sandbox, SandboxMode};
 use drust_team::{ParentInfo, ProgressTx, SubagentHost, TeamRuntime};
@@ -134,41 +132,56 @@ pub struct PromptService {
     pub turn_context: Option<String>,
 }
 
-/// provider 插件：provider 由调用方构造好，这里只负责放进服务表。
+/// provider 插件：provider 由候选注册表按 kind 构建或由宿主注入，这里只负责
+/// 放进服务表，并把该 kind 的配置 schema 挂到插件上供宿主查看。
 pub struct ProviderPlugin {
     provider: Arc<dyn LlmProvider>,
+    /// 选中 provider 的 runtime-provider 行配置 schema；未从候选工厂构建时为 None。
+    schema: Option<Value>,
 }
 
 impl ProviderPlugin {
     /// 用已构造好的 provider 创建插件。
     pub fn new(provider: Arc<dyn LlmProvider>) -> Self {
-        Self { provider }
+        Self {
+            provider,
+            schema: None,
+        }
+    }
+
+    /// 附带该 provider 候选工厂声明的配置 schema。
+    pub fn with_schema(mut self, schema: Option<Value>) -> Self {
+        self.schema = schema;
+        self
     }
 
     /// 从声明式 spec 构造：选哪种 wire 由注册表决定，插件本身只持有结果。
+    ///
+    /// schema 同样来自命中的候选工厂，所以新增 provider 只需注册候选，不用改
+    /// 这里的装配代码。
+    ///
+    /// # Errors
+    ///
+    /// kind 未注册或 factory 构建失败时返回 [RuntimeError::Provider]。
     pub fn from_spec(
         spec: &ProviderSpec,
         registry: &ProviderRegistry,
     ) -> Result<Self, RuntimeError> {
         let provider = registry.build(spec).map_err(RuntimeError::Provider)?;
-        Ok(Self::new(provider))
+        let schema = registry
+            .describe(&spec.kind)
+            .map(|metadata| metadata.config_schema);
+        Ok(Self::new(provider).with_schema(schema))
     }
-}
-
-/// 内置 provider 注册表：deepseek、anthropic 与 openai。
-///
-/// headless、cli 与 desktop 共用这张表，所以切换 provider 只改配置；新增一种
-/// provider 也只需要在这里注册，未知 kind 的报错会自动带上完整的已知列表。
-pub fn default_provider_registry() -> ProviderRegistry {
-    ProviderRegistry::new()
-        .with(Arc::new(AnthropicFactory::new()))
-        .with(Arc::new(DeepSeekFactory::new()))
-        .with(Arc::new(drust_llm_openai::OpenAiFactory::new()))
 }
 
 impl Plugin for ProviderPlugin {
     fn id(&self) -> &'static str {
         PROVIDER_PLUGIN_ID
+    }
+
+    fn schema(&self) -> Option<Value> {
+        self.schema.clone()
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {

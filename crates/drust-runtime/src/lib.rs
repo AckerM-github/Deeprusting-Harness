@@ -4,7 +4,8 @@
 //! 调用 runtime 工厂异步构建插件，再交给 kernel 按 requires / before / after
 //! 排序并 apply。每一项能力都是一个 Plugin：
 //!
-//! - runtime-provider：提供 LlmService（provider 由调用方构造好后传进来）；
+//! - runtime-provider：提供 LlmService（provider 由候选注册表按 kind 构建，或由
+//!   宿主直接注入）；
 //! - runtime-tools：提供 ToolsService（preset / 内置 / MCP / subagent 工具）；
 //! - runtime-approval：提供 ApprovalService（审批策略）；
 //! - runtime-sandbox：提供 SandboxService（按后端与模式构造的沙箱）；
@@ -46,21 +47,23 @@ pub use config::{
     ApprovalMode, OutputMode, RuntimeConfig, RuntimeError, SandboxBackend, APPROVAL_TIMEOUT,
 };
 // provider 的声明式选择与注册表；embedder 直接构造 spec 交给 runtime。
-pub use drust_llm::{ProviderRegistry, ProviderSpec};
+pub use drust_llm::{ProviderFactory, ProviderMetadata, ProviderRegistry, ProviderSpec};
+// 内置 provider 候选的注册点在专门 crate 里：runtime 不硬编码具体厂商列表。
+pub use drust_llm_catalog::default_provider_registry;
 /// 子会话 hooks 工厂的类型别名，供 embedder 构造 RuntimeConfig 时使用。
 pub use drust_team::HooksFactory;
 pub use factory::{BuildEnv, FactoryRegistry, RuntimeFactory};
 pub use hooks::{FanoutHooks, OutputHooks};
 pub use mcp::{McpPlugin, McpRuntime, McpService};
 pub use plugin::{
-    default_provider_registry, AgentPlugin, AgentService, ApprovalPlugin, ApprovalService,
-    AskerPlugin, AskerService, AutoTitlePlugin, AutoTitleService, CompactionPlugin,
-    CompactionService, LlmService, ProjectionPlugin, PromptPlugin, PromptService, ProviderPlugin,
-    PrunePlugin, PruneService, SandboxPlugin, SandboxService, SessionPlugin, TelemetryPlugin,
-    ToolsPlugin, ToolsService, AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID,
-    AUTO_TITLE_PLUGIN_ID, COMPACTION_PLUGIN_ID, MCP_PLUGIN_ID, PROJECTION_PLUGIN_ID,
-    PROMPT_PLUGIN_ID, PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID, SESSION_PLUGIN_ID,
-    TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID,
+    AgentPlugin, AgentService, ApprovalPlugin, ApprovalService, AskerPlugin, AskerService,
+    AutoTitlePlugin, AutoTitleService, CompactionPlugin, CompactionService, LlmService,
+    ProjectionPlugin, PromptPlugin, PromptService, ProviderPlugin, PrunePlugin, PruneService,
+    SandboxPlugin, SandboxService, SessionPlugin, TelemetryPlugin, ToolsPlugin, ToolsService,
+    AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID, AUTO_TITLE_PLUGIN_ID,
+    COMPACTION_PLUGIN_ID, MCP_PLUGIN_ID, PROJECTION_PLUGIN_ID, PROMPT_PLUGIN_ID,
+    PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID, SESSION_PLUGIN_ID, TELEMETRY_PLUGIN_ID,
+    TOOLS_PLUGIN_ID,
 };
 pub use projection::ProjectionService;
 pub use prompt::DEFAULT_PERSONA;

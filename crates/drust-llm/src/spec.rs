@@ -10,6 +10,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::error::LlmError;
 use crate::provider::LlmProvider;
@@ -86,14 +87,91 @@ impl fmt::Debug for ProviderSpec {
     }
 }
 
+/// 一个已注册 provider 的描述，供插件页、诊断与配置校验使用。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderMetadata {
+    /// 注册表 kind。
+    pub kind: &'static str,
+    /// 面向用户与插件页的展示名。
+    pub display_name: &'static str,
+    /// 一句话说明该 provider 的协议或端点约定。
+    pub description: &'static str,
+    /// 未显式配置端点时使用的默认端点。
+    pub default_base_url: Option<&'static str>,
+    /// runtime-provider 行在该 kind 下的配置 schema。
+    pub config_schema: serde_json::Value,
+}
+
+/// 生成 runtime-provider 行在某个 kind 下的配置 schema。
+///
+/// 字段与 provider 行配置一致：`kind`（固定为该 kind）、`model`、`base_url`、
+/// `api_key`；全部可选，未知字段一律拒绝。schema 只描述字段形状与默认端点，
+/// 不包含任何真实凭据。
+pub fn provider_row_schema(
+    kind: &str,
+    default_base_url: Option<&str>,
+    description: &str,
+) -> serde_json::Value {
+    let mut base_url = json!({ "type": "string" });
+    if let Some(url) = default_base_url {
+        base_url["default"] = json!(url);
+    }
+    let mut schema = json!({
+        "type": "object",
+        "properties": {
+            "kind": { "type": "string", "const": kind },
+            "model": { "type": "string" },
+            "base_url": base_url,
+            "api_key": {
+                "type": "string",
+                "description": "API key；缺省时由该 provider 的工厂按自身约定回退到环境变量。"
+            }
+        },
+        "additionalProperties": false
+    });
+    if !description.is_empty() {
+        schema["description"] = json!(description);
+    }
+    schema
+}
+
 /// 从 [ProviderSpec] 构建某一种 provider。
 pub trait ProviderFactory: Send + Sync {
-    /// 注册表键，同时也是日志里的 provider 名。
+    /// 注册表键，也是 model.selected 里记录的 provider kind。
     fn kind(&self) -> &'static str;
+
+    /// 面向用户与插件页的展示名；默认与 kind 相同。
+    fn display_name(&self) -> &'static str {
+        self.kind()
+    }
+
+    /// 一句话说明该 provider 的协议或端点约定；用于元数据与 schema。
+    fn description(&self) -> &'static str {
+        ""
+    }
 
     /// spec 未覆盖端点时使用的默认端点。
     fn default_base_url(&self) -> Option<&'static str> {
         None
+    }
+
+    /// runtime-provider 行在该 kind 下接受的配置 schema。
+    ///
+    /// 默认按 kind、默认端点与描述生成，与 [ProviderSpec] 的字段一致；有额外
+    /// 厂商私有配置的工厂可以覆盖它。
+    fn config_schema(&self) -> serde_json::Value {
+        provider_row_schema(self.kind(), self.default_base_url(), self.description())
+    }
+
+    /// 该 provider 的完整元数据：kind、展示名、描述、默认端点与配置 schema。
+    fn metadata(&self) -> ProviderMetadata {
+        ProviderMetadata {
+            kind: self.kind(),
+            display_name: self.display_name(),
+            description: self.description(),
+            default_base_url: self.default_base_url(),
+            config_schema: self.config_schema(),
+        }
     }
 
     /// 构建 provider。
@@ -108,7 +186,7 @@ pub trait ProviderFactory: Send + Sync {
 ///
 /// 注册顺序无关紧要：[Self::kinds] 返回排序后的结果，[LlmError::UnknownProvider]
 /// 里的已知 kind 列表因此也是稳定的。
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ProviderRegistry {
     factories: BTreeMap<&'static str, Arc<dyn ProviderFactory>>,
 }
@@ -144,6 +222,21 @@ impl ProviderRegistry {
     /// 所有已注册的 kind，已排序。
     pub fn kinds(&self) -> Vec<&'static str> {
         self.factories.keys().copied().collect()
+    }
+
+    /// 所有已注册 provider 的元数据，按 kind 升序。
+    pub fn metadata(&self) -> Vec<ProviderMetadata> {
+        self.factories
+            .values()
+            .map(|factory| factory.metadata())
+            .collect()
+    }
+
+    /// 查某个 kind 的元数据；未注册时为 None。
+    pub fn describe(&self, kind: &str) -> Option<ProviderMetadata> {
+        self.factories
+            .get(kind.trim())
+            .map(|factory| factory.metadata())
     }
 
     /// 构建 spec 指定的 provider。
@@ -220,6 +313,14 @@ mod tests {
             self.0
         }
 
+        fn display_name(&self) -> &'static str {
+            "Fake Provider"
+        }
+
+        fn description(&self) -> &'static str {
+            "test-only provider"
+        }
+
         fn default_base_url(&self) -> Option<&'static str> {
             Some("https://example.invalid")
         }
@@ -258,6 +359,40 @@ mod tests {
         let debug = format!("{registry:?}");
         assert!(debug.contains("ProviderRegistry"));
         assert!(debug.contains("alpha"));
+    }
+
+    // 每个已注册 kind 都要能给出完整元数据：kind、展示名、描述、默认端点与 schema。
+    #[test]
+    fn a_registered_kind_exposes_metadata_and_config_schema() {
+        let registry = ProviderRegistry::new().with(Arc::new(FakeFactory("fake")));
+        let metadata = registry.metadata();
+
+        assert_eq!(metadata.len(), 1);
+        assert_eq!(metadata[0].kind, "fake");
+        assert_eq!(metadata[0].display_name, "Fake Provider");
+        assert_eq!(metadata[0].description, "test-only provider");
+        assert_eq!(
+            metadata[0].default_base_url,
+            Some("https://example.invalid")
+        );
+        assert_eq!(metadata[0].config_schema["type"], "object");
+        assert_eq!(
+            metadata[0].config_schema["properties"]["kind"]["const"],
+            "fake"
+        );
+        assert_eq!(
+            metadata[0].config_schema["properties"]["base_url"]["default"],
+            "https://example.invalid"
+        );
+        assert_eq!(metadata[0].config_schema["additionalProperties"], false);
+        assert_eq!(
+            metadata[0].config_schema["description"],
+            "test-only provider"
+        );
+
+        let described = registry.describe(" fake ").expect("trimmed kind resolves");
+        assert_eq!(described, metadata[0]);
+        assert!(registry.describe("mystery").is_none());
     }
 
     // 未知 kind：错误里必须列出全部已知 kind，且 validate 与 build 的行为一致。

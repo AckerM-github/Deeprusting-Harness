@@ -351,14 +351,23 @@ impl RuntimeFactory for ProviderFactory {
         PROVIDER_PLUGIN_ID
     }
 
-    async fn build(&self, env: &BuildEnv, config: &Value) -> Result<Box<dyn Plugin>, RuntimeError> {
-        // 行配置允许“只改 standard.toml 就换模型/供应商”；没写配置时沿用装配层
-        // 已解析好的 provider，保持桌面注入与既有行为不变。
-        let provider = match provider_from_row(&env.config, &env.providers, config)? {
-            Some((_, provider)) => provider,
-            None => env.provider.clone(),
-        };
-        Ok(Box::new(ProviderPlugin::new(provider)))
+    async fn build(
+        &self,
+        env: &BuildEnv,
+        _config: &Value,
+    ) -> Result<Box<dyn Plugin>, RuntimeError> {
+        // provider 行（kind/model/base_url/api_key）已在装配层经候选注册表解析并
+        // 构建好；这里只安装服务。schema 取自命中候选工厂的元数据，新增 provider
+        // 不需要改这里。
+        let schema = env
+            .config
+            .provider_spec
+            .as_ref()
+            .and_then(|spec| env.providers.describe(&spec.kind))
+            .map(|metadata| metadata.config_schema);
+        Ok(Box::new(
+            ProviderPlugin::new(env.provider.clone()).with_schema(schema),
+        ))
     }
 }
 
@@ -744,7 +753,11 @@ mod tests {
     }
 
     fn providers_with_deepseek() -> ProviderRegistry {
-        ProviderRegistry::new().with(Arc::new(drust_llm_deepseek::DeepSeekFactory))
+        let mut registry = ProviderRegistry::new();
+        if let Some(factory) = drust_llm_catalog::default_provider_registry().get("deepseek") {
+            registry.register(factory);
+        }
+        registry
     }
 
     #[test]

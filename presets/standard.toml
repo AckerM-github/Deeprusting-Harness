@@ -56,6 +56,12 @@ critical = false
 # requires tools). Telemetry is non-critical on purpose: a host that removes
 # that row still runs a turn, it just gets no streaming trace or usage ledger.
 
+# Provider variants (deepseek / anthropic / openai) are registered as candidates
+# in drust-llm-catalog; this row selects one by kind through that registration.
+# --provider / RuntimeConfig provider injection still win when supplied. A new
+# provider adds a factory, one candidate registration, and (optionally) a row
+# config patch, e.g. [plugins.config] with kind/model/base_url/api_key; the
+# runtime and headless code stay unchanged.
 [[plugins]]
 id = "runtime-provider"
 plugin = "runtime-provider"

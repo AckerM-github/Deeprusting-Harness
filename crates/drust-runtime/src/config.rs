@@ -13,7 +13,7 @@ use drust_agent::{
     DenyAll, PrunePolicy, RunHooks, SharedQuestionAsker, TitlePolicy,
 };
 use drust_kernel::{BundleError, KernelError};
-use drust_llm::{LlmError, LlmProvider, ProviderSpec};
+use drust_llm::{LlmError, LlmProvider, ProviderRegistry, ProviderSpec};
 use drust_sandbox::SandboxMode;
 use drust_session::{Origin, SessionError};
 use drust_tools::ToolError;
@@ -141,8 +141,13 @@ pub struct RuntimeConfig {
     pub event_bus: Option<Arc<drust_agent::EventBus>>,
     /// 已构造好的 provider；给了它就不看 provider_spec（实例优先）。
     pub provider: Option<Arc<dyn LlmProvider>>,
-    /// 声明式的 provider 选择；没有现成实例时由装配阶段按它构造 provider。
+    /// 声明式的 provider 选择；没有现成实例时由装配阶段按候选表构造 provider。
     pub provider_spec: Option<ProviderSpec>,
+    /// provider 候选注册表；`None` 时使用内置候选（由 `drust-llm-catalog` 注册）。
+    ///
+    /// 注入后整表替换内置候选，不与内置表合并：宿主或测试可以只带自定义
+    /// provider，预设行的 `kind` 只在这张表里解析。
+    pub provider_registry: Option<ProviderRegistry>,
     /// 当前会话 id；`None` 时装配阶段新建会话，`Some` 时打开已有会话。
     pub session_id: Option<String>,
     /// 输出的呈现方式。
@@ -191,6 +196,7 @@ impl RuntimeConfig {
             event_bus: None,
             provider: None,
             provider_spec: None,
+            provider_registry: None,
             session_id: None,
             output: OutputMode::default(),
             observer: None,
@@ -213,10 +219,26 @@ impl RuntimeConfig {
         self
     }
 
-    /// 注入声明式的 provider 选择；装配时按内置注册表构造 provider。
+    /// 注入声明式的 provider 选择；装配时按候选注册表构造 provider。
     pub fn with_provider_spec(mut self, spec: ProviderSpec) -> Self {
         self.provider_spec = Some(spec);
         self
+    }
+
+    /// 注入 provider 候选注册表；整表替换内置候选。
+    ///
+    /// 预设行与 `--provider` 声明的 kind 都在候选表里解析；新增 provider 只需
+    /// 实现工厂并注册进候选表，不改 runtime 装配逻辑。
+    pub fn with_provider_registry(mut self, registry: ProviderRegistry) -> Self {
+        self.provider_registry = Some(registry);
+        self
+    }
+
+    /// 生效的 provider 候选表：注入优先，否则用内置候选注册表。
+    pub fn provider_candidates(&self) -> ProviderRegistry {
+        self.provider_registry
+            .clone()
+            .unwrap_or_else(drust_llm_catalog::default_provider_registry)
     }
 
     /// 指定当前会话 id。
@@ -282,6 +304,10 @@ impl fmt::Debug for RuntimeConfig {
                 &self.provider.as_ref().map(|provider| provider.name()),
             )
             .field("provider_spec", &self.provider_spec)
+            .field(
+                "provider_registry",
+                &self.provider_registry.as_ref().map(ProviderRegistry::kinds),
+            )
             .field("session_id", &self.session_id)
             .field("output", &self.output)
             .field("observer", &self.observer.is_some())
@@ -295,8 +321,10 @@ impl fmt::Debug for RuntimeConfig {
 /// 装配运行时可能失败的所有原因。
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
-    /// 既没有注入 provider，也没有给 provider spec。
-    #[error("missing llm provider: call RuntimeConfig::with_provider or with_provider_spec first")]
+    /// 既没有注入 provider，也没有给 provider spec，provider 行也没有配置 kind。
+    #[error(
+        "missing llm provider: call RuntimeConfig::with_provider or with_provider_spec, or set a kind on the runtime-provider row"
+    )]
     MissingProvider,
     /// provider 构造失败（未知 kind、缺 api key、HTTP 客户端建不起来等）。
     #[error("provider failed: {0}")]

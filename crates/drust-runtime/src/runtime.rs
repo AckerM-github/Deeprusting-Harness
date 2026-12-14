@@ -8,7 +8,7 @@ use drust_agent::{
     ApprovalPolicy, CompactionPolicy, PrunePolicy, RunHooks, SharedQuestionAsker, TitlePolicy,
 };
 use drust_kernel::{valid_plugin_id, Bundle, BundleEntry, Kernel, Mounted, Plugin, PluginKind};
-use drust_llm::{LlmProvider, ProviderRegistry};
+use drust_llm::{LlmProvider, ProviderRegistry, ProviderSpec};
 use drust_sandbox::Sandbox;
 use drust_session::{EventIds, EventKind, McpServerData, SessionWriter};
 use drust_tools::Registry;
@@ -17,10 +17,9 @@ use crate::config::{RuntimeConfig, RuntimeError};
 use crate::factory::{provider_from_row, BuildEnv, FactoryRegistry};
 use crate::mcp::McpService;
 use crate::plugin::{
-    default_provider_registry, AgentService, ApprovalService, AskerService, AutoTitleService,
-    CompactionService, LlmService, PromptService, PruneService, SandboxService, ToolsService,
-    AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID,
-    TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID,
+    AgentService, ApprovalService, AskerService, AutoTitleService, CompactionService, LlmService,
+    PromptService, PruneService, SandboxService, ToolsService, AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID,
+    PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID, TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID,
 };
 use crate::projection::ProjectionService;
 use crate::session::{FsSessionStore, SessionService};
@@ -261,33 +260,52 @@ impl Runtime {
         config: &RuntimeConfig,
         layers: &[Bundle],
     ) -> Result<Runtime, RuntimeError> {
-        let providers = default_provider_registry();
+        // 候选表可注入（测试/宿主注册新 provider）；默认候选的注册点在
+        // drust-llm-catalog，runtime 本身不再认识具体厂商。
+        let providers = config.provider_candidates();
         let merged = Bundle::merged(layers)?;
         let rows: Vec<&BundleEntry> = merged.plugins.iter().collect();
+
+        // 没有 provider 能力行时，tools 等行会因缺依赖在 kernel 里报 UnknownRequirement；
+        // 在装配入口先给出明确的「缺哪个服务、对应哪一行」错误，与其它必需服务一致。
+        let Some(provider_row) = rows.iter().find(|row| row.plugin == PROVIDER_PLUGIN_ID) else {
+            return Err(RuntimeError::MissingService {
+                service: "LlmService",
+                row: PROVIDER_PLUGIN_ID,
+            });
+        };
 
         // provider 行可以改 kind/model/base_url/api_key：先看这一行，再回退到注入
         // 实例或 provider_spec。会话 header、子代理与工具都用解析后的模型名，
         // 否则「只改预设就换模型」只会换掉 LlmService。
-        let row_provider = match rows
-            .iter()
-            .find(|row| row.kind == PluginKind::Runtime && row.plugin == PROVIDER_PLUGIN_ID)
-        {
-            Some(row) => provider_from_row(config, &providers, &row.config)?,
-            None => None,
-        };
-        let provider = match &row_provider {
-            Some((_, provider)) => provider.clone(),
+        let row_provider = provider_from_row(config, &providers, &provider_row.config)?;
+        let resolved = match row_provider {
+            Some((spec, provider)) => ResolvedProvider {
+                provider,
+                spec: Some(spec),
+            },
             None => resolve_provider(config, &providers)?,
         };
+        let provider = resolved.provider;
+        // model.selected 只记 kind 与 model（B12）：从候选工厂构建时用注册表 kind
+        // （例如 openai 而不是 wire 名 openai-compatible）；注入实例没有 kind，退回
+        // 它自己上报的稳定名字。base_url 与 api_key 永远不落日志。
+        let provider_label = resolved
+            .spec
+            .as_ref()
+            .map(|spec| spec.kind.clone())
+            .unwrap_or_else(|| provider.name().to_string());
         let mut effective = config.clone();
-        if let Some((spec, _)) = &row_provider {
+        // effective 记录真正生效的 provider 来源：注入实例没有 spec，空注册表 + 行
+        // 配置也不会被误当成 spec；ProviderPlugin 的 schema 与调试输出都从这里取。
+        effective.provider_spec = resolved.spec.clone();
+        if let Some(spec) = &resolved.spec {
             effective.model = spec.model.clone();
-            effective.provider = Some(provider.clone());
         }
 
         let session = SessionService::new(Arc::new(FsSessionStore::from_config(
             &effective,
-            provider.name(),
+            &provider_label,
             &effective.model,
         )));
         let writer = session.open(&effective.data_dir, effective.session_id.as_deref())?;
@@ -299,7 +317,7 @@ impl Runtime {
             .iter()
             .any(|row| row.kind == PluginKind::Runtime && row.plugin == TELEMETRY_PLUGIN_ID);
         let hooks = config.subagent_hooks.clone().or_else(|| {
-            has_telemetry.then(|| subagent_hooks(&effective, provider.name(), &session_id))
+            has_telemetry.then(|| subagent_hooks(&effective, &provider_label, &session_id))
         });
         let env = BuildEnv {
             config: effective,
@@ -436,22 +454,41 @@ pub async fn assemble(config: &RuntimeConfig) -> Result<Runtime, RuntimeError> {
     Runtime::build(config).await
 }
 
-/// 取 provider：已构造好的实例优先，否则按 spec 用内置注册表构造。
+/// 取 provider：已构造好的实例优先，否则按 spec 用候选注册表构造。
 ///
 /// 两条路径都没有时报 MissingProvider；未知 kind 会以 Provider 错误透出
 /// 注册表的已知列表，调用方不需要自己维护。
+/// 返回里保留来源 spec：直接注入的实例没有 spec（`None`）。
 fn resolve_provider(
     config: &RuntimeConfig,
     providers: &ProviderRegistry,
-) -> Result<Arc<dyn LlmProvider>, RuntimeError> {
+) -> Result<ResolvedProvider, RuntimeError> {
     if let Some(provider) = config.provider.clone() {
-        return Ok(provider);
+        return Ok(ResolvedProvider {
+            provider,
+            spec: None,
+        });
     }
     let spec = config
         .provider_spec
-        .as_ref()
+        .clone()
         .ok_or(RuntimeError::MissingProvider)?;
-    providers.build(spec).map_err(RuntimeError::Provider)
+    let provider = providers.build(&spec).map_err(RuntimeError::Provider)?;
+    Ok(ResolvedProvider {
+        provider,
+        spec: Some(spec),
+    })
+}
+
+/// 装配解析出的 provider 实例与来源 spec。
+///
+/// 直接注入的实例没有 spec；从预设行或 `provider_spec` 构建时保留 spec，会话
+/// 记录的模型与 runtime-provider 行的 schema 都由它推导。
+struct ResolvedProvider {
+    /// 实际交给运行时的 provider 实例。
+    provider: Arc<dyn LlmProvider>,
+    /// 构建该实例所用的 spec；注入实例时为 None。
+    spec: Option<ProviderSpec>,
 }
 
 /// 组装本次运行时使用的层：能力行始终来自 standard，工具行来自选中的预设。

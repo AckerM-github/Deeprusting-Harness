@@ -29,6 +29,16 @@ impl ProviderFactory for DeepSeekFactory {
         "deepseek"
     }
 
+    /// 面向用户与插件页的展示名。
+    fn display_name(&self) -> &'static str {
+        "DeepSeek"
+    }
+
+    /// 协议与凭据回退约定。
+    fn description(&self) -> &'static str {
+        "DeepSeek 官方 API（OpenAI chat-completions 兼容）；凭据回退 DEEPSEEK_API_KEY 或 DRUST_API_KEY。"
+    }
+
     /// 未显式配置端点时的默认端点。
     fn default_base_url(&self) -> Option<&'static str> {
         Some(DEFAULT_BASE_URL)
@@ -102,6 +112,25 @@ mod tests {
         assert_eq!(provider.name(), "deepseek");
         assert_eq!(DeepSeekFactory.kind(), "deepseek");
         assert_eq!(DeepSeekFactory.default_base_url(), Some(DEFAULT_BASE_URL));
+    }
+
+    // 工厂元数据与配置 schema 必须描述自己的 kind、默认端点与展示信息。
+    #[test]
+    fn the_factory_describes_itself_for_the_provider_catalog() {
+        let metadata = DeepSeekFactory.metadata();
+        assert_eq!(metadata.kind, "deepseek");
+        assert_eq!(metadata.display_name, "DeepSeek");
+        assert_eq!(metadata.default_base_url, Some(DEFAULT_BASE_URL));
+        assert!(metadata.description.contains("DEEPSEEK_API_KEY"));
+        assert_eq!(
+            metadata.config_schema["properties"]["kind"]["const"],
+            "deepseek"
+        );
+        assert_eq!(
+            metadata.config_schema["properties"]["base_url"]["default"],
+            DEFAULT_BASE_URL
+        );
+        assert_eq!(metadata.config_schema["additionalProperties"], false);
     }
 
     // spec 的 base_url 覆盖被接受。

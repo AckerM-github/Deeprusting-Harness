@@ -298,6 +298,7 @@ impl HeadlessConfig {
             event_bus: self.event_bus.clone(),
             provider: None,
             provider_spec: Some(provider),
+            provider_registry: None,
             session_id: session.map(str::to_string),
             output: self.mode,
             observer: None,

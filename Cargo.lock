@@ -373,6 +373,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "drust-llm-catalog"
+version = "0.1.0"
+dependencies = [
+ "drust-llm",
+ "drust-llm-anthropic",
+ "drust-llm-deepseek",
+ "drust-llm-openai",
+]
+
+[[package]]
 name = "drust-llm-deepseek"
 version = "0.1.0"
 dependencies = [
@@ -479,9 +489,7 @@ dependencies = [
  "drust-core",
  "drust-kernel",
  "drust-llm",
- "drust-llm-anthropic",
- "drust-llm-deepseek",
- "drust-llm-openai",
+ "drust-llm-catalog",
  "drust-mcp",
  "drust-presets",
  "drust-projection",

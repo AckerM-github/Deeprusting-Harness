@@ -1,0 +1,12 @@
+[package]
+name = "drust-llm-catalog"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Built-in provider candidate registry: the only place provider kinds are registered"
+
+[dependencies]
+drust-llm = { workspace = true }
+drust-llm-anthropic = { workspace = true }
+drust-llm-deepseek = { workspace = true }
+drust-llm-openai = { workspace = true }

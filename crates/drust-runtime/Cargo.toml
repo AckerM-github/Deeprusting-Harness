@@ -11,9 +11,7 @@ drust-agent = { path = "../drust-agent" }
 drust-core = { path = "../drust-core" }
 drust-kernel = { path = "../drust-kernel" }
 drust-llm = { path = "../drust-llm" }
-drust-llm-anthropic = { path = "../drust-llm-anthropic" }
-drust-llm-deepseek = { path = "../drust-llm-deepseek" }
-drust-llm-openai = { path = "../drust-llm-openai" }
+drust-llm-catalog = { path = "../drust-llm-catalog" }
 drust-mcp = { path = "../drust-mcp" }
 drust-presets = { path = "../drust-presets" }
 drust-projection = { path = "../drust-projection" }

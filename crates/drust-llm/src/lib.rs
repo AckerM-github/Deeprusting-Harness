@@ -10,7 +10,8 @@
 //!
 //! provider 的选择是配置而不是代码：[`ProviderSpec`] 给出注册表 kind、模型、
 //! 端点与凭据，[`ProviderRegistry`] 把 kind 映射到负责构建传输层的
-//! [`ProviderFactory`]。
+//! [`ProviderFactory`]；每个工厂同时声明展示名、默认端点与配置 schema，
+//! 供宿主展示与校验。
 
 pub mod error;
 pub mod provider;
@@ -20,5 +21,7 @@ pub mod types;
 
 pub use error::LlmError;
 pub use provider::LlmProvider;
-pub use registry::{ProviderFactory, ProviderRegistry, ProviderSpec};
+pub use registry::{
+    provider_row_schema, ProviderFactory, ProviderMetadata, ProviderRegistry, ProviderSpec,
+};
 pub use types::{LlmEvent, ModelReply, ModelRequest, ToolCall, ToolSpec, Usage};
