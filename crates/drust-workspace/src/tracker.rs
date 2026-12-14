@@ -32,6 +32,9 @@ pub const MAX_FILES: usize = 256;
 /// 单路径 diff 文本的默认上限；桌面「点开看 git diff」按这个大小截断。
 pub const MAX_DIFF_BYTES: usize = 256 * 1024;
 
+/// 计算内容指纹时最多读取的字节数；更大的文件只用长度与修改时间。
+const FINGERPRINT_MAX_BYTES: u64 = 1024 * 1024;
+
 /// 等待子进程退出时 try_wait 的轮询间隔。
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
@@ -88,6 +91,9 @@ struct Entry {
     status: ChangeStatus,
     additions: u64,
     deletions: u64,
+    // git 的状态与增删行数不足以发现「同长度、同行数」的再次修改
+    // （例如覆盖写同一行），所以每个脏路径再带一个内容指纹。
+    fingerprint: u64,
 }
 
 /// 某一时刻脏路径的视图，按路径索引。
@@ -173,6 +179,10 @@ impl WorkspaceTracker {
             ),
         }
         let truncated = entries.len() > MAX_FILES;
+        // 指纹只对保留在快照里的脏路径计算；被截断掉的不参与比较。
+        for (path, entry) in entries.iter_mut() {
+            entry.fingerprint = path_fingerprint(&self.root, path);
+        }
         if truncated {
             let total = entries.len();
             entries = entries.into_iter().take(MAX_FILES).collect();
@@ -537,6 +547,7 @@ fn insert(out: &mut BTreeMap<String, Entry>, path: &str, status: ChangeStatus) {
             status,
             additions: 0,
             deletions: 0,
+            fingerprint: 0,
         },
     );
 }
@@ -554,6 +565,42 @@ fn status_from_xy(xy: &str) -> ChangeStatus {
         return ChangeStatus::Added;
     }
     ChangeStatus::Modified
+}
+
+/// 脏路径的内容指纹：小文件按内容做 FNV-1a，超限时退化成「长度 + 修改时间」。
+///
+/// 只读元数据或至多 [`FINGERPRINT_MAX_BYTES`] 字节，避免一个几 GB 的构建产物把每轮
+/// 快照拖慢；读取失败（例如文件刚被删）时返回 0，调用方仍能靠状态变化发现它。
+fn path_fingerprint(root: &Path, path: &str) -> u64 {
+    let full = root.join(path);
+    let Ok(meta) = std::fs::metadata(&full) else {
+        return 0;
+    };
+    if !meta.is_file() {
+        return 0;
+    }
+    if meta.len() <= FINGERPRINT_MAX_BYTES {
+        if let Ok(bytes) = std::fs::read(&full) {
+            return fnv1a(&bytes) ^ meta.len();
+        }
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    meta.len().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ mtime
+}
+
+/// 64 位 FNV-1a：不需要密码学强度，只要同样内容得同样结果。
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xCBF2_9CE4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    hash
 }
 
 fn apply_numstat(entries: &mut BTreeMap<String, Entry>, raw: &[u8]) {
@@ -601,6 +648,7 @@ fn apply_one(entries: &mut BTreeMap<String, Entry>, path: &str, additions: u64, 
             status: ChangeStatus::Modified,
             additions,
             deletions,
+            fingerprint: 0,
         });
 }
 

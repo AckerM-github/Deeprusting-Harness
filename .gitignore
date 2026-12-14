@@ -24,3 +24,4 @@ apps/desktop/ui/dist/
 .ui-*
 .team-*/
 .team-*
+e2e-workspace-probe.txt

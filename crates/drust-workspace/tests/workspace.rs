@@ -191,3 +191,34 @@ fn diff_path_rejects_paths_outside_the_repository() {
     assert!(diff_path(dir.path(), "../escape.txt", MAX_DIFF_BYTES).is_none());
     assert!(diff_path(dir.path(), "", MAX_DIFF_BYTES).is_none());
 }
+
+// 回归：同长度、同行数的二次修改（覆盖写同一行）不能因为 git 的状态与增删行数
+// 没变就被当成「本轮没改」；回归前 e2e 第二次写 e2e-workspace-probe.txt 就没有事件。
+#[test]
+fn same_length_rewrites_are_still_reported_as_changes() {
+    let dir = repo();
+    let tracker = WorkspaceTracker::new(dir.path());
+
+    // 已跟踪文件：one → two，都是 4 字节，numstat 都是 +1/-1。
+    let before = tracker.snapshot().expect("before");
+    std::fs::write(dir.path().join("tracked.txt"), "two\n").expect("write");
+    let after = tracker.snapshot().expect("after");
+    let changed = after.changed_since(&before);
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    assert_eq!(changed[0].path, "tracked.txt");
+    assert_eq!(changed[0].status, ChangeStatus::Modified);
+
+    // 未跟踪文件：aaa → bbb，状态仍是 `? `、行数仍是 0，只能靠内容指纹发现。
+    std::fs::write(dir.path().join("fresh.txt"), "aaa\n").expect("write");
+    let before = tracker.snapshot().expect("before");
+    std::fs::write(dir.path().join("fresh.txt"), "bbb\n").expect("write");
+    let after = tracker.snapshot().expect("after");
+    let changed = after.changed_since(&before);
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    assert_eq!(changed[0].path, "fresh.txt");
+    assert_eq!(changed[0].status, ChangeStatus::Untracked);
+
+    // 什么都没动时连续两张快照相等，不产生事件。
+    let again = tracker.snapshot().expect("again");
+    assert!(again.changed_since(&after).is_empty());
+}
