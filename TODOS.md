@@ -31,7 +31,9 @@
 - **服务契约后续批次（待设计评审）**：provider/session 所有权归插件（`BuildEnv` 收缩、session
   后端与 writer 时序）、HostServices/TurnContext 所有权分层、`Runtime` 收缩为薄 facade、capability
   preset/inactive 行与纯策略行合并。保持 Rust 原生与编译期装配，不引入动态加载/HMR/字符串 DI；
-  详细设计边界见 [`docs/SERVICE-CONTRACT-PLAN.md`](docs/SERVICE-CONTRACT-PLAN.md) 批次二/三。
+  批次二（provider/session 所有权）设计草案与待确认决策见
+  [`docs/PROVIDER-SESSION-OWNERSHIP.md`](docs/PROVIDER-SESSION-OWNERSHIP.md)；批次三方向见
+  [`docs/SERVICE-CONTRACT-PLAN.md`](docs/SERVICE-CONTRACT-PLAN.md)。
 - **桌面 UI 的组件级测试**：纯函数（投影解析、markdown、切轮）已由 vitest 覆盖；组件层仍只有 CDP
   端到端。要做需要引入 DOM 测试环境，收益要单独评估，不默认引入。
 

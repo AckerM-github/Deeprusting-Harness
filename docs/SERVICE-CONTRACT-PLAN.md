@@ -181,6 +181,7 @@
 
 #### 阶段 C（批次二）：provider / session 所有权归插件
 
+- 设计草案与待确认决策见 [`PROVIDER-SESSION-OWNERSHIP.md`](PROVIDER-SESSION-OWNERSHIP.md)（2026-12-16 起草，待确认）。
 - `runtime-provider` 行在 `apply` 中解析/构造 `LlmService` 与模型元信息；`runtime-session` 行打开 store/writer 并提供 `SessionService`（含 session_id/writer 访问）；`BuildEnv` 收缩；headless/桌面从 runtime 取 writer。
 - 必须先设计并测试：`model.selected` 与 session header 的写入顺序；`RuntimeConfig` 注入 seam 优先级；缺 provider 行预检位置；`FsSessionStore`/`MemorySessionStore` 后端选择与行配置；失败回滚；现有 `MissingService`/session/桌面/headless 测试保持。
 - 可能拆 provider、session 两个提交；单独设计文档（ADR）后再动代码。
