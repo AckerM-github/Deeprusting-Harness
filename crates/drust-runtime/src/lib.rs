@@ -41,6 +41,7 @@ mod config;
 mod factory;
 mod goal;
 mod hooks;
+mod host;
 mod interceptor;
 mod mcp;
 mod plugin;
@@ -65,6 +66,7 @@ pub use drust_team::HooksFactory;
 pub use factory::{BuildEnv, FactoryRegistry, RuntimeFactory};
 pub use goal::{GoalPlugin, GoalService, GOAL_PLUGIN_ID};
 pub use hooks::{FanoutHooks, OutputHooks};
+pub use host::{Host, HostServices, TurnContext};
 pub use interceptor::{InterceptorPlugin, InterceptorService, INTERCEPTOR_PLUGIN_ID};
 pub use mcp::{McpPlugin, McpRuntime, McpService};
 pub use plugin::{

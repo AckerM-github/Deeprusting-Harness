@@ -423,11 +423,10 @@ impl RuntimeFactory for ProviderFactory {
                 schema,
             )
         } else if let Some(provider) = env.config.provider.clone() {
-            (
-                provider.clone(),
-                ModelInfoService::new(provider.name().to_string(), env.config.model.clone()),
-                None,
-            )
+            let model_info = env.config.model_info.clone().unwrap_or_else(|| {
+                ModelInfoService::new(provider.name().to_string(), env.config.model.clone())
+            });
+            (provider.clone(), model_info, None)
         } else {
             let spec = env
                 .config
@@ -717,6 +716,11 @@ impl RuntimeFactory for McpFactory {
         let mut config = env.config.clone();
         if let Some(mcp) = row.mcp {
             config.mcp = mcp;
+        }
+        if config.mcp {
+            if let Some(service) = env.config.mcp_service.clone() {
+                return Ok(Box::new(McpPlugin::from_service(service).await?));
+            }
         }
         Ok(Box::new(McpPlugin::build(&config).await?))
     }

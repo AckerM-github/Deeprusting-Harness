@@ -166,6 +166,18 @@ impl McpPlugin {
     /// server 按 B17 留在 host 状态里，不让整个装配失败。
     pub async fn build(config: &RuntimeConfig) -> Result<Self, RuntimeError> {
         let service = McpService(Arc::new(McpRuntime::start(config).await?));
+        Self::from_service(service).await
+    }
+
+    /// 复用宿主长期持有的 [McpService]，重新收集本次装配的工具快照。
+    ///
+    /// 连接与 server 状态归宿主；工具表仍按本轮重建（工具行之后才收口），
+    /// 因此下一轮工具增删/重连的可见性由宿主刷新 MCP 后再次装配决定。
+    ///
+    /// # Errors
+    ///
+    /// 从宿主注册工具时返回 [RuntimeError::Mcp]（例如工具名冲突）。
+    pub async fn from_service(service: McpService) -> Result<Self, RuntimeError> {
         let mut tools = Registry::new();
         service.0.register_tools(&mut tools).await?;
         Ok(Self { service, tools })

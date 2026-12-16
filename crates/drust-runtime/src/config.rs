@@ -113,6 +113,9 @@ pub struct RuntimeConfig {
     pub async_agents: bool,
     /// 是否读取 `<data_dir>/mcp.toml` 并连接 MCP server。
     pub mcp: bool,
+    /// 宿主长期持有的 MCP 宿主；由 `HostServices` 注入，`runtime-mcp` 行复用
+    /// 连接并按本次工具表重新注册工具。行/配置关闭 MCP 时不使用。
+    pub mcp_service: Option<crate::mcp::McpService>,
     /// 是否在每个 turn 前后记录工作区改动（`workspace.changed`）。
     ///
     /// 由 runtime-workspace 行提供服务；行配置 `workspace_diff` 可覆盖它。
@@ -173,6 +176,9 @@ pub struct RuntimeConfig {
     pub event_bus: Option<Arc<drust_agent::EventBus>>,
     /// 已构造好的 provider；给了它就不看 provider_spec（实例优先）。
     pub provider: Option<Arc<dyn LlmProvider>>,
+    /// 与注入 provider 配套的模型元信息（宿主 `HostServices` 复用时的 provider
+    /// 标签与模型名）；`None` 时回退到 provider 名与 [RuntimeConfig::model]。
+    pub model_info: Option<crate::plugin::ModelInfoService>,
     /// 声明式的 provider 选择；没有现成实例时由装配阶段按候选表构造 provider。
     pub provider_spec: Option<ProviderSpec>,
     /// provider 候选注册表；`None` 时使用内置候选（由 `drust-llm-catalog` 注册）。
@@ -218,6 +224,7 @@ impl RuntimeConfig {
             subagents: false,
             async_agents: false,
             mcp: true,
+            mcp_service: None,
             workspace_diff: true,
             compaction: None,
             prune: PrunePolicy::default(),
@@ -237,6 +244,7 @@ impl RuntimeConfig {
             turn_context: None,
             event_bus: None,
             provider: None,
+            model_info: None,
             provider_spec: None,
             provider_registry: None,
             session_id: None,
@@ -344,6 +352,7 @@ impl fmt::Debug for RuntimeConfig {
             .field("subagents", &self.subagents)
             .field("async_agents", &self.async_agents)
             .field("mcp", &self.mcp)
+            .field("mcp_service", &self.mcp_service.is_some())
             .field("workspace_diff", &self.workspace_diff)
             .field("compaction", &self.compaction)
             .field("prune", &self.prune)
@@ -374,6 +383,7 @@ impl fmt::Debug for RuntimeConfig {
                 "provider",
                 &self.provider.as_ref().map(|provider| provider.name()),
             )
+            .field("model_info", &self.model_info)
             .field("provider_spec", &self.provider_spec)
             .field(
                 "provider_registry",

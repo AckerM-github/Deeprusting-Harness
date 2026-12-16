@@ -106,6 +106,11 @@ impl SessionService {
         Self(store)
     }
 
+    /// 共享同一份底层 store；`HostServices` 用它跨轮复用会话存储。
+    pub fn store(&self) -> Arc<dyn SessionStore> {
+        self.0.clone()
+    }
+
     /// 打开已有会话，或新建一个会话。
     pub fn open(
         &self,
