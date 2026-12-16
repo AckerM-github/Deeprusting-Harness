@@ -19,6 +19,7 @@
 | N2–N6 / P1–P5 | 中止修复卡的「已停止」观感、桌面起标题开关、mock 分支 e2e、桌面压缩参数、CLI `delete`/`rename`；插件设置页、单插件 `Kernel::reload`、内存会话后端、PTC 执行器（`--ptc`）、桌面 UI 单元测试（vitest） | `ARCHITECTURE.md` §2.32–§2.35、`apps/desktop/mock-e2e.mjs` |
 | 桌面多会话（`docs/DESKTOP-MULTI-SESSION.md`） | `SessionSlot`/`SessionRegistry`、按会话路由 `turn_submit/abort/status`、全局 `turn-event`、按 `(session,id)` 路由审批与提问、侧栏运行脉冲、检查器「运行中」、计划任务走登记表 | `ARCHITECTURE.md` §2.37 |
 | 审查修复（`docs/REVIEW-B1-B10.md`） | B4 总线接线（`event_bus` 下传、`PolicyHook`、子代理继承、reader 容错）、B3 校验默认开 + 行号 + 按行 `critical` + `optional_requires`、B9 diff 卡片 + tracker 读序 + 会话 cwd 作根、B1/B2 `OpenAiFactory` 与 provider 行、B5/B6 `mcp.server` 事件 + `--stream` + 进度总线可替换、B10 可注入时钟 + `schedule_update` | `ARCHITECTURE.md` §2.36、`docs/REVIEW-B1-B10.md` |
+| 服务契约批次一（ServiceKey） | kernel 类型化 `ServiceKey`（TypeId）依赖解析、`DuplicateService`、`plugin_contracts`；20 条 runtime 行 + 5 个工具行迁移；`Runtime::service::<T>()` 只读访问器；文档同步 | `ARCHITECTURE.md` §2.18 / §2.28 / §4.3、`docs/DSH-ALIGNMENT.md` §4.5、`docs/SERVICE-CONTRACT-PLAN.md` |
 | 插件对齐 P1–P14（`PLUGIN-ALIGNMENT-WORKORDER`） | 能力全插件化（20 条 runtime 行 + 工具行 + 全部 schema）、Agent 循环编译期可替换、team/goal/workspace/schedule/ptc/mcp 服务插件化、provider 候选注册、类型化循环内拦截链、eval 经预设工具行、宿主边界与文档收口 | `ARCHITECTURE.md` §2.18 / §2.38 / §2.39 / §4.1 / §5.1、`docs/DSH-ALIGNMENT.md` §4.4 |
 
 ## 还没有做的
@@ -27,11 +28,10 @@
 
 - **云形态的会话存储**：`SessionStore` 是 trait，`FsSessionStore` 与 `MemorySessionStore` 之外要加对象存储，
   前提是租约、跨设备同步与冲突合并的语义先定下来；现在的日志格式、锁与 fork 都假设单机文件。
-- **服务契约类型化与去中心化组合（待做，计划待审理）**：第一批做类型化 `ServiceKey`（TypeId）
-  的 kernel 依赖解析与 runtime/presets 迁移，并补 `Runtime` 只读服务访问器；后续方向是薄组合根、
-  HostServices/TurnContext 所有权分层与 provider/session 归还插件，保持 Rust 原生与编译期装配，
-  不引入动态加载/HMR/字符串 DI。计划、审理清单、服务契约表与分阶段边界见
-  [`docs/SERVICE-CONTRACT-PLAN.md`](docs/SERVICE-CONTRACT-PLAN.md)。
+- **服务契约后续批次（待设计评审）**：provider/session 所有权归插件（`BuildEnv` 收缩、session
+  后端与 writer 时序）、HostServices/TurnContext 所有权分层、`Runtime` 收缩为薄 facade、capability
+  preset/inactive 行与纯策略行合并。保持 Rust 原生与编译期装配，不引入动态加载/HMR/字符串 DI；
+  详细设计边界见 [`docs/SERVICE-CONTRACT-PLAN.md`](docs/SERVICE-CONTRACT-PLAN.md) 批次二/三。
 - **桌面 UI 的组件级测试**：纯函数（投影解析、markdown、切轮）已由 vitest 覆盖；组件层仍只有 CDP
   端到端。要做需要引入 DOM 测试环境，收益要单独评估，不默认引入。
 

@@ -17,7 +17,7 @@ use drust_runtime::services::{
     PROMPT_SERVICE, PRUNE_SERVICE, PTC_SERVICE, SANDBOX_SERVICE, SCHEDULE_SERVICE, SESSION_SERVICE,
     TEAM_SERVICE, TELEMETRY_SERVICE, TOOLS_SERVICE, WORKSPACE_SERVICE,
 };
-use drust_runtime::{Runtime, RuntimeConfig};
+use drust_runtime::{LlmService, Runtime, RuntimeConfig, ToolsService};
 
 /// 不访问网络的假 provider；装配只需要一个已注入的 provider 实例。
 struct FakeProvider;
@@ -72,6 +72,12 @@ async fn standard_rows_declare_the_expected_service_contracts() {
         .await
         .expect("standard runtime assembles");
     let contracts = runtime.plugin_contracts();
+
+    // 类型化只读访问器：服务按类型取回，未注册的类型返回 None。
+    assert!(runtime.service::<LlmService>().is_some());
+    assert!(runtime.service::<ToolsService>().is_some());
+    struct NotRegisteredService;
+    assert!(runtime.service::<NotRegisteredService>().is_none());
 
     // HostPlugin 提供 ToolHost；内部插件不在插件页列 schema，但契约诊断可见。
     assert_keys(

@@ -283,6 +283,15 @@ impl Runtime {
         self.kernel.plugin_contracts()
     }
 
+    /// 按类型从本次装配的服务表读取一个服务，返回共享句柄。
+    ///
+    /// 这是给宿主与新消费方的类型化入口：不需要把每个能力都做成 `Runtime`
+    /// 的专用字段；缺失返回 `None`，与 `Ctx::get`/`Kernel::get` 的语义一致。
+    /// 返回值是 `Arc<T>`，不会跨 `await` 持锁；现有专用字段在第一批保持兼容。
+    pub fn service<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.kernel.get::<T>()
+    }
+
     /// 每个插件行按执行顺序的配置 schema（工具行与 runtime 行；内部 HostPlugin 不在
     /// 此列）。runtime 行在装配期已被要求必须有 schema，因此正常情况下每一项都是
     /// Some；没有 schema 的自定义工具行才会是 None。

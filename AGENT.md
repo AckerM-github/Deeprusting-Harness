@@ -149,6 +149,16 @@ JSONL——多会话不引入任何新日志格式。
 `interceptor.applied`/`interceptor.denied`（只记字段名/决策码/原因摘要，不记值、prompt 或完整敏感
 输出），直通不写事件；`tool_pre` 在写 `tool.call`/checkpoint 之前且先于审批与 veto（B7 顺序不变），
 `tool_post` 只覆盖执行器实际执行过的调用；子代理继承父会话同一份注册表。
+
+**B25 服务契约按类型，不按行 id**：预设行 id 只用于配置 / `plugins.toml` / `before` / `after`
+（字符串）；插件间能力依赖只用 `ServiceKey { name, TypeId }`：提供方在 `Plugin::provides` 声明，
+消费方在 `requires`/`optional_requires` 引用同一 `ServiceKey` 常量（runtime 服务在
+`drust-runtime::services`，`ToolHost` 在 `drust-presets`），内核按 `TypeId` 解析并提供排序。
+plugin id 不再作为依赖匹配键；同一 `TypeId` 被两个插件声明提供报 `DuplicateService`；硬依赖缺失报
+`UnknownRequirement`（带服务名）；可选缺失仍记 `missing_optional` 且插件照常 apply/自行降级。
+一个插件可提供多个服务；`HostPlugin` 提供 `ToolHost`，工具行与 `runtime-tools`/`runtime-mcp` 依赖它。
+`Kernel::plugin_contracts()`/`Runtime::plugin_contracts()` 是只读诊断，`Runtime::service::<T>()` 是
+宿主按类型取服务的入口（专用字段保留兼容）。禁止字符串服务注入、按 plugin id 依赖或复刻动态 loader/HMR。
 ## 6. 代码规范
 
 **语言**：注释、文档、提交说明用中文；标识符、协议名、crate 名、事件名保持英文（`fold`、`turn`、`tool.call` 不译）。
@@ -186,7 +196,7 @@ JSONL——多会话不引入任何新日志格式。
 
 **加一个 provider**：新 crate 实现 `LlmProvider` + `ProviderFactory`（kind/元数据/`config_schema`）→ 在 `drust-llm-catalog` 注册候选（新 provider = 新 crate + 候选注册 + 可选预设行，不改 runtime/headless）→ `--provider` 或预设行 kind → `model.selected` 只记 kind/model → 离线 wire 测试（SSE 分片、tool_calls、usage）。
 
-**加一个 runtime 服务/插件**：`drust-runtime/src/factory.rs` 注册 `RuntimeFactory`（行配置 `deny_unknown_fields`）→ 在 `drust-plugin-schema` 登记该行 schema 并让插件 `schema()` 返回它 → 预设文件加 `kind = "runtime"` 行 → 需要服务就在 `Runtime` 上 provide → 降级行为要有测试（删掉非 critical 行仍能跑/明确报缺）。runtime 行缺 schema 会在装配期被 `MissingSchema` 拒绝。
+**加一个 runtime 服务/插件**：`drust-runtime/src/factory.rs` 注册 `RuntimeFactory`（行配置 `deny_unknown_fields`）→ 在 `drust-plugin-schema` 登记该行 schema 并让插件 `schema()` 返回它 → 在 `drust-runtime::services` 定义该服务的 `ServiceKey` 常量（或复用已有的）→ 插件 `provides()` 返回它，`apply` 里用 `ctx.provide::<T>` 注册真实值 → 消费者在 `requires`/`optional_requires` 引用该 `ServiceKey`（不要写 `runtime-*` plugin id / 字符串名）→ 预设文件加 `kind = "runtime"` 行 → 补契约测试（`runtime/tests/contracts.rs`）与降级行为测试（删掉非 critical 行仍能跑/明确报缺）。runtime 行缺 schema 会在装配期被 `MissingSchema` 拒绝；`Runtime::plugin_contracts()` 会显示该行的契约。
 
 **改循环行为**：实现 `drust_agent::Interceptor` 注册进 `InterceptorRegistry`（`RuntimeConfig::with_interceptors` 或 `runtime-interceptors` 行提供的服务）；不要用 `RunHooks`/`EventBus` 改状态，也不要往循环里加 if 分支。
 

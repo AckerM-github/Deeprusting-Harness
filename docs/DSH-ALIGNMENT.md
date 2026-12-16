@@ -14,7 +14,8 @@
 
 主干已对齐：日志即事实、`fold` 纯函数、投影注册表、执行器 seam、沙箱三档、审批 fail-closed、
 `ToolEffect`、子代理继承沙箱/审批、jobs、skill/memory、usage/trace、离线评测、运行时插件化
-（20 条 runtime 行 + 工具行，全部带 schema）、Agent 循环编译期可替换、循环内类型化拦截链。
+（20 条 runtime 行 + 工具行，全部带 schema）、类型化服务契约（`ServiceKey`/`TypeId`）、
+Agent 循环编译期可替换、循环内类型化拦截链。
 
 四项领先：预算（步数/token/时长/成本）、幂等键 + 崩溃续跑、usage 账本与 `drust usage`、模型侧 `team` 工具。
 
@@ -26,6 +27,7 @@
 | `fold` 纯函数投影 | `drust-session::fold` | 不读时钟、不做 IO；同一日志同一视图 |
 | 投影注册表 | `drust-projection` | 10 个内置投影，UI 拿整值快照 |
 | 插件契约 + bundle 层叠 | `drust-kernel` | `id/requires/optional_requires/provides/schema/apply`；TOML merge_patch 分层 |
+| 类型化服务契约 | `drust-kernel::service` + `drust-runtime::services` | 依赖按 `ServiceKey { name, TypeId }` 解析；行 id 只做配置/排序提示；plugin 不再按 id 依赖 |
 | 显式生命周期 | `drust-kernel::ctx::Scope` | 登记式 `effect` + 逆序 `dispose`，比 fiber 树可测 |
 | 运行时装配即插件 | `drust-runtime` + `drust-presets` + `drust-plugin-schema` | 预设文件是唯一接线处；20 个 runtime 行/工厂，工具行与能力行同挂主 kernel，所有行有 schema |
 | provider 候选插件化 | `drust-llm-catalog` + `drust-llm-*` | runtime 不再硬编码厂商列表；新 provider = 新 crate + 候选注册 + 行 |
@@ -43,6 +45,8 @@
 ## 3. 刻意不抄的部分（写清原因，免得下次再讨论）
 
 - **cordis 的隐式 fiber 树**：Rust 里显式 `Scope` + `Drop` 更可控、更好测。
+- **Cordis 的字符串服务名 inject / 动态服务容器**：我们用类型化 `ServiceKey` + 编译期服务表；
+  可读名字只用于诊断/报告，不参与依赖匹配。
 - **整行覆盖的 patch 语义**：merge_patch 能局部改配置，是优势不是妥协。
 - **65+ 种事件 + `surfaceOp` 区间替换**：事件是事实层，够用就好；我们 40 种覆盖全部现值投影。
 - **Typert 双端 RPC / API gateway / remoteAccess**：单进程桌面用 Tauri `Channel` 已是最短路径；
@@ -120,6 +124,24 @@ B1–B10 提交后做了一轮独立复核（`docs/REVIEW-B1-B10.md`），结论
 | P13 宿主瘦身/文档 | eval 经预设工具行；清理 legacy 装配与文档 | 本文件 + `ARCHITECTURE.md` + `AGENT.md` |
 | P14 循环内拦截链 | `drust-agent::interceptor` + `InterceptorService`/`runtime-interceptors` | `drust-agent/tests/interceptors.rs`、`runtime/tests/interceptors.rs`、`interceptor.*` 事件 |
 
+### 4.5 服务契约批次一（ServiceKey，已实施）
+
+按 `docs/SERVICE-CONTRACT-PLAN.md` 完成第一批（后续 provider/session 所有权、HostServices/TurnContext、
+capability preset 仍待设计）：
+
+- kernel：`ServiceKey { name, TypeId }`（MSRV 1.85 用 `fn() -> TypeId` 常量构造）、
+  `Plugin` 的 `provides`/`requires`/`optional_requires` 改为 `&'static [ServiceKey]`，
+  `DuplicateService`、`UnknownRequirement` 服务名文本、`PluginContract`/`plugin_contracts()`；
+- runtime/presets：20 条 runtime 行与 5 个工具行迁移到 `drust-runtime::services` 常量；
+  `HostPlugin` 提供 `ToolHost`，工具行/runtime-tools/runtime-mcp 依赖它；
+- 宿主：`Runtime::plugin_contracts()` 与 `Runtime::service::<T>() -> Option<Arc<T>>`；
+  现有 `Runtime` 专用字段保留兼容；
+- 验证：`drust-kernel/tests/contract.rs`、`drust-runtime/tests/contracts.rs`、既有 runtime 删行/降级测试；
+  根 workspace fmt/clippy/test 全绿。
+
+与 DSH 的边界：对齐「plugin 提供 service、消费方依赖 service、一插件多服务、作用域 effect 清理」；
+不照搬字符串名、动态 loader/HMR、per-agent 动态 Context 与可选 inject 自动跳过。
+
 ## 5. 仍然开放的差距
 
 不再维护「DSH 有什么我们缺什么」的全量清单——它会立刻过时。判断新差距时用这四条验收标准：
@@ -131,7 +153,8 @@ B1–B10 提交后做了一轮独立复核（`docs/REVIEW-B1-B10.md`），结论
 
 尚未做的架构项（按需再做，不要提前）：
 
-- 单插件热更：`dispose` 目前是整内核粒度；
+- 单行配置重载已有 `Kernel::reload`；不做运行时 HMR/任意插件热替换（整内核 `dispose` 仍是整体卸载）；
+- 服务契约后续批次：provider/session 所有权归插件、HostServices/TurnContext 分层、capability preset 与纯策略行合并（待设计评审）；
 - 第二存储后端（云形态）与跨设备同步；
 - 父会话团队服务在桌面外的跨轮复用（`RuntimeConfig.team_service` 注入口已有，宿主尚未默认持有）；
 - 动态插件运行时、npm 安装/热重载、客户端 UI 插件运行时：明确非目标。
@@ -140,6 +163,7 @@ B1–B10 提交后做了一轮独立复核（`docs/REVIEW-B1-B10.md`），结论
 
 - 装配入口：`crates/drust-runtime/src/plugin.rs`；`crates/drust-headless/src/run.rs` 只剩入口职责
 - 插件契约：`crates/drust-kernel/src/plugin.rs`；生命周期：`crates/drust-kernel/src/ctx.rs`；bundle：`crates/drust-kernel/src/bundle.rs`
+- 服务契约：`crates/drust-kernel/src/service.rs`、`crates/drust-runtime/src/services.rs`、`crates/drust-presets/src/host.rs`
 - 工具：`crates/drust-tools-builtin/src/lib.rs`（16 个）；执行器：`crates/drust-agent/src/executor.rs`
 - 事件：`crates/drust-session/src/event.rs`（40 种）；投影：`crates/drust-projection/src/builtin.rs`（10 个）
 - 提示词：`crates/drust-prompt/src/lib.rs` + `crates/drust-runtime/src/prompt.rs`

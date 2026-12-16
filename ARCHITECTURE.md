@@ -276,33 +276,47 @@ pub enum QuestionAnswer { Answered(String), Dismissed, TimedOut, Unavailable }
 headless 不再自己决定工具集、MCP、委派、沙箱、提示词，也不再自己构造循环。`drust-runtime` 把装配
 拆成插件，挂在一个 `drust-kernel` 内核上：
 
-| 插件 | id | 依赖 | 提供 |
+| 插件 | id | 依赖（ServiceKey） | 提供（ServiceKey） |
 |---|---|---|---|
 | ProviderPlugin | `runtime-provider` | — | `LlmService` |
-| ToolsPlugin | `runtime-tools` | 工具宿主 | `ToolsService`（只收口共享工具表；工具行、MCP、委派分别注册） |
+| ToolsPlugin | `runtime-tools` | `ToolHost` | `ToolsService`（只收口共享工具表；工具行、MCP、委派分别注册） |
 | ApprovalPlugin | `runtime-approval` | — | `ApprovalService`（审批策略） |
 | SandboxPlugin | `runtime-sandbox` | — | `SandboxService`（后端可选：auto / path-guard / windows，fail-closed） |
 | AskerPlugin | `runtime-asker` | — | `AskerService`（可缺省：删行后无人可问） |
 | CompactionPlugin | `runtime-compaction` | — | `CompactionService`（可缺省：删行后关闭压缩） |
 | PrunePlugin | `runtime-prune` | — | `PruneService`（工具结果剪枝策略） |
 | AutoTitlePlugin | `runtime-auto-title` | — | `AutoTitleService`（可缺省：删行后关闭自动标题） |
-| TeamPlugin | `runtime-team` | provider/tools/approval/sandbox（可选 mcp） | `TeamService` + subagent/team 委派工具 |
+| TeamPlugin | `runtime-team` | `LlmService`/`ToolsService`/`ApprovalService`/`SandboxService`（可选 `McpService`/`InterceptorService`） | `TeamService` + subagent/team 委派工具 |
 | PromptPlugin | `runtime-prompt` | — | `PromptService`（系统提示 + 每轮上下文） |
 | SessionPlugin | `runtime-session` | — | `SessionService`（会话打开、读取、折叠） |
 | TelemetryPlugin | `runtime-telemetry` | — | `TelemetryService`（遥测 + observer fanout） |
-| AgentPlugin | `runtime-agent` | provider/tools/prompt/approval/sandbox/prune（可选 telemetry/asker/compaction/auto-title/team/mcp） | `AgentService`（`Arc<dyn Agent>`） |
+| AgentPlugin | `runtime-agent` | `LlmService`/`ToolsService`/`PromptService`/`ApprovalService`/`SandboxService`/`PruneService`（可选 `TelemetryService`/`AskerService`/`CompactionService`/`AutoTitleService`/`TeamService`/`PtcService`/`McpService`/`InterceptorService`） | `AgentService`（`Arc<dyn Agent>`） |
 | ProjectionPlugin | `runtime-projection` | — | `ProjectionService` |
-| McpPlugin | `runtime-mcp` | 工具宿主（可缺省行） | `McpService` + MCP 工具注册进共享 `ToolHost` |
+| McpPlugin | `runtime-mcp` | `ToolHost`（可缺省行） | `McpService` + MCP 工具注册进共享 `ToolHost` |
 | WorkspacePlugin | `runtime-workspace` | — | `WorkspaceService`（`workspace_diff` 开关；每轮取 watcher） |
-| GoalPlugin | `runtime-goal` | session（可选） | `GoalService`（active goal 自动续跑，可缺省） |
-| PtcPlugin | `runtime-ptc` | tools（可选 team/mcp） | `PtcService`（`run_code` 执行器与模型可见表；默认关闭） |
+| GoalPlugin | `runtime-goal` | 可选 `SessionService` | `GoalService`（active goal 自动续跑，可缺省） |
+| PtcPlugin | `runtime-ptc` | `ToolsService`（可选 `TeamService`/`McpService`） | `PtcService`（`run_code` 执行器与模型可见表；默认关闭） |
 | SchedulePlugin | `runtime-schedule` | — | `ScheduleService`（规则/持久化/触发编排；桌面宿主保留 ticker） |
 | InterceptorPlugin | `runtime-interceptors` | — | `InterceptorService`（循环内拦截链注册表；可缺省） |
 
 `Runtime::build(&RuntimeConfig)` / `assemble(&RuntimeConfig)` 只做「provider 兜底 → 按行序调用工厂 →
-`Kernel` 排序 apply → 从服务表读回 `Runtime`」。装配顺序由 `requires()` 拓扑排序保证，写错顺序会被
-kernel 直接拒绝；`Runtime` 保留 kernel 并暴露 agent 等服务，调用方（headless / 桌面）从 `runtime.agent`
-取已装配好的循环。
+`Kernel` 按服务契约与排序提示 apply → 从服务表组装 `Runtime`」。装配顺序由 `requires()` 的
+`ServiceKey` 依赖图与 `before`/`after` 行提示拓扑排序保证，写错顺序会被 kernel 直接拒绝；`Runtime`
+保留 kernel 并暴露 agent 等服务，调用方（headless / 桌面）从 `runtime.agent` 取已装配好的循环，
+也可以经 `Runtime::service::<T>()` 按类型读取服务。
+
+**Plugin 与 Service 的分工（服务契约）**：预设行 id 是配置 / `plugins.toml` 补丁 / `before` / `after`
+的字符串键；插件间的能力依赖一律用类型化 `ServiceKey { name, TypeId }`（`name` 只作诊断/文档标签）。
+`Plugin::provides` / `requires` / `optional_requires` 返回 `&'static [ServiceKey]`，内核按 `TypeId`
+解析：提供方先于消费方；硬依赖缺失报 `UnknownRequirement { plugin, missing: 服务名 }`；同一 `TypeId`
+被两个插件声明提供报 `DuplicateService`；可选依赖缺失仍记 `missing_optional` 且插件照常 `apply`。
+`HostPlugin`（内部插件）提供 `ToolHost`；5 个工具行与 `runtime-tools` / `runtime-mcp` 都依赖它，
+工具行先于 `runtime-tools` 的 order hint 仍按行 id。`Plugin::provides` 是对 `ctx.provide::<T>` 的
+类型声明，条件提供（例如 `TeamPlugin` 在 `subagents=false` 时不 provide）不做强制的 post-apply 校验。
+`Kernel::plugin_contracts()` / `Runtime::plugin_contracts()` 给出已应用插件的只读契约快照（含内部
+`HostPlugin`），供测试与插件页诊断；`Runtime::service::<T>() -> Option<Arc<T>>` 是宿主按类型取服务的
+统一入口。第一批保留 `Runtime` 现有专用字段兼容，后续阶段再把宿主迁移到 `HostServices` /
+`TurnContext` 分层（见 `docs/SERVICE-CONTRACT-PLAN.md`）。
 
 循环本身也是插件：`drust-agent` 定义 `Agent` trait（run / resume / cancel）与装配声明 `AgentSpec`、
 工厂 `AgentFactory`。生产默认只有 `AgentLoopFactory -> AgentLoop` 一套实现；`RuntimeConfig.agent_factory`
@@ -495,18 +509,21 @@ headless 仍是 turn driver 的宿主（B2a 的决定），但不再知道这些
 
 ### 2.28 插件契约：可选依赖、能力声明、配置校验、降级报告
 
-`Plugin` 多了三个 additive 的默认实现，旧插件一行不改：
+`Plugin` 通过三个默认方法声明**类型化服务契约**（名字只作诊断，依赖按 `ServiceKey` 的 `TypeId`
+解析；详见 §4.3）：
 
+- `provides()`：声明本插件应用后提供的服务（与 `ctx.provide::<T>` 对应的类型声明）；供依赖图、
+  `plugin_contracts()` 与插件页诊断使用。一个插件可以声明多个服务。
 - `optional_requires()`：缺失时插件照常 `apply`（自行用 `Ctx::get` 判断降级），不会 build 失败；
-  缺失名记进 `BuildReport::missing_optional`，供插件页/诊断显示降级原因。满足规则是
-  「已挂载插件 id」或「某个插件的 `provides()` 里的名字」；满足时提供方会排在使用方之前。
-- `provides()`：声明自己提供的能力名，供 `optional_requires` 匹配与排序使用。
-- `requires()` 仍是硬依赖：缺失即 `MissingRequirement`，且「mount 了但被 skip」也算缺失。
+  缺失的服务名记进 `BuildReport::missing_optional`；满足时提供方排在使用方之前。
+- `requires()`：硬依赖；缺失即 `UnknownRequirement { plugin, missing: 服务名 }`。`before`/`after`
+  排序提示仍按行 id；plugin id 不再是依赖匹配键。同一 `TypeId` 被两个插件声明提供报
+  `DuplicateService`。
 
 `Kernel::builder()` 多了两个开关与一个报告入口：
 
 ```rust
-builder.validate_config(true)   // 默认 false
+builder.validate_config(true)   // 默认 true
 builder.fail_fast(false)        // 默认 true
 let (result, report) = builder.build_report();
 ```
@@ -747,7 +764,8 @@ status/restart` 是进程外管理面，直接使用 `drust-mcp` 的 `McpHost`�
 
 ## 4. 插件内核（drust-kernel）
 
-四要素跟 DSH 对齐：`id` / `requires` / `schema`（JSON Schema）/ `apply(ctx, config)`。
+四要素跟 DSH 对齐：`id` / `requires` / `schema`（JSON Schema）/ `apply(ctx, config)`；`requires` /
+`optional_requires` / `provides` 用类型化 `ServiceKey` 表达服务契约（见 §4.3）。
 
 - 服务是**类型化**的：`ctx.provide::<T>(v)` / `ctx.require::<T>()`，没有字符串服务名。
 - 启动顺序由 `requires` 拓扑排序决定，环和未知依赖都在 build 期报错。
@@ -756,8 +774,9 @@ status/restart` 是进程外管理面，直接使用 `drust-mcp` 的 `McpHost`�
 - bundle 是 `[[plugins]]` 的层叠：同 id 后层即 patch（`config` 用 JSON Merge Patch 叠、
   `plugin` 变了直接报错），`before` / `after` 与 `requires` 一起参与拓扑排序，
   `critical = false` 的缺失插件告警后跳过。
-- 契约补全（B3）：`optional_requires()` 与 `provides()` 是 additive 的，可选依赖缺失时插件照常
-  apply 并把缺失记进 `missing_optional`（硬依赖缺失仍是错误）；`Builder::validate_config(true)` 用自研
+- 服务契约（类型化）：`requires()` / `optional_requires()` / `provides()` 接收/返回 `ServiceKey`
+  （`name` + `TypeId`）；内核按 `TypeId` 解析依赖与重复提供；可选依赖缺失时插件照常 apply 并把
+  服务名记进 `missing_optional`（硬依赖缺失报 `UnknownRequirement`）；`Builder::validate_config(true)` 用自研
   JSON-Schema 子集（type/required/properties/additionalProperties/enum/minimum/maximum）校验配置，
   错误带 plugin id 与 JSON Pointer；`Ctx::provide_raw/get_raw` 提供字符串键的松散通道（与类型化
   服务表分开命名空间）；`fail_fast(false)` + `build_report()` 一次尝试全部插件并报告
@@ -809,8 +828,32 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
 - dispose 之后服务表清空（`Services::clear`），所以"卸载"之后 `ctx.require` 会如实报缺失。
 - `Kernel::plugin_schemas()` 是 `Plugin::schema()` 的第一个消费者：按执行顺序给出
   `(id, JSON Schema)`，桌面设置页可以据此渲染表单，不用再手写一份 schema。
-- 粒度说明：一次 `build` 共用一个内核级 Scope，所以 `dispose` 是**整内核卸载**；
-  单插件热更需要 per-plugin Scope，暂未做（TODOS 里记着）。
+- 粒度说明：一次 `build` 的晚到注册共用一个内核级 Scope，所以 `dispose` 是**整内核卸载**；
+  每个已应用插件另有自己的 Scope，`Kernel::reload(id, config)` 因此能只重载一行配置（依赖方持有
+  的旧 `Arc` 不会被替换，重新查表才得到新实例）；不做运行时 HMR/任意插件热替换。
+
+### 4.3 服务契约：Plugin 与 Service 的分工
+
+- **Plugin（装配/生命周期/配置单位）**：行 id（TOML / patch / `before` / `after` 的字符串键）、工厂、
+  schema、`apply` 与 effect；`Plugin` trait 本身在 kernel。
+- **Service（跨插件类型化 API）**：`ctx.provide::<T>` 放入服务表的值（struct 或 trait object）；
+  `ServiceKey { name, TypeId }` 只用于契约声明与依赖解析，`name` 是错误/报告/文档标签。
+- **依赖解析**：`requires()` / `optional_requires()` 返回 `&'static [ServiceKey]`；内核按 `TypeId`
+  找到唯一提供方并排序。**plugin id 不作为依赖匹配键**；`before` / `after` 排序提示仍按行 id。
+  同一 `TypeId` 被两个插件声明提供报 `DuplicateService`；硬依赖缺失报 `UnknownRequirement`
+  （`missing` 是服务名）；可选缺失记 `missing_optional` 且插件照常 `apply`。
+- **一插件多服务**：`provides()` 可返回多个 key，`apply` 可多次 `ctx.provide`；不强制一行一服务。
+- **诊断**：`Kernel::plugin_contracts()` / `Runtime::plugin_contracts()` 给出 id + provides/requires/
+  optional_requires 快照（含内部 `HostPlugin`）；`Runtime::service::<T>() -> Option<Arc<T>>` 是宿主
+  按类型取服务的只读入口。`drust-runtime::services` 集中 20 个 runtime 服务常量；`ToolHost` 常量在
+  `drust-presets::host`，由 `HostPlugin` 提供。
+- **实现细节**：MSRV 1.85 下 `TypeId::of` 不是 const，因此 `ServiceKey` 以 `fn() -> TypeId` 函数
+  指针保存类型身份，`ServiceKey::of::<T>(name)` 仍是 `const fn`，可在静态切片/常量中使用。
+- **与 Cordis 的对齐边界**：对齐「plugin 提供/依赖 service、作用域 effect 清理、配置 schema、一插件
+  多服务」的语义，用 Rust 类型系统承载；不对齐字符串服务名、动态 loader/HMR、per-agent 动态
+  Context、可选 inject 自动跳过（我们用 `missing_optional` + `Option`/`ctx.get` 显式降级）。
+- **后续方向（未实施）**：薄组合根、`HostServices` / `TurnContext` 所有权分层、provider/session
+  归还插件、capability preset 与纯策略行合并；计划见 `docs/SERVICE-CONTRACT-PLAN.md`。
 
 ## 5. 工具
 

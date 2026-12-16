@@ -1,20 +1,21 @@
-# 服务契约与组合收口实施计划（待审理）
+# 服务契约与组合收口实施计划
 
-> 状态：**待审理**（未动代码）。审完后从 §5「批次一」开始实施。
+> 状态：**批次一已实施**（2026-12-16；T1–T4 完成并提交）。批次二/三（provider/session 所有权、
+> HostServices/TurnContext、capability preset 与行合并）仍待设计评审；实施记录见 §10。
 > 基线：P1–P14 插件对齐工作单已完成并删除后的主干；本文是独立后继任务，不回退已有成果。
 > 2026-12-15 / 2026-12-16 讨论沉淀：DSH plugin/service 对比、runtime 行数、去中心化组合、Cordis 语义的 Rust 原生对齐、Rust 开源参考项目。
 
-## 0. 审理清单（请先确认）
+## 0. 审理清单（已确认并实施）
 
-开始实施前只需要确认下面几项：
+批次一实施时确认的决策：
 
-- [ ] **采用类型化 `ServiceKey { name, TypeId }`**：服务身份按类型解析；`name` 只用于错误、`missing_optional`、schema/插件页/文档。不做纯字符串服务 DI。
-- [ ] **第一批只做 T1–T4**（kernel 服务契约 + runtime/presets 迁移 + `Runtime` 只读服务访问器 + 文档），拆 2 个提交。**不做** provider/session 所有权迁移、HostServices/TurnContext 拆分、capability preset、runtime 行合并。
-- [ ] **生产插件依赖全部迁到 ServiceKey**；不保留字符串 `requires/optional_requires` 作为生产依赖（旧 kernel 测试/自定义插件同步迁移）。如要兼容，仅保留明确标注的 legacy 入口。
-- [ ] **`ToolHost` 作为服务契约**：内部 `HostPlugin` 提供 `ToolHost`；工具行、`runtime-tools`、`runtime-mcp` 依赖它。
-- [ ] **兼容边界**：第一阶段保留现有 `Runtime` 公共字段与 `RuntimeError::MissingService { service, row }` 行为，只新增 `Runtime::service::<T>()` / `plugin_contracts()` 等只读入口；不在本批删除字段或改 provider/session 构造顺序。
-- [ ] **后续阶段（§5 批次二/三）先单独写设计/ADR，再实施**；不在本批一起做。
-- [ ] 批次一完成后更新 `ARCHITECTURE.md`、`AGENT.md`、`docs/DSH-ALIGNMENT.md`、`TODOS.md` 并删除本文件的"待办"入口（或保留为已实施记录）。
+- [x] **采用类型化 `ServiceKey { name, TypeId }`**：服务身份按类型解析；`name` 只用于错误、`missing_optional`、schema/插件页/文档。不做纯字符串服务 DI。
+- [x] **第一批只做 T1–T4**（kernel 服务契约 + runtime/presets 迁移 + `Runtime` 只读服务访问器 + 文档）。**不做** provider/session 所有权迁移、HostServices/TurnContext 拆分、capability preset、runtime 行合并。
+- [x] **生产插件依赖全部迁到 ServiceKey**；不保留字符串 `requires/optional_requires` 作为生产依赖（旧 kernel 测试/自定义插件同步迁移）。
+- [x] **`ToolHost` 作为服务契约**：内部 `HostPlugin` 提供 `ToolHost`；工具行、`runtime-tools`、`runtime-mcp` 依赖它。
+- [x] **兼容边界**：第一阶段保留现有 `Runtime` 公共字段与 `RuntimeError::MissingService { service, row }` 行为，只新增 `Runtime::service::<T>()` / `plugin_contracts()` 等只读入口；不在本批删除字段或改 provider/session 构造顺序。
+- [x] **后续阶段（§5 批次二/三）先单独写设计/ADR，再实施**；不在本批一起做。
+- [x] 批次一完成后更新 `ARCHITECTURE.md`、`AGENT.md`、`docs/DSH-ALIGNMENT.md`、`TODOS.md`，本文件保留为已实施记录。
 
 ## 1. 原则与边界
 
@@ -26,6 +27,8 @@
 **明确不做的**：动态插件启停/热替换/HMR、字符串 DI、per-agent 动态 ctx 覆盖、把 kernel/session/fold/core/agent loop 骨架/宿主适配器插件化。
 
 ## 2. 现状与差距
+
+> 下面记录的是批次一实施前的现状（保留为决策依据）；依赖已迁移为 ServiceKey，最新落点见 §10。
 
 ### 2.1 我们当前（P1–P14 之后）
 
@@ -195,12 +198,12 @@
 
 **批次一（必须）**
 
-- [ ] 提交 1、2 各自单独通过根门禁（fmt/clippy/test --workspace --offline）。
-- [ ] `Plugin` 依赖方法为类型化 `ServiceKey`；kernel 按 `TypeId` 解析；重复提供/缺失有明确错误；排序提示仍按行 id。
-- [ ] 所有 runtime 插件按 §3.2 表声明 `provides`；生产 runtime/工具行不再按 `runtime-*` plugin id 声明依赖（order hint 除外）。
-- [ ] `Kernel::plugin_contracts()`、`Runtime::plugin_contracts()`/`Runtime::service::<T>()` 可用；现有 `Runtime` 公共字段与字段行为不变。
-- [ ] 行 id、预设 TOML、schema、事件、日志/fold/证据不变量、B7 审批顺序、B19 PTC 默认关、拦截链审计、非 critical 行降级、`MissingService` session/provider 语义无回归。
-- [ ] 文档同步完成；未引入动态加载/HMR/字符串 DI/第二套 agent loop。
+- [x] 提交 1、2 各自单独通过根门禁（fmt/clippy/test --workspace --offline）。
+- [x] `Plugin` 依赖方法为类型化 `ServiceKey`；kernel 按 `TypeId` 解析；重复提供/缺失有明确错误；排序提示仍按行 id。
+- [x] 所有 runtime 插件按 §3.2 表声明 `provides`；生产 runtime/工具行不再按 `runtime-*` plugin id 声明依赖（order hint 除外）。
+- [x] `Kernel::plugin_contracts()`、`Runtime::plugin_contracts()`/`Runtime::service::<T>()` 可用；现有 `Runtime` 公共字段与字段行为不变。
+- [x] 行 id、预设 TOML、schema、事件、日志/fold/证据不变量、B7 审批顺序、B19 PTC 默认关、拦截链审计、非 critical 行降级、`MissingService` session/provider 语义无回归。
+- [x] 文档同步完成；未引入动态加载/HMR/字符串 DI/第二套 agent loop。
 
 **后续批次（另行验收）**
 
@@ -232,3 +235,25 @@
 - **拦截器审计可见性**：`interceptor.applied`/`interceptor.denied` 已落盘但当前无投影/stream/UI 消费者。
 - **能力 provenance**：`SessionHeader` 只记 preset/model，实际插件行/`missing_optional`/`BuildReport` 未进会话证据；可考虑脱敏后的能力清单摘要（不落 api_key/base_url）用于重放/评测/排障。
 - **类型化插件错误与 eval 装配一致性**：`ApplySource(String)` 丢失结构化错误链；`drust-eval` 直接用 `AgentLoopFactory` 拼 `AgentSpec`，不等价于完整 runtime 策略组合；另行评估。
+
+## 10. 实施记录（2026-12-16）
+
+批次一已完成，最终实现与计划的差异/落点：
+
+- **提交拆分**：`refactor(kernel): 以类型化服务契约解析插件依赖` 包含 T1–T3 与必要的全仓 `Plugin`
+  签名迁移（类型签名变更是 workspace 级 breaking，无法单独提交 kernel 而保持门禁全绿），并在同提交
+  加上 `Runtime::plugin_contracts()` 以支撑契约测试；第二个提交 `refactor(runtime): 正式化类型化服务契约与依赖声明`
+  包含 `Runtime::service::<T>()` 与全部文档。
+- **MSRV 1.85**：`TypeId::of` 在 MSRV 下不是 const（clippy 报稳定版本 1.91）；按计划改用
+  `ServiceKey { name, type_id: fn() -> TypeId }`，`ServiceKey::of::<T>(name)` 仍是 `const fn`，
+  静态切片/常量可继续使用；接口语义与计划一致。
+- **解析实现**：只按 `ServiceKey` 的 `TypeId` 解析，不再支持按 plugin id 的依赖回退；
+  `before`/`after` 仍按行 id。同一插件重复声明同一 key 忽略，不同插件重复提供同一 `TypeId` 报
+  `DuplicateService { service, providers }`。
+- **诊断 API**：`Kernel::plugin_contracts()` / `Runtime::plugin_contracts()` 返回 `PluginContract`
+  快照（`Runtime` 版本包含内部 `HostPlugin`）；`Runtime::service::<T>()` 返回 `Option<Arc<T>>`
+  （与 `Kernel::get` 同形），`Runtime` 既有专用字段全部保留兼容。
+- **验证**：`crates/drust-kernel/tests/contract.rs`、`crates/drust-runtime/tests/contracts.rs`、
+  既有 runtime 删行/降级与 headless/CLI/桌面测试；根 workspace fmt/clippy/test 全绿。
+- **后续**：批次二/三保持本文 §5 方向，需单独设计评审后再实施；未在本批改动 provider/session
+  构造时序、Runtime 专用字段、runtime 行数或任何事件/日志格式。
