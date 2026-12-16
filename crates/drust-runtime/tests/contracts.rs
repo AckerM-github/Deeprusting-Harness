@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use drust_kernel::{Bundle, PluginContract, ServiceKey};
 use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest};
 use drust_presets::TOOL_HOST_SERVICE;
+use drust_runtime::drust_team::TeamService;
 use drust_runtime::services::{
     AGENT_SERVICE, APPROVAL_SERVICE, ASKER_SERVICE, AUTO_TITLE_SERVICE, COMPACTION_SERVICE,
     GOAL_SERVICE, INTERCEPTOR_SERVICE, LLM_SERVICE, MCP_SERVICE, MODEL_INFO_SERVICE,
@@ -44,6 +45,7 @@ impl LlmProvider for FakeProvider {
 fn config(dir: &Path) -> RuntimeConfig {
     let mut config = RuntimeConfig::new(dir).with_provider(Arc::new(FakeProvider));
     config.workspace_diff = false;
+    config.subagents = true;
     config
 }
 
@@ -190,8 +192,13 @@ async fn standard_rows_declare_the_expected_service_contracts() {
         "runtime-telemetry requires",
     );
     assert_keys(
-        contract(&contracts, "runtime-goal").optional_requires,
+        contract(&contracts, "runtime-goal").requires,
         &[SESSION_SERVICE],
+        "runtime-goal requires",
+    );
+    assert_keys(
+        contract(&contracts, "runtime-goal").optional_requires,
+        &[],
         "runtime-goal optional",
     );
     assert_keys(
@@ -243,4 +250,33 @@ async fn standard_rows_declare_the_expected_service_contracts() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn runtime_team_contract_tracks_the_subagents_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut off = RuntimeConfig::new(dir.path()).with_provider(Arc::new(FakeProvider));
+    off.subagents = false;
+    let runtime = Runtime::assemble_with(&off, &standard_layers(dir.path()))
+        .await
+        .expect("subagents=false runtime builds");
+    assert!(
+        contract(&runtime.plugin_contracts(), "runtime-team")
+            .provides
+            .is_empty(),
+        "an inactive TeamPlugin must not declare TeamService"
+    );
+    assert!(runtime.service::<TeamService>().is_none());
+
+    let mut on = off;
+    on.subagents = true;
+    let runtime = Runtime::assemble_with(&on, &standard_layers(dir.path()))
+        .await
+        .expect("subagents=true runtime builds");
+    assert_keys(
+        contract(&runtime.plugin_contracts(), "runtime-team").provides,
+        &[TEAM_SERVICE],
+        "runtime-team provides",
+    );
+    assert!(runtime.service::<TeamService>().is_some());
 }

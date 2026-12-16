@@ -35,7 +35,9 @@ fn tool_registry_result(data_dir: Option<&Path>, name: &str) -> Result<Registry,
     let preset = load(data_dir, name).map_err(|error| error.to_string())?;
     let services = Arc::new(Services::new());
     let host = ToolHost::new(Registry::new());
-    services.provide(host.clone());
+    services
+        .provide(host.clone())
+        .expect("standalone tool registry can seed ToolHost");
     for row in preset.tool_rows() {
         let plugin = build_tool_plugin(&row.plugin, &row.config)
             .map_err(|error| error.to_string())?

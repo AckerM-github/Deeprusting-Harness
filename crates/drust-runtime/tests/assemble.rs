@@ -298,7 +298,7 @@ async fn dispose_clears_every_runtime_service() {
         .unwrap();
 
     assert!(kernel.get::<LlmService>().is_some());
-    assert!(kernel.services().get::<ToolsService>().is_some());
+    assert!(kernel.get::<ToolsService>().is_some());
     assert!(kernel.get::<ApprovalService>().is_some());
     assert!(kernel.get::<SandboxService>().is_some());
     assert!(kernel.get::<PruneService>().is_some());
@@ -308,7 +308,7 @@ async fn dispose_clears_every_runtime_service() {
     kernel.dispose();
 
     assert!(kernel.get::<LlmService>().is_none());
-    assert!(kernel.services().get::<ToolsService>().is_none());
+    assert!(kernel.get::<ToolsService>().is_none());
     assert!(kernel.get::<ApprovalService>().is_none());
     assert!(kernel.get::<SandboxService>().is_none());
     assert!(kernel.get::<PruneService>().is_none());

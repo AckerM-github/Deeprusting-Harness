@@ -42,8 +42,11 @@ pub trait Plugin: Send + Sync {
     ///
     /// 内核用它匹配其他插件的 `requires`/`optional_requires` 并决定应用顺序；
     /// 宿主也用于诊断与设置页。声明按 `TypeId` 匹配，`name` 只作可读标签。声明
-    /// 是否与实际通过 [`Ctx::provide`](crate::Ctx::provide) 写入的类型化服务一致，
-    /// 由插件实现与装配测试负责（内核不做强制校验，以支持条件提供）。
+    /// 必须与 `apply` 实际通过 [`Ctx::provide`](crate::Ctx::provide) 写入的类型化
+    /// 服务一致：内核构建期会拒绝未声明/重复写入，并在 apply 后对照声明与实际
+    /// 集合（[`KernelError::ProvidesMismatch`](crate::KernelError)）。条件提供
+    /// 必须在这个方法里返回实际会提供的子集（例如 team 在 subagents=false 时为空，
+    /// goal 依赖 session 时声明为硬依赖）。
     fn provides(&self) -> &'static [ServiceKey] {
         &[]
     }

@@ -107,21 +107,17 @@ impl Plugin for GoalPlugin {
         &[GOAL_SERVICE]
     }
 
-    fn optional_requires(&self) -> &'static [ServiceKey] {
+    fn requires(&self) -> &'static [ServiceKey] {
         &[SESSION_SERVICE]
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
-        // 会话服务缺失时由装配层统一报 MissingService { service: "SessionService" }，
-        // 这里不抢着报 UnknownRequirement，也不提供半残服务。
-        let Some(session) = ctx.get::<SessionService>() else {
-            return Ok(());
-        };
+        let session = ctx.require::<SessionService>()?;
         ctx.provide(GoalService {
             session: (*session).clone(),
             data_dir: self.data_dir.clone(),
             max_rounds: self.max_rounds,
-        });
+        })?;
         Ok(())
     }
 }

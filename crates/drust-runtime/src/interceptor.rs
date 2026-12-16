@@ -69,7 +69,7 @@ impl Plugin for InterceptorPlugin {
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> Result<()> {
-        ctx.provide(self.service.clone());
+        ctx.provide(self.service.clone())?;
         Ok(())
     }
 }

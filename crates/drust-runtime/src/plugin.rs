@@ -285,8 +285,8 @@ impl Plugin for ProviderPlugin {
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
-        ctx.provide(LlmService(self.provider.clone()));
-        ctx.provide(self.model_info.clone());
+        ctx.provide(LlmService(self.provider.clone()))?;
+        ctx.provide(self.model_info.clone())?;
         Ok(())
     }
 }
@@ -318,7 +318,7 @@ impl Plugin for ToolsPlugin {
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
         let host = ctx.require::<ToolHost>()?;
-        ctx.provide(ToolsService((*host).clone()));
+        ctx.provide(ToolsService((*host).clone()))?;
         Ok(())
     }
 }
@@ -353,7 +353,13 @@ impl Plugin for TeamPlugin {
     }
 
     fn provides(&self) -> &'static [ServiceKey] {
-        &[TEAM_SERVICE]
+        // 条件提供必须与 apply 一致：subagents=false 时 apply 提前返回、不提供
+        // TeamService，契约里也不能声明它，否则构建期实际/声明比对会失败。
+        if self.config.subagents {
+            &[TEAM_SERVICE]
+        } else {
+            &[]
+        }
     }
 
     fn requires(&self) -> &'static [ServiceKey] {
@@ -442,7 +448,7 @@ impl Plugin for TeamPlugin {
                 .register(tool)
                 .map_err(|source| apply_error(TEAM_PLUGIN_ID, source))?;
         }
-        ctx.provide(service);
+        ctx.provide(service)?;
         Ok(())
     }
 }
@@ -521,7 +527,7 @@ impl Plugin for PtcPlugin {
             ctx.provide(PtcService {
                 executor: None,
                 tools: Registry::new(),
-            });
+            })?;
             return Ok(());
         };
         // 程序里的工具调用经共享工具表快照执行，因此放行集是装配期的全部工具。
@@ -537,7 +543,7 @@ impl Plugin for PtcPlugin {
         ctx.provide(PtcService {
             executor: Some(executor),
             tools: visible,
-        });
+        })?;
         Ok(())
     }
 }
@@ -568,7 +574,7 @@ impl Plugin for ApprovalPlugin {
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
-        ctx.provide(self.service.clone());
+        ctx.provide(self.service.clone())?;
         Ok(())
     }
 }
@@ -599,7 +605,7 @@ impl Plugin for SandboxPlugin {
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
-        ctx.provide(self.service.clone());
+        ctx.provide(self.service.clone())?;
         Ok(())
     }
 }
@@ -630,7 +636,7 @@ impl Plugin for AskerPlugin {
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
-        ctx.provide(self.service.clone());
+        ctx.provide(self.service.clone())?;
         Ok(())
     }
 }
@@ -661,7 +667,7 @@ impl Plugin for CompactionPlugin {
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
-        ctx.provide(self.service.clone());
+        ctx.provide(self.service.clone())?;
         Ok(())
     }
 }
@@ -692,7 +698,7 @@ impl Plugin for PrunePlugin {
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
-        ctx.provide(self.service.clone());
+        ctx.provide(self.service.clone())?;
         Ok(())
     }
 }
@@ -723,7 +729,7 @@ impl Plugin for AutoTitlePlugin {
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
-        ctx.provide(self.service.clone());
+        ctx.provide(self.service.clone())?;
         Ok(())
     }
 }
@@ -799,16 +805,16 @@ impl Plugin for PolicyPlugin {
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
         if let Some(service) = &self.asker {
-            ctx.provide(service.clone());
+            ctx.provide(service.clone())?;
         }
         if let Some(service) = &self.compaction {
-            ctx.provide(service.clone());
+            ctx.provide(service.clone())?;
         }
         if let Some(service) = &self.prune {
-            ctx.provide(service.clone());
+            ctx.provide(service.clone())?;
         }
         if let Some(service) = &self.auto_title {
-            ctx.provide(service.clone());
+            ctx.provide(service.clone())?;
         }
         Ok(())
     }
@@ -843,7 +849,7 @@ impl Plugin for WorkspacePlugin {
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
-        ctx.provide(self.service.clone());
+        ctx.provide(self.service.clone())?;
         Ok(())
     }
 }
@@ -897,7 +903,7 @@ impl Plugin for PromptPlugin {
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
-        ctx.provide(self.prompt.clone());
+        ctx.provide(self.prompt.clone())?;
         Ok(())
     }
 }
@@ -1030,7 +1036,7 @@ impl Plugin for AgentPlugin {
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
         let agent = self.assemble(ctx)?;
-        ctx.provide(AgentService(agent));
+        ctx.provide(AgentService(agent))?;
         Ok(())
     }
 }
@@ -1089,8 +1095,8 @@ impl Plugin for SessionPlugin {
         let writer = service
             .open(&self.config.data_dir, self.config.session_id.as_deref())
             .map_err(session_apply_error)?;
-        ctx.provide(service);
-        ctx.provide(SessionHandle::new(writer));
+        ctx.provide(service)?;
+        ctx.provide(SessionHandle::new(writer))?;
         Ok(())
     }
 }
@@ -1145,8 +1151,8 @@ impl Plugin for TelemetryPlugin {
         let hooks = self.config.subagent_hooks.clone().unwrap_or_else(|| {
             telemetry::subagent_hooks(&self.config, &model_info, session.session_id())
         });
-        ctx.provide(service);
-        ctx.provide(SubagentHooksService::new(hooks));
+        ctx.provide(service)?;
+        ctx.provide(SubagentHooksService::new(hooks))?;
         Ok(())
     }
 }
@@ -1177,7 +1183,7 @@ impl Plugin for ProjectionPlugin {
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
-        ctx.provide(self.service.clone());
+        ctx.provide(self.service.clone())?;
         Ok(())
     }
 }
@@ -1213,7 +1219,7 @@ impl Plugin for SchedulePlugin {
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
-        ctx.provide(self.service.clone());
+        ctx.provide(self.service.clone())?;
         Ok(())
     }
 }

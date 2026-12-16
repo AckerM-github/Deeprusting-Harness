@@ -4,12 +4,11 @@
 //! 转义）、裸服务/具名富类型服务与类型化服务共存、按行 critical 的失败隔离，
 //! 以及 fail-fast 开关对构建报告的影响。
 
-use std::sync::{Arc, Mutex};
-
 use serde_json::{json, Value};
 
 use drust_kernel::{
     Builder, Ctx, KernelError, MissingOptional, Mounted, Plugin, PluginFailure, Result, ServiceKey,
+    Services,
 };
 
 struct CacheSvc;
@@ -17,23 +16,17 @@ struct OtherCacheSvc;
 struct FeedSvc;
 struct RawCacheSvc;
 struct GhostSvc;
-struct GreetingSvc;
-struct CounterSvc;
 
 const CACHE: ServiceKey = ServiceKey::of::<CacheSvc>("cache");
 const OTHER_CACHE: ServiceKey = ServiceKey::of::<OtherCacheSvc>("cache");
 const FEED: ServiceKey = ServiceKey::of::<FeedSvc>("feed");
 const RAW_CACHE: ServiceKey = ServiceKey::of::<RawCacheSvc>("raw-cache");
 const GHOST: ServiceKey = ServiceKey::of::<GhostSvc>("ghost");
-const GREETING: ServiceKey = ServiceKey::of::<GreetingSvc>("greeting");
-const COUNTER: ServiceKey = ServiceKey::of::<CounterSvc>("counter");
 const CACHE_KEYS: &[ServiceKey] = &[CACHE];
 const OTHER_CACHE_KEYS: &[ServiceKey] = &[OTHER_CACHE];
 const FEED_KEYS: &[ServiceKey] = &[FEED];
 const RAW_CACHE_KEYS: &[ServiceKey] = &[RAW_CACHE];
 const GHOST_KEYS: &[ServiceKey] = &[GHOST];
-const GREETING_KEYS: &[ServiceKey] = &[GREETING];
-const COUNTER_KEYS: &[ServiceKey] = &[COUNTER];
 /// 同一类型使用一个不同名字的别名；身份应按 TypeId 相同。
 const ALIAS_CACHE_KEYS: &[ServiceKey] = &[ServiceKey::of::<CacheSvc>("cache-alias")];
 
@@ -110,7 +103,24 @@ impl Plugin for TestPlugin {
     fn apply(&self, _ctx: &Ctx, _config: &Value) -> Result<()> {
         match self.fail {
             Some(service) => Err(KernelError::MissingService { service }),
-            None => Ok(()),
+            None => {
+                for key in self.provides {
+                    if *key == CACHE {
+                        _ctx.provide(CacheSvc)?;
+                    } else if *key == FEED {
+                        _ctx.provide(FeedSvc)?;
+                    } else if *key == OTHER_CACHE {
+                        _ctx.provide(OtherCacheSvc)?;
+                    } else if *key == RAW_CACHE {
+                        _ctx.provide(RawCacheSvc)?;
+                    } else if *key == GHOST {
+                        _ctx.provide(GhostSvc)?;
+                    } else {
+                        panic!("test plugin has no value for provided service");
+                    }
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -496,149 +506,6 @@ fn validation_is_on_by_default() {
     assert_eq!(kernel.applied(), &["approval"]);
 }
 
-// -- 4. 裸服务（字符串 key 的 JSON 服务）----------------------------------
-
-struct RawMarker(u32);
-
-struct RawProvider;
-
-impl Plugin for RawProvider {
-    fn id(&self) -> &'static str {
-        "raw-provider"
-    }
-
-    fn provides(&self) -> &'static [ServiceKey] {
-        GREETING_KEYS
-    }
-
-    fn apply(&self, ctx: &Ctx, _config: &Value) -> Result<()> {
-        ctx.provide_raw("greeting", json!({ "text": "hi", "count": 1 }));
-        ctx.provide(RawMarker(7));
-        Ok(())
-    }
-}
-
-struct RawConsumer {
-    seen: Arc<Mutex<Option<Value>>>,
-}
-
-impl Plugin for RawConsumer {
-    fn id(&self) -> &'static str {
-        "raw-consumer"
-    }
-
-    fn optional_requires(&self) -> &'static [ServiceKey] {
-        GREETING_KEYS
-    }
-
-    fn apply(&self, ctx: &Ctx, _config: &Value) -> Result<()> {
-        let marker = ctx.require::<RawMarker>()?;
-        assert_eq!(marker.0, 7, "typed and raw services coexist");
-        let mut value = ctx.get_raw("greeting").expect("provider ran first");
-        // Cloning out of the table: mutating the copy must not change it.
-        value["count"] = json!(99);
-        assert_eq!(
-            ctx.get_raw("greeting"),
-            Some(json!({ "text": "hi", "count": 1 }))
-        );
-        *self.seen.lock().expect("lock") = Some(value);
-        Ok(())
-    }
-}
-
-#[test]
-fn raw_services_round_trip_and_coexist_with_typed_services() {
-    let seen = Arc::new(Mutex::new(None));
-    let kernel = Builder::default()
-        .mount(Mounted::bare(RawConsumer { seen: seen.clone() }))
-        .mount(Mounted::bare(RawProvider))
-        .build()
-        .expect("the provider satisfies the consumer's optional requirement");
-
-    assert_eq!(kernel.applied(), &["raw-provider", "raw-consumer"]);
-    assert_eq!(
-        *seen.lock().expect("lock"),
-        Some(json!({ "text": "hi", "count": 99 }))
-    );
-    assert_eq!(
-        kernel.services().get_raw("greeting"),
-        Some(json!({ "text": "hi", "count": 1 }))
-    );
-    assert_eq!(kernel.services().raw_names(), vec!["greeting".to_string()]);
-    assert_eq!(kernel.get::<RawMarker>().map(|marker| marker.0), Some(7));
-    assert_eq!(kernel.ctx("late").get_raw("missing"), None);
-}
-
-// -- 4b. 具名富类型服务（Any 通道）--------------------------------------
-
-/// 提供方与消费方共享的计数对象；不需要从某个 crate 导出给另一方，双方只约定
-/// 字符串名字。
-struct Counter(std::sync::Mutex<u32>);
-
-struct AnyProvider;
-
-impl Plugin for AnyProvider {
-    fn id(&self) -> &'static str {
-        "any-provider"
-    }
-
-    fn provides(&self) -> &'static [ServiceKey] {
-        COUNTER_KEYS
-    }
-
-    fn apply(&self, ctx: &Ctx, _config: &Value) -> Result<()> {
-        ctx.provide_any("counter", Arc::new(Counter(std::sync::Mutex::new(41))));
-        Ok(())
-    }
-}
-
-struct AnyConsumer {
-    seen: Arc<Mutex<Option<u32>>>,
-}
-
-impl Plugin for AnyConsumer {
-    fn id(&self) -> &'static str {
-        "any-consumer"
-    }
-
-    fn optional_requires(&self) -> &'static [ServiceKey] {
-        COUNTER_KEYS
-    }
-
-    fn apply(&self, ctx: &Ctx, _config: &Value) -> Result<()> {
-        // 没有导出类型也一样能取回 Arc：按约定名字 + downcast。
-        let counter = ctx
-            .get_any::<Counter>("counter")
-            .expect("provider ran first");
-        let mut value = counter.0.lock().expect("lock");
-        *value += 1;
-        *self.seen.lock().expect("lock") = Some(*value);
-        // 名字存在但类型不符时返回 None，不 panic。
-        assert!(ctx.get_any::<RawMarker>("counter").is_none());
-        assert!(ctx.get_any::<Counter>("missing").is_none());
-        Ok(())
-    }
-}
-
-#[test]
-fn named_any_services_are_shared_without_exporting_the_type() {
-    let seen = Arc::new(Mutex::new(None));
-    let kernel = Builder::default()
-        .mount(Mounted::bare(AnyConsumer { seen: seen.clone() }))
-        .mount(Mounted::bare(AnyProvider))
-        .build()
-        .expect("the provider satisfies the consumer's optional requirement");
-
-    assert_eq!(kernel.applied(), &["any-provider", "any-consumer"]);
-    assert_eq!(*seen.lock().expect("lock"), Some(42));
-    assert_eq!(kernel.services().any_names(), vec!["counter"]);
-    let counter = kernel
-        .services()
-        .get_any::<Counter>("counter")
-        .expect("the shared counter survives the build");
-    assert_eq!(*counter.0.lock().expect("lock"), 42);
-}
-
 // -- 5./6. fail-fast、按行 critical 与构建报告 ---------------------------
 
 #[test]
@@ -713,6 +580,145 @@ fn fail_fast_true_stops_at_the_first_failure() {
     }
     assert_eq!(report.applied, vec!["first"]);
     assert!(report.failed.is_empty());
+}
+
+// -- 4c. 构建期契约强制（声明/实际提供、重复/覆盖、seal）------------------
+
+/// 声明了服务契约，但 apply 实际一个都没提供：必须在构建期失败。
+struct DeclaresButSkips;
+
+impl Plugin for DeclaresButSkips {
+    fn id(&self) -> &'static str {
+        "declares-but-skips"
+    }
+
+    fn provides(&self) -> &'static [ServiceKey] {
+        CACHE_KEYS
+    }
+
+    fn apply(&self, _ctx: &Ctx, _config: &Value) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// 没有声明任何服务，却通过类型化通道写入服务：必须被拒绝。
+struct UndeclaredProvider;
+
+impl Plugin for UndeclaredProvider {
+    fn id(&self) -> &'static str {
+        "undeclared-provider"
+    }
+
+    fn apply(&self, ctx: &Ctx, _config: &Value) -> Result<()> {
+        ctx.provide(CacheSvc)?;
+        Ok(())
+    }
+}
+
+/// 同一个插件重复提供同一个服务：抛掉后写覆盖前写的旧语义，必须被拒绝。
+struct DuplicateProvider;
+
+impl Plugin for DuplicateProvider {
+    fn id(&self) -> &'static str {
+        "duplicate-provider"
+    }
+
+    fn provides(&self) -> &'static [ServiceKey] {
+        CACHE_KEYS
+    }
+
+    fn apply(&self, ctx: &Ctx, _config: &Value) -> Result<()> {
+        ctx.provide(CacheSvc)?;
+        ctx.provide(CacheSvc)?;
+        Ok(())
+    }
+}
+
+#[test]
+fn declared_but_unprovided_service_is_a_build_error() {
+    let error = Builder::default()
+        .mount(Mounted::bare(DeclaresButSkips))
+        .build()
+        .expect_err("declared provides must be verified after apply");
+    match error {
+        KernelError::ProvidesMismatch {
+            plugin, missing, ..
+        } => {
+            assert_eq!(plugin, "declares-but-skips");
+            assert_eq!(missing, vec!["cache".to_string()]);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[test]
+fn undeclared_typed_provide_is_rejected() {
+    let error = Builder::default()
+        .mount(Mounted::bare(UndeclaredProvider))
+        .build()
+        .expect_err("a plugin cannot provide a service it did not declare");
+    assert!(
+        error.to_string().contains("undeclared-provider"),
+        "the error must name the offending plugin: {error}"
+    );
+}
+
+#[test]
+fn duplicate_typed_provide_is_rejected() {
+    let error = Builder::default()
+        .mount(Mounted::bare(DuplicateProvider))
+        .build()
+        .expect_err("last-writer-wins service overwrite must be rejected");
+    assert!(
+        error.to_string().contains("already provided") || error.to_string().contains("cache"),
+        "the error must explain the duplicate service: {error}"
+    );
+}
+
+#[test]
+fn direct_service_overwrite_is_rejected() {
+    let services = Services::new();
+    services.provide(CacheSvc).expect("first write succeeds");
+    let error = services
+        .provide(CacheSvc)
+        .expect_err("last-writer-wins is no longer allowed");
+    match error {
+        KernelError::ServiceAlreadyProvided { owner, .. } => assert_eq!(owner, "<direct>"),
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+struct ProvidesCache;
+
+impl Plugin for ProvidesCache {
+    fn id(&self) -> &'static str {
+        "provides-cache"
+    }
+
+    fn provides(&self) -> &'static [ServiceKey] {
+        CACHE_KEYS
+    }
+
+    fn apply(&self, ctx: &Ctx, _config: &Value) -> Result<()> {
+        ctx.provide(CacheSvc)?;
+        Ok(())
+    }
+}
+
+#[test]
+fn late_typed_provide_is_rejected_after_build() {
+    let kernel = Builder::default()
+        .mount(Mounted::bare(ProvidesCache))
+        .build()
+        .expect("kernel builds");
+    let error = kernel
+        .ctx("late")
+        .provide(CacheSvc)
+        .expect_err("a sealed kernel service table rejects late provides");
+    match error {
+        KernelError::ServiceTableSealed { plugin, .. } => assert_eq!(plugin, "late"),
+        other => panic!("unexpected error: {other:?}"),
+    }
 }
 
 /// 插件 apply 以同 id 的 `KernelError::Apply` 携带结构化 source 时，kernel 保留

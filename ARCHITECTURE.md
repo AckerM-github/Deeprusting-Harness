@@ -313,7 +313,13 @@ headless 不再自己决定工具集、MCP、委派、沙箱、提示词，也�
 被两个插件声明提供报 `DuplicateService`；可选依赖缺失仍记 `missing_optional` 且插件照常 `apply`。
 `HostPlugin`（内部插件）提供 `ToolHost`；5 个工具行与 `runtime-tools` / `runtime-mcp` 都依赖它，
 工具行先于 `runtime-tools` 的 order hint 仍按行 id。`Plugin::provides` 是对 `ctx.provide::<T>` 的
-类型声明，条件提供（例如 `TeamPlugin` 在 `subagents=false` 时不 provide）不做强制的 post-apply 校验。
+类型声明，且**构建期强制校验**：`Ctx::provide` 只接受已声明服务的 TypeId，重复/覆盖其他 owner 被拒绝；
+内核对每个插件 apply 后的实际注册集合与 `provides()` 逐一对照（`ProvidesMismatch`），所以条件提供
+必须在 `provides()` 中如实返回子集（`TeamPlugin` 在 `subagents=false` 时返回空；`GoalPlugin` 把
+`SessionService` 声明为硬依赖并总是提供 `GoalService`）。构建成功后服务表 seal，晚到
+`ctx.provide` 报 `ServiceTableSealed`；插件写入未声明服务报 `UndeclaredProvide`，重复/覆盖报
+`ServiceAlreadyProvided`（不再 last-writer-wins）。raw/any 通道退出核心服务表，`Kernel::services()`
+不再暴露，类型化服务只能经 `ctx.provide`/`Ctx::get`/`Kernel::get` 使用。
 `Kernel::plugin_contracts()` / `Runtime::plugin_contracts()` 给出已应用插件的只读契约快照（含内部
 `HostPlugin`），供测试与插件页诊断；`Runtime::service::<T>() -> Option<Arc<T>>` 是宿主按类型取服务的
 统一入口，`Runtime::require::<T>(service, row)` 对必需服务报 `MissingService`；`provider` / `session`
@@ -543,8 +549,8 @@ JSON Pointer（`/plugins/3/config/model`，`~` 与 `/` 按 RFC 6901 转义），
 `BuildReport { applied, skipped（历史字段恒空）, missing_optional: [{id, missing}], failed: [{id, error}] }`；
 一个都没成功时才是 `NothingApplied`。
 
-`Ctx::provide_raw(name, Value)` / `get_raw(name)` 是字符串键的松散通道，与类型化服务表
-是两个命名空间，互不覆盖——用于插件间传「不想为它定义一个 struct」的配置/结果。
+raw/any 松散通道已退出核心服务表；插件间能力交换只能用类型化 `ServiceKey`/`Ctx::provide`。
+需要跨进程/领域扩展的无类型数据走外部协议或明确的领域边界，不进入内核服务表。
 
 ### 2.29 工作区改动：每轮前后各拍一次 git 快照
 
@@ -832,8 +838,8 @@ status/restart` 是进程外管理面，直接使用 `drust-mcp` 的 `McpHost`�
   （`name` + `TypeId`）；内核按 `TypeId` 解析依赖与重复提供；可选依赖缺失时插件照常 apply 并把
   服务名记进 `missing_optional`（硬依赖缺失报 `UnknownRequirement`）；`Builder::validate_config(true)` 用自研
   JSON-Schema 子集（type/required/properties/additionalProperties/enum/minimum/maximum）校验配置，
-  错误带 plugin id 与 JSON Pointer；`Ctx::provide_raw/get_raw` 提供字符串键的松散通道（与类型化
-  服务表分开命名空间）；`fail_fast(false)` + `build_report()` 一次尝试全部插件并报告
+  错误带 plugin id 与 JSON Pointer；构建期校验 `provides()` 与实际注册集合一致、拒绝未声明/重复/
+  覆盖，构建成功后 seal；`fail_fast(false)` + `build_report()` 一次尝试全部插件并报告
   applied/missing_optional/failed，全失败才算失败。
 
 ### 4.1 presets：bundle 的唯一真实入口
@@ -910,6 +916,11 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
   同一 `TypeId` 被两个插件声明提供报 `DuplicateService`；硬依赖缺失报 `UnknownRequirement`
   （`missing` 是服务名）；可选缺失记 `missing_optional` 且插件照常 `apply`。
 - **一插件多服务**：`provides()` 可返回多个 key，`apply` 可多次 `ctx.provide`；不强制一行一服务。
+- **服务表所有权与 seal**：每个 `TypeId` 至多一个 owner；`Ctx::provide` 检查声明、重复/覆盖与构建后
+  seal；`Services` 只保留类型化通道（raw/any 已移除），`Kernel::services()` 不再公开可变表。
+  apply 后实际提供的 TypeId 集合必须等于 `provides()`，否则 `ProvidesMismatch`；条件提供按自身配置
+  或依赖声明子集（`TeamPlugin` 随 `subagents`；`GoalPlugin` 硬依赖 `SessionService`）。reload 内部
+  使用受控的重载上下文，Q3 另议。
 - **诊断**：`Kernel::plugin_contracts()` / `Runtime::plugin_contracts()` 给出 id + provides/requires/
   optional_requires 快照（含内部 `HostPlugin`）；`Runtime` 是只持有 kernel 与 writer 的薄 facade，
   `Runtime::service::<T>() -> Option<Arc<T>>` / `require::<T>()` 是宿主按类型取服务的入口（没有

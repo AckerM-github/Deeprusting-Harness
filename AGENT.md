@@ -1,7 +1,7 @@
 # AGENT.md — 在这个仓库里工作的规则
 
 这份文件写给所有在本仓库改代码的 agent（人同样适用）。它只回答四件事：**这是什么、边界在哪、怎么验证、怎么提交**。
-动手前按顺序读：本文件 → [ARCHITECTURE.md](ARCHITECTURE.md)（挑与你改动相关的小节）→ [TODOS.md](TODOS.md)（确认不是已否决的方案）。
+动手前按顺序读：本文件 → [ARCHITECTURE.md](ARCHITECTURE.md)（挑与你改动相关的小节）→ [TODOS.md](TODOS.md)（确认不是已否决的方案）→ [docs/ARCHITECTURE-DIRECTION.md](docs/ARCHITECTURE-DIRECTION.md)（当前产品方向与模块工作单；按 F → M → B → X 执行）。
 
 ## 1. 这是什么
 
@@ -158,6 +158,9 @@ JSONL——多会话不引入任何新日志格式。
 `drust-runtime::services`，`ToolHost` 在 `drust-presets`），内核按 `TypeId` 解析并提供排序。
 plugin id 不再作为依赖匹配键；同一 `TypeId` 被两个插件声明提供报 `DuplicateService`；硬依赖缺失报
 `UnknownRequirement`（带服务名）；可选缺失仍记 `missing_optional` 且插件照常 apply/自行降级。
+构建期强制契约：`ctx.provide` 只接受 `provides()` 声明过的服务，重复/覆盖 owner 被拒绝；apply 后实际
+注册集合必须与声明一致（`ProvidesMismatch`）；构建成功后服务表 seal，晚到写入报 `ServiceTableSealed`。
+raw/any 通道退出核心服务表，`Kernel::services()` 不再公开；`Services` 只保留类型化通道。
 一个插件可提供多个服务；`HostPlugin` 提供 `ToolHost`，工具行与 `runtime-tools`/`runtime-mcp` 依赖它。
 `Kernel::plugin_contracts()`/`Runtime::plugin_contracts()` 是只读诊断，`Runtime::service::<T>()` 是
 宿主按类型取服务的入口，`Runtime::require::<T>(service, row)` 对必需服务报 `MissingService`；

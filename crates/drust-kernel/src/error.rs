@@ -27,6 +27,46 @@ pub enum KernelError {
         /// 声明提供该服务的插件 id。
         providers: Vec<String>,
     },
+    /// 插件声明提供的服务与实际 `ctx.provide` 出来的集合不一致。
+    #[error(
+        "plugin {plugin} provides mismatch: missing [{missing:?}], unexpected [{unexpected:?}]"
+    )]
+    ProvidesMismatch {
+        /// 声明/实际不一致的插件 id。
+        plugin: String,
+        /// 已声明但 apply 没有实际提供的服务名。
+        missing: Vec<String>,
+        /// apply 实际提供但没有声明的服务名。
+        unexpected: Vec<String>,
+    },
+    /// 插件通过类型化通道提供了未在 `Plugin::provides` 声明的服务。
+    #[error("plugin {plugin} provided undeclared service {service}")]
+    UndeclaredProvide {
+        /// 尝试写入服务的插件。
+        plugin: String,
+        /// 未声明的服务名。
+        service: String,
+    },
+    /// 同一服务类型已被某个 owner 提供；内核不允许多写覆盖。
+    #[error(
+        "service {service} is already provided by {owner}; plugin {plugin} cannot provide it again"
+    )]
+    ServiceAlreadyProvided {
+        /// 冲突服务名。
+        service: String,
+        /// 现有 owner（插件 id 或 `<direct>`）。
+        owner: String,
+        /// 尝试再次提供的插件 id。
+        plugin: String,
+    },
+    /// 内核构建已完成、服务表已 seal，晚到写入被拒绝。
+    #[error("service table is sealed; plugin {plugin} cannot provide {service}")]
+    ServiceTableSealed {
+        /// 尝试晚到写入的插件/上下文 id。
+        plugin: String,
+        /// 被拒绝的服务名。
+        service: String,
+    },
     /// 要热重载的插件没有在内核里应用过。
     #[error("plugin {id} is not applied")]
     UnknownPlugin {

@@ -282,7 +282,9 @@ pub fn tool_registry(data_dir: Option<&Path>, name: &str) -> Result<Registry, Pr
     let preset = load(data_dir, name)?;
     let services = Arc::new(Services::new());
     let host = ToolHost::new(Registry::new());
-    services.provide(host.clone());
+    services
+        .provide(host.clone())
+        .map_err(PresetError::Kernel)?;
     for row in preset.tool_rows() {
         let plugin = match build_tool_plugin(&row.plugin, &row.config)? {
             Some(plugin) => plugin,
@@ -406,6 +408,10 @@ fn failure_plugin_id(failure: &KernelError) -> Option<&str> {
         KernelError::UnknownRequirement { plugin, .. } => Some(plugin.as_str()),
         KernelError::UnknownPlugin { id } => Some(id.as_str()),
         KernelError::UnknownOrderTarget { plugin, .. } => Some(plugin.as_str()),
+        KernelError::ProvidesMismatch { plugin, .. }
+        | KernelError::UndeclaredProvide { plugin, .. }
+        | KernelError::ServiceAlreadyProvided { plugin, .. }
+        | KernelError::ServiceTableSealed { plugin, .. } => Some(plugin.as_str()),
         KernelError::Bundle(bundle) => match bundle {
             drust_kernel::BundleError::DuplicateId { id }
             | drust_kernel::BundleError::InvalidId { id }

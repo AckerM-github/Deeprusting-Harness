@@ -75,7 +75,7 @@ impl Plugin for HostPlugin {
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> KernelResult<()> {
-        ctx.provide(ToolHost::new(Registry::new()));
+        ctx.provide(ToolHost::new(Registry::new()))?;
         Ok(())
     }
 }

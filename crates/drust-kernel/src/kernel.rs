@@ -7,7 +7,7 @@
 //! 跑完才清空；内核保留每个已应用插件的实例与生效配置，因此可以只重载一个插件。
 
 use std::any::TypeId;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -15,6 +15,7 @@ use serde_json::Value;
 use crate::ctx::{Ctx, Scope, Services};
 use crate::error::{KernelError, Result};
 use crate::plugin::{Mounted, Plugin, PluginContract};
+use crate::service::ServiceKey;
 use crate::validate;
 
 /// 一个已应用插件：实例、生效配置、独立作用域与构建时的 schema。
@@ -56,17 +57,12 @@ impl Kernel {
         Builder::default()
     }
 
-    /// 共享的服务表。
-    pub fn services(&self) -> &Arc<Services> {
-        &self.services
-    }
-
     /// 生成一个新的上下文句柄，用于晚到的注册。
     ///
     /// 句柄使用内核级作用域：它比所有插件作用域更晚释放，因此通过它登记的
     /// effect 最先被清理，登记的服务也随内核 dispose 一起清空。
     pub fn ctx(&self, plugin_id: &'static str) -> Ctx {
-        Ctx::with_scope(self.services.clone(), plugin_id, self.scope.clone())
+        Ctx::with_scope(self.services.clone(), plugin_id, self.scope.clone(), &[])
     }
 
     /// 取一个服务。
@@ -131,7 +127,8 @@ impl Kernel {
     ///
     /// 流程：校验新配置（构建启用了 [`Builder::validate_config`] 时）→ 释放该插件
     /// 自己的 [`Scope`]，逆序执行它的清理回调 → 从服务表移除它登记过的类型化服务
-    /// 与裸服务 → 用同一插件实例和新配置 `apply` 到一个新作用域。其他插件的作用域、
+    /// → 用同一插件实例和新配置 `apply` 到一个新作用域（内部受控重载允许在 sealed
+    /// 表上重新写入并再次校验 provides）。其他插件的作用域、
     /// 服务与实例都不动。
     ///
     /// 语义：
@@ -179,9 +176,19 @@ impl Kernel {
 
         // 新实例进场：复用插件实例，把新配置 apply 到全新作用域。
         let scope = Scope::new();
-        let ctx = Ctx::with_scope(self.services.clone(), record.plugin.id(), scope.clone());
+        let declared = record.plugin.provides();
+        let ctx = Ctx::with_scope_for_reload(
+            self.services.clone(),
+            record.plugin.id(),
+            scope.clone(),
+            declared,
+        );
         tracing::debug!(plugin = id, "reloading plugin");
-        match record.plugin.apply(&ctx, config) {
+        let result = record
+            .plugin
+            .apply(&ctx, config)
+            .and_then(|()| verify_contract(record.plugin.as_ref(), &scope));
+        match result {
             Ok(()) => {
                 record.scope = scope;
                 record.config = config.clone();
@@ -193,10 +200,19 @@ impl Kernel {
                 scope.dispose();
                 self.services.restore(snapshot);
                 self.plugins.insert(index, record);
-                Err(KernelError::Apply {
-                    id: id.to_string(),
-                    source: Box::new(ApplyFailure(source.to_string())),
-                })
+                let already_apply = matches!(
+                    &source,
+                    KernelError::Apply { id: inner, .. } if inner.as_str() == id
+                );
+                let contract_error = matches!(source, KernelError::ProvidesMismatch { .. });
+                if already_apply || contract_error {
+                    Err(source)
+                } else {
+                    Err(KernelError::Apply {
+                        id: id.to_string(),
+                        source: Box::new(ApplyFailure(source.to_string())),
+                    })
+                }
             }
         }
     }
@@ -527,9 +543,13 @@ impl Builder {
             let id = plugin.id();
             let schema = plugin.schema();
             let scope = Scope::new();
-            let ctx = Ctx::with_scope(services.clone(), id, scope.clone());
+            let declared = plugin.provides();
+            let ctx = Ctx::with_scope(services.clone(), id, scope.clone(), declared);
             tracing::debug!(plugin = id, "applying plugin");
-            match plugin.apply(&ctx, &config) {
+            let result = plugin
+                .apply(&ctx, &config)
+                .and_then(|()| verify_contract(plugin.as_ref(), &scope));
+            match result {
                 Ok(()) => {
                     applied.push(id);
                     if let Some(missing) = missing_optional.get(id) {
@@ -547,15 +567,17 @@ impl Builder {
                 }
                 Err(source) => {
                     // apply 可能已经登记了清理回调或服务：释放本次作用域来撤销
-                    // 半成品，与旧实现里整个共享作用域在构建失败时被释放一致。
-                    scope.dispose();
+                    // 半成品；服务也要从共享表移除，不能留给后续插件。
+                    scope.clone().dispose();
+                    services.remove_registered(&scope);
                     // 关键行永远中止；非关键行只在 fail_fast(false) 下被容忍。
                     // 这是包文件 critical 字段在真实装配路径上的落点。
                     if fail_fast || critical {
                         report.applied = applied;
                         // 已应用插件按应用逆序回滚，效果与旧的整作用域释放一致。
                         for record in records.into_iter().rev() {
-                            record.scope.dispose();
+                            record.scope.clone().dispose();
+                            services.remove_registered(&record.scope);
                         }
                         // 插件若已用同一插件 id 的 Apply 携带结构化 source（例如
                         // runtime 把 RuntimeError 作为 source 交出来），保留它而不是
@@ -564,7 +586,8 @@ impl Builder {
                             &source,
                             KernelError::Apply { id: inner, .. } if inner.as_str() == id
                         );
-                        let failure = if already_apply {
+                        let contract_error = matches!(source, KernelError::ProvidesMismatch { .. });
+                        let failure = if already_apply || contract_error {
                             source
                         } else {
                             KernelError::Apply {
@@ -594,6 +617,9 @@ impl Builder {
         }
 
         report.applied = applied;
+        // 构建成功后封住服务表：运行期只读，晚到 provide 被拒绝；reload 走内部
+        // 过渡上下文（Q3 待定的 reload 语义暂不改变）。
+        services.seal();
         let kernel = Kernel {
             // 内核级作用域：晚到的注册比所有插件作用域更晚释放。
             scope: Scope::new(),
@@ -647,6 +673,35 @@ fn collect_providers(entries: &[MountedEntry]) -> Result<HashMap<TypeId, Provide
         }
     }
     Ok(providers)
+}
+
+/// 对照插件声明与实际写入服务表的 TypeId 集合。
+///
+/// `Ctx::provide` 已拒绝未声明写入；这里补上“声明了但 apply 没有提供”的
+/// 条件分支（例如开关关闭时提前返回），也作为实际集合的最终校验。
+fn verify_contract(plugin: &dyn Plugin, scope: &Scope) -> Result<()> {
+    let declared: HashSet<TypeId> = plugin.provides().iter().map(ServiceKey::type_id).collect();
+    let actual_entries = scope.typed_registrations();
+    let actual: HashSet<TypeId> = actual_entries.iter().map(|(type_id, _)| *type_id).collect();
+    if declared == actual {
+        return Ok(());
+    }
+    let missing = plugin
+        .provides()
+        .iter()
+        .filter(|key| !actual.contains(&key.type_id()))
+        .map(|key| key.name().to_string())
+        .collect();
+    let unexpected = actual_entries
+        .iter()
+        .filter(|(type_id, _)| !declared.contains(type_id))
+        .map(|(_, name)| (*name).to_string())
+        .collect();
+    Err(KernelError::ProvidesMismatch {
+        plugin: plugin.id().to_string(),
+        missing,
+        unexpected,
+    })
 }
 
 fn resolve_order(
@@ -802,6 +857,7 @@ mod tests {
 
     #[derive(Default)]
     struct Recorder(Mutex<Vec<&'static str>>);
+    const RECORDER_SERVICE: ServiceKey = ServiceKey::of::<Recorder>("Recorder");
 
     struct Mark {
         id: &'static str,
@@ -828,6 +884,13 @@ mod tests {
                 return Err(crate::error::KernelError::MissingService {
                     service: "simulated",
                 });
+            }
+            for key in self.provides {
+                if *key == A {
+                    ctx.provide(SvcA)?;
+                } else if *key == B {
+                    ctx.provide(SvcB)?;
+                }
             }
             let recorder = ctx.require::<Recorder>()?;
             recorder.0.lock().push(self.id);
@@ -863,8 +926,11 @@ mod tests {
             fn id(&self) -> &'static str {
                 "recorder"
             }
+            fn provides(&self) -> &'static [ServiceKey] {
+                &[RECORDER_SERVICE]
+            }
             fn apply(&self, ctx: &Ctx, _config: &Value) -> Result<()> {
-                ctx.provide(Recorder::default());
+                ctx.provide(Recorder::default())?;
                 Ok(())
             }
         }
@@ -1061,7 +1127,6 @@ mod tests {
         assert!(kernel.get::<Recorder>().is_some());
         kernel.dispose();
         assert!(kernel.get::<Recorder>().is_none());
-        assert!(kernel.services().get::<Recorder>().is_none());
     }
 
     #[test]
@@ -1095,7 +1160,7 @@ mod tests {
 
     // ---- 单插件热重载 ----
 
-    /// 一个可重载的插件：按配置写类型化服务与裸服务，并登记可观察的清理回调。
+    /// 一个可重载的插件：按配置写类型化服务，并登记可观察的清理回调。
     struct ConfigService {
         id: &'static str,
         order: Arc<Mutex<Vec<u32>>>,
@@ -1104,6 +1169,7 @@ mod tests {
     /// 配置服务写入的类型化服务，用来区分重载前后的实例。
     #[derive(Debug, PartialEq, Eq)]
     struct Counter(u32);
+    const COUNTER_SERVICE: ServiceKey = ServiceKey::of::<Counter>("Counter");
 
     impl Plugin for ConfigService {
         fn id(&self) -> &'static str {
@@ -1121,12 +1187,14 @@ mod tests {
                 "additionalProperties": false,
             }))
         }
+        fn provides(&self) -> &'static [ServiceKey] {
+            &[COUNTER_SERVICE]
+        }
         fn apply(&self, ctx: &Ctx, config: &Value) -> Result<()> {
             let value = config["value"].as_u64().unwrap_or(0) as u32;
             let effects = config["effects"].as_u64().unwrap_or(0) as u32;
             let fail = config["fail"].as_bool().unwrap_or(false);
-            ctx.provide(Counter(value));
-            ctx.provide_raw("value", json!({"n": value}));
+            ctx.provide(Counter(value))?;
             for index in 1..=effects {
                 let order = self.order.clone();
                 ctx.effect(move || order.lock().push(index));
@@ -1160,7 +1228,6 @@ mod tests {
             .expect("kernel builds");
         let before = kernel.get::<Counter>().expect("service");
         assert_eq!(*before, Counter(1));
-        assert_eq!(kernel.services().get_raw("value"), Some(json!({"n": 1})));
 
         kernel
             .reload("service", &json!({"value": 2}))
@@ -1171,8 +1238,7 @@ mod tests {
         let after = kernel.get::<Counter>().expect("service");
         assert_eq!(*after, Counter(2));
         assert!(!Arc::ptr_eq(&before, &after));
-        // 重新查表与裸服务都指向新配置。
-        assert_eq!(kernel.services().get_raw("value"), Some(json!({"n": 2})));
+        // 重新查表指向新配置。
         assert_eq!(kernel.plugin_config("service"), Some(&json!({"value": 2})));
     }
 
@@ -1271,7 +1337,6 @@ mod tests {
         }
         // 校验先于一切变更：旧服务、旧配置与旧清理回调原样保留。
         assert_eq!(*kernel.get::<Counter>().expect("service"), Counter(1));
-        assert_eq!(kernel.services().get_raw("value"), Some(json!({"n": 1})));
         assert_eq!(
             kernel.plugin_config("service"),
             Some(&json!({"value": 1, "effects": 2}))
@@ -1302,7 +1367,6 @@ mod tests {
         }
         // 服务表整表回滚：旧实例（而不是失败 apply 写入的 9）仍在。
         assert_eq!(*kernel.get::<Counter>().expect("service"), Counter(1));
-        assert_eq!(kernel.services().get_raw("value"), Some(json!({"n": 1})));
         assert_eq!(kernel.plugin_config("service"), Some(&json!({"value": 1})));
         assert_eq!(kernel.applied(), &["service"]);
         // 新 apply 登记的回调被释放；旧作用域没有回调，因此最终 dispose 不再新增。

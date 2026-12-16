@@ -223,7 +223,7 @@ impl Plugin for McpPlugin {
                     .map_err(|source| apply_error(MCP_PLUGIN_ID, source))?;
             }
         }
-        ctx.provide(self.service.clone());
+        ctx.provide(self.service.clone())?;
         Ok(())
     }
 }
