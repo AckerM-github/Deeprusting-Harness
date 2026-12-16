@@ -21,6 +21,7 @@
 | 审查修复（`docs/REVIEW-B1-B10.md`） | B4 总线接线（`event_bus` 下传、`PolicyHook`、子代理继承、reader 容错）、B3 校验默认开 + 行号 + 按行 `critical` + `optional_requires`、B9 diff 卡片 + tracker 读序 + 会话 cwd 作根、B1/B2 `OpenAiFactory` 与 provider 行、B5/B6 `mcp.server` 事件 + `--stream` + 进度总线可替换、B10 可注入时钟 + `schedule_update` | `ARCHITECTURE.md` §2.36、`docs/REVIEW-B1-B10.md` |
 | 服务契约批次一（ServiceKey） | kernel 类型化 `ServiceKey`（TypeId）依赖解析、`DuplicateService`、`plugin_contracts`；20 条 runtime 行 + 5 个工具行迁移；`Runtime::service::<T>()` 只读访问器；文档同步 | `ARCHITECTURE.md` §2.18 / §2.28 / §4.3、`docs/DSH-ALIGNMENT.md` §4.5、`docs/SERVICE-CONTRACT-PLAN.md` |
 | 服务契约批次二（provider/session 所有权） | provider 解析构造归 `runtime-provider`（`LlmService`+`ModelInfoService`）；session store/open 归 `runtime-session`（`SessionService`+`SessionHandle`、`backend=fs|memory`、`session_store` 注入）；`BuildEnv` 只剩 config+providers；会话打开错误保留原始 `RuntimeError` | `ARCHITECTURE.md` §2.40 / §4.3、`docs/DSH-ALIGNMENT.md` §4.6、`docs/PROVIDER-SESSION-OWNERSHIP.md`、`runtime/tests/session_ownership.rs` |
+| 服务契约批次三 | `Runtime` 收缩为只持有 kernel+writer 的薄 facade；`HostServices`/`Host`/`TurnContext` 长期宿主分层与 `model_info`/`mcp_service` 注入；capability preset 叠加 runtime 行 + `inactive` 三态行；asker/compaction/prune/auto-title 合并为 `runtime-policy` 并迁移旧行 id | `ARCHITECTURE.md` §2.18 / §2.40 / §2.41 / §4.1 / §4.3、`docs/DSH-ALIGNMENT.md` §4.7、`docs/HOST-TURN-OWNERSHIP.md`、`docs/SERVICE-CONTRACT-PLAN.md` §12 |
 | 插件对齐 P1–P14（`PLUGIN-ALIGNMENT-WORKORDER`） | 能力全插件化（20 条 runtime 行 + 工具行 + 全部 schema）、Agent 循环编译期可替换、team/goal/workspace/schedule/ptc/mcp 服务插件化、provider 候选注册、类型化循环内拦截链、eval 经预设工具行、宿主边界与文档收口 | `ARCHITECTURE.md` §2.18 / §2.38 / §2.39 / §4.1 / §5.1、`docs/DSH-ALIGNMENT.md` §4.4 |
 
 ## 还没有做的
@@ -29,8 +30,8 @@
 
 - **云形态的会话存储**：`SessionStore` 是 trait，`FsSessionStore` 与 `MemorySessionStore` 之外要加对象存储，
   前提是租约、跨设备同步与冲突合并的语义先定下来；现在的日志格式、锁与 fork 都假设单机文件。
-- **服务契约后续批次（批次三，待设计评审）**：HostServices/TurnContext 所有权分层、`Runtime` 收缩为
-  薄 facade、capability preset/inactive 行与纯策略行合并。保持 Rust 原生与编译期装配，不引入动态
+- **服务契约后续架构项（非排期）**：session/projection/tools 薄壳下沉的评估，以及桌面/CLI 宿主对
+  `Host` 生命周期的实际接入（现有单轮入口仍每轮 build）；保持 Rust 原生与编译期装配，不引入动态
   加载/HMR/字符串 DI；方向见 [`docs/SERVICE-CONTRACT-PLAN.md`](docs/SERVICE-CONTRACT-PLAN.md)。
 - **桌面 UI 的组件级测试**：纯函数（投影解析、markdown、切轮）已由 vitest 覆盖；组件层仍只有 CDP
   端到端。要做需要引入 DOM 测试环境，收益要单独评估，不默认引入。

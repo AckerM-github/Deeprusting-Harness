@@ -1,8 +1,8 @@
 # 服务契约与组合收口实施计划
 
-> 状态：**批次一、批次二已实施**（2026-12-16）；**批次三进行中**：Runtime 薄 facade、
-> HostServices/TurnContext 运行时分层、capability preset/inactive 行已实施，行合并推进中。
-> 实施记录见 §10 / §11 / §12。
+> 状态：**批次一、批次二已实施**（2026-12-16）；**批次三已实施 Runtime 层、HostServices/TurnContext、
+> capability preset/inactive 行与纯策略行合并**；session/projection/tools 薄壳下沉与桌面 Host 接入
+> 仍待后续。实施记录见 §10 / §11 / §12。
 > 基线：P1–P14 插件对齐工作单已完成并删除后的主干；本文是独立后继任务，不回退已有成果。
 > 2026-12-15 / 2026-12-16 讨论沉淀：DSH plugin/service 对比、runtime 行数、去中心化组合、Cordis 语义的 Rust 原生对齐、Rust 开源参考项目。
 
@@ -34,7 +34,7 @@
 ### 2.1 我们当前（P1–P14 之后）
 
 - `Plugin` trait（`id/requires/optional_requires/provides/schema/apply`）+ 预设行 + `RuntimeFactory` 是装配单位；Service 是 kernel 类型化服务表（`Ctx::provide::<T>`/`require::<T>`，按 `TypeId` 存储）。
-- `standard.toml` 25 行（5 工具 + 20 runtime），每轮 turn 新建一个 `Runtime` 全量装配；`--preset` 只换工具行，能力层固定来自 standard。
+- （批次一当时）`standard.toml` 25 行（5 工具 + 20 runtime）；批次三后为 22 行（5 工具 + 17 runtime，四个策略行合并为 `runtime-policy`）。每轮 turn 新建一个 `Runtime` 全量装配；`--preset` 现在也能补丁/停用能力行，能力基线来自 standard。
 - 依赖主要按 plugin id（`runtime-provider` / `runtime-tools` 等）；`provides()` 只有 `PtcPlugin` 使用。
 - `Runtime` 是一个大结构（[runtime.rs](../crates/drust-runtime/src/runtime.rs)），`from_kernel` 逐个 `.ok_or(MissingService)` 抽取 20 个服务；新增宿主消费能力通常要改 `Runtime` 字段、`from_kernel`、错误行映射、headless/桌面调用点。
 - [assemble_with](../crates/drust-runtime/src/runtime.rs) 在 kernel 之前解析 provider、构造 `FsSessionStore`、打开 writer、确定 `session_id`；`runtime-provider`/`runtime-session` 行不拥有自己的构造生命周期，`runtime-session` 是薄壳。
@@ -71,10 +71,7 @@
 | `runtime-tools` | `ToolsService` | `ToolHost` | — |
 | `runtime-approval` | `ApprovalService` | — | — |
 | `runtime-sandbox` | `SandboxService` | — | — |
-| `runtime-asker` | `AskerService` | — | — |
-| `runtime-compaction` | `CompactionService` | — | — |
-| `runtime-prune` | `PruneService` | — | — |
-| `runtime-auto-title` | `AutoTitleService` | — | — |
+| `runtime-policy` | `AskerService`、`CompactionService`、`PruneService`、`AutoTitleService` | — | —（行配置 `asker`/`compaction`/`prune`/`auto_title` 开关；旧四个行 id 由迁移层映射） |
 | `runtime-team` | `TeamService` | `LlmService`、`ModelInfoService`、`SessionHandle`、`ToolsService`、`ApprovalService`、`SandboxService` | `McpService`、`InterceptorService`、`SubagentHooksService` |
 | `runtime-goal` | `GoalService` | — | `SessionService` |
 | `runtime-interceptors` | `InterceptorService` | — | — |
@@ -340,3 +337,25 @@
 - 未做/边界：现有 headless/桌面单轮入口仍直接 `Runtime::build`（CLI 无复用收益；桌面宿主生命周期的
   接入需要改在途的 apps/desktop，未触碰）；不做 HMR/动态 loader/per-agent Context。
 - 提交：`feat(runtime): 增加 HostServices 与 TurnContext 分层`（代码/测试/ADR）与文档同步。
+
+### 12.4 纯策略行合并（已实施）
+
+- 四个上下文策略行（asker/compaction/prune/auto-title）合并为一条 `runtime-policy` 行，新增
+  `PolicyPlugin`（一插件四服务）与 `PolicyRowConfig { asker?, compaction?, prune?, auto_title? }`
+  （缺省全部启用）；行配置开关为 false 时不 provide 对应服务，`provides()` 返回实际启用集合；
+  `prune=false` 仍由 kernel 报 `UnknownRequirement { plugin: "runtime-agent", missing: "PruneService" }`。
+- 旧行 id 迁移：`drust-presets::normalize_legacy_layers`（`layers()`/`layers_with_paths()` 自动调用，
+  也导出给直接 `assemble_with` 的调用方）在合并前把 `runtime-asker`/`runtime-compaction`/
+  `runtime-prune`/`runtime-auto-title` 层转换为 `runtime-policy` 的配置开关：旧行 `inactive = true` →
+  开关 `false`，否则 `true`；同层与已有 `runtime-policy` 合并并保持首个位置。`inventory` 因此展示
+  迁移后的行；`Runtime::assemble_with` 对直接传入的原始层也调用同一迁移（幂等）。
+- 旧公开插件类型（`AskerPlugin`/`CompactionPlugin`/`PrunePlugin`/`AutoTitlePlugin`）与旧 schema
+  登记保留做直接兼容；standard 不再写它们。`drust-plugin-schema` 新增 `runtime-policy` schema，旧
+  schema 标记为迁移/兼容；standard 行数 25→22（17 active runtime 行）。
+- 测试：`runtime/tests/policy_rows.rs`（四服务与开关、`prune=false` 的 `UnknownRequirement`、旧用户层
+  迁移）、`presets/tests/preset.rs`（旧行层归一化）、`presets/tests/inventory.rs`（旧行在清单迁移）、
+  既有 layers/contracts/schema/services 测试更新；全门禁与桌面测试通过。
+- session/projection/tools 薄壳下沉评估结论：暂不合并。`runtime-session` 拥有 session store/open/writer
+  生命周期与模型元信息依赖；`runtime-projection` 是无状态纯视图服务；`runtime-tools` 是工具行收口点。
+  三者删行降级/依赖边界清晰，合并会混淆生命周期与失败语义，收益低于成本；保留独立行，后续如有
+  实际使用痛点再做迁移。桌面/CLI 仍未持有 Host。

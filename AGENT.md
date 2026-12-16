@@ -91,6 +91,8 @@ core ← session ← kernel / llm / tools ← agent ← runtime / presets ← he
 
 **B9 能力走预设**：新增工具/provider/telemetry/投影的接线点只有预设文件（`presets/*.toml` + `<data-dir>/plugins.toml` 补丁）。不要在 runtime 装配/桌面里写 if 分支给某个能力开后门。行支持 `inactive = true` 停用、后层 `inactive = false` 重新启用（`BundleEntry.inactive: Option<bool>`）；非 standard 预设的 runtime 行叠加在 standard 能力基线上，可补丁配置或停用能力行。
 
+**上下文策略行**：asker/compaction/prune/auto-title 合并为 `runtime-policy`（`PolicyPlugin`，一插件四服务）；行配置布尔开关 `asker`/`compaction`/`prune`/`auto_title`（缺省 true）单独停用能力。旧行 id（`runtime-asker` 等）由 `drust_presets::layers`/`normalize_legacy_layers` 与 `Runtime::assemble_with` 自动迁移成 `runtime-policy` 的开关（旧行 `inactive=true` → `false`，否则 `true`）；不要在新预设写旧行 id。
+
 **B10 桌面是客户端**：UI 不做业务规则；Rust 侧只暴露窄语义命令（见 `apps/desktop/src/commands.rs`）。页面代码里不得出现 `if (window.__TAURI__)`，桥接差异只在 `ui/src/bridge/`。
 
 **B11 不要引入**：cordis fiber / JS 插件运行时 / 整行覆盖 patch / Tailwind / shadcn / 运行时动态换 agent 循环 / 第二份会话状态。

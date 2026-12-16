@@ -14,7 +14,7 @@
 
 主干已对齐：日志即事实、`fold` 纯函数、投影注册表、执行器 seam、沙箱三档、审批 fail-closed、
 `ToolEffect`、子代理继承沙箱/审批、jobs、skill/memory、usage/trace、离线评测、运行时插件化
-（20 条 runtime 行 + 工具行，全部带 schema）、类型化服务契约（`ServiceKey`/`TypeId`）、
+（批次三后 17 条 active runtime 行 + 工具行，全部带 schema）、类型化服务契约（`ServiceKey`/`TypeId`）、
 Agent 循环编译期可替换、循环内类型化拦截链。
 
 四项领先：预算（步数/token/时长/成本）、幂等键 + 崩溃续跑、usage 账本与 `drust usage`、模型侧 `team` 工具。
@@ -29,7 +29,7 @@ Agent 循环编译期可替换、循环内类型化拦截链。
 | 插件契约 + bundle 层叠 | `drust-kernel` | `id/requires/optional_requires/provides/schema/apply`；TOML merge_patch 分层 |
 | 类型化服务契约 | `drust-kernel::service` + `drust-runtime::services` | 依赖按 `ServiceKey { name, TypeId }` 解析；行 id 只做配置/排序提示；plugin 不再按 id 依赖 |
 | 显式生命周期 | `drust-kernel::ctx::Scope` | 登记式 `effect` + 逆序 `dispose`，比 fiber 树可测 |
-| 运行时装配即插件 | `drust-runtime` + `drust-presets` + `drust-plugin-schema` | 预设文件是唯一接线处；20 个 runtime 行/工厂，工具行与能力行同挂主 kernel，所有行有 schema |
+| 运行时装配即插件 | `drust-runtime` + `drust-presets` + `drust-plugin-schema` | 预设文件是唯一接线处；17 条 active runtime 行（四个上下文策略合并为 `runtime-policy`），工具行与能力行同挂主 kernel，所有行有 schema |
 | provider/session 所有权 | `runtime-provider` / `runtime-session` + `ModelInfoService`/`SessionHandle` | provider 解析构造由插件工厂拥有，session store/open 由插件 apply 拥有；`BuildEnv` 只剩 config+providers；会话后端 `fs|memory` 行配置 + `session_store` 注入 |
 | provider 候选插件化 | `drust-llm-catalog` + `drust-llm-*` | runtime 不再硬编码厂商列表；新 provider = 新 crate + 候选注册 + 行 |
 | 循环本身是插件 | `drust-agent::agent` + `runtime-agent` | 生产唯一 `AgentLoop` 实现；`Agent` trait / `AgentFactory` 支持装配期替换 |
@@ -172,6 +172,10 @@ capability preset 仍待设计）：
   在后层重新启用；kernel bundle 装配、runtime 装配与 `tool_registry` 都跳过 inactive 行。
 - 非 standard 预设的 runtime 行叠加在 standard 能力基线上，可配置补丁或停用能力行；
   `inventory` 展示 `PluginRow.inactive` 与 `PluginReport.inactive`，停用行不参与 applied/error。
+- 上下文策略行合并为 `runtime-policy`（一插件四服务：Asker/Compaction/Prune/AutoTitle），行配置开关可
+  单独停用；旧 `runtime-asker`/`runtime-compaction`/`runtime-prune`/`runtime-auto-title` 行由
+  `normalize_legacy_layers` 迁移为对应开关（旧 `inactive=true` → `false`），保留
+  `prune=false` 时的 `UnknownRequirement` 语义。
 - 测试：`runtime/tests/capability_presets.rs`、`drust-kernel` bundle 单测、`drust-presets` preset/inventory 测试。
 
 ## 5. 仍然开放的差距
@@ -186,7 +190,7 @@ capability preset 仍待设计）：
 尚未做的架构项（按需再做，不要提前）：
 
 - 单行配置重载已有 `Kernel::reload`；不做运行时 HMR/任意插件热替换（整内核 `dispose` 仍是整体卸载）；
-- 服务契约后续批次：纯策略行合并/薄壳下沉，以及桌面/CLI 宿主对 `Host` 生命周期的实际接入；
+- 服务契约后续批次：session/projection/tools 薄壳下沉评估，以及桌面/CLI 宿主对 `Host` 生命周期的实际接入；
 - 第二存储后端（云形态）与跨设备同步；
 - 父会话团队服务在桌面外的跨轮复用（`RuntimeConfig.team_service` 注入口已有，宿主尚未默认持有）；
 - 动态插件运行时、npm 安装/热重载、客户端 UI 插件运行时：明确非目标。
@@ -199,6 +203,7 @@ capability preset 仍待设计）：
 - provider/session 所有权：`crates/drust-runtime/src/{factory.rs,plugin.rs,session.rs,telemetry.rs}`；测试 `crates/drust-runtime/tests/session_ownership.rs`
 - 能力预设/inactive：`crates/drust-kernel/src/bundle.rs`、`crates/drust-presets/src/{preset.rs,inventory.rs}`；测试 `crates/drust-runtime/tests/capability_presets.rs` 与 presets/kernel 测试
 - HostServices/TurnContext：`crates/drust-runtime/src/host.rs`、`docs/HOST-TURN-OWNERSHIP.md`；测试 `crates/drust-runtime/tests/host_services.rs`
+- 策略行合并：`crates/drust-runtime/src/{plugin.rs,factory.rs}`、`drust-presets/src/preset.rs`、`presets/standard.toml`；测试 `crates/drust-runtime/tests/policy_rows.rs`、`drust-presets/tests/{preset.rs,inventory.rs}`
 - 工具：`crates/drust-tools-builtin/src/lib.rs`（16 个）；执行器：`crates/drust-agent/src/executor.rs`
 - 事件：`crates/drust-session/src/event.rs`（40 种）；投影：`crates/drust-projection/src/builtin.rs`（10 个）
 - 提示词：`crates/drust-prompt/src/lib.rs` + `crates/drust-runtime/src/prompt.rs`

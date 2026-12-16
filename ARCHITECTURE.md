@@ -282,10 +282,7 @@ headless 不再自己决定工具集、MCP、委派、沙箱、提示词，也�
 | ToolsPlugin | `runtime-tools` | `ToolHost` | `ToolsService`（只收口共享工具表；工具行、MCP、委派分别注册） |
 | ApprovalPlugin | `runtime-approval` | — | `ApprovalService`（审批策略） |
 | SandboxPlugin | `runtime-sandbox` | — | `SandboxService`（后端可选：auto / path-guard / windows，fail-closed） |
-| AskerPlugin | `runtime-asker` | — | `AskerService`（可缺省：删行后无人可问） |
-| CompactionPlugin | `runtime-compaction` | — | `CompactionService`（可缺省：删行后关闭压缩） |
-| PrunePlugin | `runtime-prune` | — | `PruneService`（工具结果剪枝策略） |
-| AutoTitlePlugin | `runtime-auto-title` | — | `AutoTitleService`（可缺省：删行后关闭自动标题） |
+| PolicyPlugin | `runtime-policy` | — | `AskerService`/`CompactionService`/`PruneService`/`AutoTitleService`（一插件四服务；行配置开关单独停用；旧 `runtime-asker`/`runtime-compaction`/`runtime-prune`/`runtime-auto-title` 行自动迁移） |
 | TeamPlugin | `runtime-team` | `LlmService`/`ModelInfoService`/`SessionHandle`/`ToolsService`/`ApprovalService`/`SandboxService`（可选 `McpService`/`InterceptorService`/`SubagentHooksService`） | `TeamService` + subagent/team 委派工具 |
 | PromptPlugin | `runtime-prompt` | — | `PromptService`（系统提示 + 每轮上下文） |
 | SessionPlugin | `runtime-session` | `ModelInfoService` | `SessionService`（store 读取/折叠）+ `SessionHandle`（session_id + 一次性 writer 槽）；`apply` 中打开会话；行配置 `backend = fs|memory`，`RuntimeConfig.session_store` 注入优先 |
@@ -499,8 +496,8 @@ session / workspace / telemetry / agent / projection / mcp / ptc / schedule）�
 `BundleEntry.kind` 上（`#[serde(default)]`，旧文件照读），`BundleEntry.inactive`（`Option<bool>`，
 `#[serde(default)]`）支持 `inactive = true` 停用行、后层 `inactive = false` 重新启用；`Bundle::merged()`
 负责把多层叠成一个 bundle，`drust_presets::layers()` 依次叠内置层、用户预设、`plugins.toml`。
-装配由 `drust_runtime::FactoryRegistry::default_registry()` 的 20 个 `RuntimeFactory`
-完成；`Runtime::assemble_with` 把服务装进 kernel 的 `Services`，`Runtime` 只持有 kernel 与 writer，
+装配由 `drust_runtime::FactoryRegistry::default_registry()` 的 `RuntimeFactory` 完成（standard 有
+17 条 active runtime 行；旧四个策略工厂保留做直接兼容）；`Runtime::assemble_with` 把服务装进 kernel 的 `Services`，`Runtime` 只持有 kernel 与 writer，
 通过 `service::<T>()`/`require::<T>()` 交回 `SessionService` / `TelemetryService` / `AgentService` /
 `McpService` / `TeamService` / `WorkspaceService` / `GoalService` / `ScheduleService` / `PtcService`
 等服务，并提供 `hooks()`、`take_session_writer()`。
@@ -844,7 +841,8 @@ status/restart` 是进程外管理面，直接使用 `drust-mcp` 的 `McpHost`�
 `drust-presets` 只负责声明式预设：读内置 TOML 与两层用户补丁，合并同 id 行并给出
 行清单；它不再自己组 kernel，也不再把工具表塞进第二层 sub-kernel：
 
-1. **内置层**：`presets/standard.toml`（全部工具行 + 20 条能力行）与 `presets/minimal.toml`（只有 fs 工具行），
+1. **内置层**：`presets/standard.toml`（全部工具行 + 17 条能力行；四个策略行已合并为
+   `runtime-policy`）与 `presets/minimal.toml`（只有 fs 工具行），
    用 `include_str!` 编译进二进制——预设不需要安装，也不会因为文件丢失而无法启动。
 2. **用户预设**：`<data_dir>/presets/<name>.toml`，同 id 即 patch。
 3. **用户插件**：`<data_dir>/plugins.toml`，最后一层，通常是"关掉某个我不想要的东西"。
@@ -859,6 +857,13 @@ status/restart` 是进程外管理面，直接使用 `drust-mcp` 的 `McpHost`�
 且发生在 `runtime-agent` / `runtime-team` / `runtime-ptc` 取工具快照之前。
 用户层 TOML 解析失败时错误统一投影成 `PresetError::Toml { path, message }` 并**带上文件路径**；
 插件配置/内核错误由 runtime 在装配后经 `locate_failure_in_layers` 映射回具体文件与行号。
+
+**策略行合并与迁移**：asker/compaction/prune/auto-title 合并成一条 `runtime-policy` 行（一插件多服务），
+行配置 `asker=false` / `compaction=false` / `prune=false` / `auto_title=false` 分别等价于旧分立行缺失；
+`prune=false` 仍由 kernel 报 `UnknownRequirement`（`runtime-agent` 缺 `PruneService`）。旧行 id 在
+`drust_presets::layers`/`normalize_legacy_layers` 与 `Runtime::assemble_with` 进入 kernel 前自动迁移为
+`runtime-policy` 的对应开关（旧行 `inactive = true` → 开关 `false`，否则 `true`），用户 `plugins.toml`
+可继续写旧 id；两个旧策略插件类型仍保留于公开 API 做直接兼容。
 
 命名上有一处容易混：bundle 行上的 `critical` 表示"工厂缺失是否致命"，
 而 `tool-shell` 的**配置**键叫 `require_approval`（默认 true）——它只声明"这个工具该不该问人"，
@@ -918,8 +923,8 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
   多服务」的语义，用 Rust 类型系统承载；不对齐字符串服务名、动态 loader/HMR、per-agent 动态
   Context、可选 inject 自动跳过（我们用 `missing_optional` + `Option`/`ctx.get` 显式降级）。
 - **已落地**：`Runtime` 薄 facade、`HostServices` / `TurnContext` 分层（§2.41）、capability
-  preset / inactive 行。**后续方向**：纯策略行合并/薄壳下沉、桌面宿主对 Host 生命周期的采用；
-  计划见 `docs/SERVICE-CONTRACT-PLAN.md` 批次三。
+  preset / inactive 行、纯策略行合并（`runtime-policy`）。**后续方向**：session/projection/tools
+  薄壳下沉评估、桌面宿主对 Host 生命周期的采用；计划见 `docs/SERVICE-CONTRACT-PLAN.md` 批次三。
 
 ## 5. 工具
 
