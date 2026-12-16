@@ -74,8 +74,8 @@ async fn every_standard_row_exposes_a_schema_and_is_reported() {
     }
 }
 
-// minimal 只带 tool-fs 工具行，但能力行仍来自 standard；拼出来的运行时同样
-// 每行都有 schema 且装配成功（kernel 用 schema 校验了各行现有配置）。
+// minimal 只带 tool-fs 工具行，能力行继承 core runtime 基线（不含 standard 的
+// 可选能力行）；拼出来的运行时同样每行都有 schema 且装配成功。
 #[tokio::test]
 async fn minimal_tool_rows_are_discoverable_and_schema_validated() {
     let dir = tempfile::tempdir().unwrap();

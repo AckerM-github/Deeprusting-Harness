@@ -180,9 +180,11 @@ impl Runtime {
 
     /// 用内置能力层与选中的预设装配运行时。
     ///
-    /// `standard` 的 runtime 能力行始终作为基线（否则 minimal 之类没有能力行会缺
-    /// 服务）；`preset` 字段的层可以追加/覆盖 runtime 行，或用 `inactive = true`
-    /// 停用基线能力。工具行同样来自选中预设。所有行都挂到同一个主 kernel 上。
+    /// 非 standard 预设继承 `CORE_RUNTIME_ROWS` 里的最小 runtime 基线（provider/tools/
+    /// approval/sandbox/policy/prompt/session/telemetry/agent/projection）；standard
+    /// 额外包含可选能力行（team/goal/interceptors/workspace/ptc/mcp/schedule）。
+    /// `preset` 字段的层可以追加/覆盖 runtime 行，或用 `inactive = true` 停用基线能力。
+    /// 工具行同样来自选中预设。所有行都挂到同一个主 kernel 上。
     pub async fn build(config: &RuntimeConfig) -> Result<Runtime, RuntimeError> {
         let layers = layers_for_runtime(config)?;
         Self::assemble_with(config, &layers).await
@@ -374,20 +376,42 @@ fn layers_for_runtime(config: &RuntimeConfig) -> Result<Vec<Bundle>, RuntimeErro
     if selected == "standard" {
         return Ok(capability);
     }
-    // 非 standard 预设：standard 只提供 runtime 能力基线；选中预设的完整层
-    // （runtime 行 + tool 行 + 用户层）作为后层覆盖，因此预设既能裁剪/停用能力，
-    // 也能补丁 runtime 行配置。
+    // 非 standard 预设：只继承 core runtime 基线（provider/tools/approval/sandbox/
+    // policy/prompt/session/telemetry/agent/projection），不继承 standard 的可选能力行；
+    // 选中预设的完整层（runtime 行 + tool 行 + 用户层）作为后层覆盖，因此预设既能
+    // 追加/停用能力，也能补丁 runtime 行配置。minimal 因此只装 core runtime + 文件工具，
+    // 而不是把 standard 的 team/goal/mcp/ptc/schedule/... 一起装出来。
     let selected_layers = drust_presets::layers(Some(&config.data_dir), selected)
         .map_err(|error| RuntimeError::Preset(error.to_string()))?;
     let runtime_layers = capability.into_iter().map(|layer| Bundle {
         plugins: layer
             .plugins
             .into_iter()
-            .filter(|row| row.kind == PluginKind::Runtime)
+            .filter(|row| {
+                row.kind == PluginKind::Runtime && CORE_RUNTIME_ROWS.contains(&row.id.as_str())
+            })
             .collect(),
     });
     Ok(runtime_layers.chain(selected_layers).collect())
 }
+
+/// 非 standard 预设继承的最小 runtime 能力基线。
+///
+/// 这些行提供 agent loop 运转与观测必需/基础的服务；其余 runtime 行
+/// （team/goal/interceptors/workspace/ptc/mcp/schedule）是 capability，仅在
+/// standard 或显式在选中预设/用户层声明时装配。
+const CORE_RUNTIME_ROWS: &[&str] = &[
+    PROVIDER_PLUGIN_ID,
+    TOOLS_PLUGIN_ID,
+    APPROVAL_PLUGIN_ID,
+    SANDBOX_PLUGIN_ID,
+    POLICY_PLUGIN_ID,
+    crate::plugin::PROMPT_PLUGIN_ID,
+    SESSION_PLUGIN_ID,
+    crate::plugin::TELEMETRY_PLUGIN_ID,
+    crate::plugin::AGENT_PLUGIN_ID,
+    crate::plugin::PROJECTION_PLUGIN_ID,
+];
 
 // 插件 apply 失败时，runtime 插件可能把原始 RuntimeError 作为 Apply 的 source
 // 带出来（例如 session 打开失败）：优先还原它，避免丢失 UnknownSession/

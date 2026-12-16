@@ -1,4 +1,8 @@
 # The minimal DeepRusting plugin preset: file tools only, no shell.
+# Runtime capabilities come from drust-runtime's CORE_RUNTIME_ROWS baseline
+# (provider/tools/approval/sandbox/policy/prompt/session/telemetry/agent/projection);
+# optional capabilities (team/goal/interceptors/workspace/ptc/mcp/schedule) are not
+# installed unless added in a user layer.
 
 [[plugins]]
 id = "tool-fs"

@@ -1,14 +1,18 @@
 //! 能力预设与 inactive 行：预设可以停用/覆盖 runtime 行，inactive 行在运行时被跳过。
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use drust_kernel::Bundle;
 use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest};
+use drust_runtime::drust_schedule::ScheduleService;
 use drust_runtime::drust_team::TeamService;
 use drust_runtime::{
-    AgentService, Runtime, RuntimeConfig, RuntimeError, TelemetryService, ToolsService,
+    AgentService, GoalService, InterceptorService, McpService, ModelInfoService, PtcService,
+    Runtime, RuntimeConfig, RuntimeError, SessionHandle, SessionService, TelemetryService,
+    ToolsService, WorkspaceService,
 };
 
 struct FakeProvider;
@@ -171,4 +175,57 @@ backend = "memory"
         !dir.path().join("sessions").exists(),
         "the selected preset can patch runtime-session config to the memory backend"
     );
+}
+
+#[tokio::test]
+async fn minimal_preset_only_inherits_the_core_runtime_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = base_config(dir.path());
+    config.preset = Some("minimal".to_string());
+    config.subagents = true;
+    config.mcp = true;
+
+    let runtime = Runtime::build(&config).await.expect("minimal builds");
+    let runtime_rows: BTreeSet<&str> = runtime
+        .plugin_contracts()
+        .iter()
+        .map(|contract| contract.id)
+        .filter(|id| id.starts_with("runtime-"))
+        .collect();
+    let expected: BTreeSet<&str> = [
+        "runtime-provider",
+        "runtime-tools",
+        "runtime-approval",
+        "runtime-sandbox",
+        "runtime-policy",
+        "runtime-prompt",
+        "runtime-session",
+        "runtime-telemetry",
+        "runtime-agent",
+        "runtime-projection",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        runtime_rows, expected,
+        "minimal must not inherit standard's optional runtime capabilities"
+    );
+
+    assert!(runtime.service::<AgentService>().is_some());
+    assert!(runtime.service::<SessionService>().is_some());
+    assert!(runtime.service::<SessionHandle>().is_some());
+    assert!(runtime.service::<ModelInfoService>().is_some());
+    assert!(runtime.service::<TelemetryService>().is_some());
+    assert!(runtime.service::<TeamService>().is_none());
+    assert!(runtime.service::<WorkspaceService>().is_none());
+    assert!(runtime.service::<GoalService>().is_none());
+    assert!(runtime.service::<McpService>().is_none());
+    assert!(runtime.service::<PtcService>().is_none());
+    assert!(runtime.service::<InterceptorService>().is_none());
+    assert!(runtime.service::<ScheduleService>().is_none());
+    let tools = runtime
+        .service::<ToolsService>()
+        .expect("ToolsService")
+        .registry();
+    assert_eq!(tools.names(), vec!["list_dir", "read_file", "write_file"]);
 }
