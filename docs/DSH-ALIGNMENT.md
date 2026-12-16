@@ -146,7 +146,7 @@ capability preset 仍待设计）：
 
 ### 4.6 批次二 provider/session 所有权（已实施）
 
-按 `docs/PROVIDER-SESSION-OWNERSHIP.md` 完成（批次三 HostServices/TurnContext、capability preset 仍待设计）：
+按 `docs/PROVIDER-SESSION-OWNERSHIP.md` 完成（后续 HostServices/TurnContext 与行合并仍待设计）：
 
 - `ProviderFactory` 解析并构造 provider（注入实例 > 行配置 > provider_spec 保持不变），
   `ProviderPlugin` 提供 `LlmService` + `ModelInfoService`（provider 标签 + 模型名，不含密钥/端点）；
@@ -160,6 +160,15 @@ capability preset 仍待设计）：
   `KernelError::Apply` 携带原始 `RuntimeError`，runtime 还原 `UnknownSession`/`InvalidSessionId`/`Session`；
 - 验证：`runtime/tests/session_ownership.rs`、`runtime/tests/contracts.rs`、既有 runtime/headless/CLI/桌面测试。
 
+### 4.7 批次三（进行中）：Runtime 薄 facade、能力预设与 inactive 行（已实施）
+
+- `Runtime` 只持有 kernel 与 writer；宿主用 `service::<T>()` / `require::<T>()`；headless 与测试已迁移。
+- `BundleEntry.inactive: Option<bool>` 三态合入：`inactive = true` 跳过装配，`inactive = false`
+  在后层重新启用；kernel bundle 装配、runtime 装配与 `tool_registry` 都跳过 inactive 行。
+- 非 standard 预设的 runtime 行叠加在 standard 能力基线上，可配置补丁或停用能力行；
+  `inventory` 展示 `PluginRow.inactive` 与 `PluginReport.inactive`，停用行不参与 applied/error。
+- 测试：`runtime/tests/capability_presets.rs`、`drust-kernel` bundle 单测、`drust-presets` preset/inventory 测试。
+
 ## 5. 仍然开放的差距
 
 不再维护「DSH 有什么我们缺什么」的全量清单——它会立刻过时。判断新差距时用这四条验收标准：
@@ -172,7 +181,7 @@ capability preset 仍待设计）：
 尚未做的架构项（按需再做，不要提前）：
 
 - 单行配置重载已有 `Kernel::reload`；不做运行时 HMR/任意插件热替换（整内核 `dispose` 仍是整体卸载）；
-- 服务契约后续批次：HostServices/TurnContext 分层、capability preset 与纯策略行合并（待设计评审）；
+- 服务契约后续批次：HostServices/TurnContext 分层与纯策略行合并（待设计评审）；
 - 第二存储后端（云形态）与跨设备同步；
 - 父会话团队服务在桌面外的跨轮复用（`RuntimeConfig.team_service` 注入口已有，宿主尚未默认持有）；
 - 动态插件运行时、npm 安装/热重载、客户端 UI 插件运行时：明确非目标。
@@ -183,6 +192,7 @@ capability preset 仍待设计）：
 - 插件契约：`crates/drust-kernel/src/plugin.rs`；生命周期：`crates/drust-kernel/src/ctx.rs`；bundle：`crates/drust-kernel/src/bundle.rs`
 - 服务契约：`crates/drust-kernel/src/service.rs`、`crates/drust-runtime/src/services.rs`、`crates/drust-presets/src/host.rs`
 - provider/session 所有权：`crates/drust-runtime/src/{factory.rs,plugin.rs,session.rs,telemetry.rs}`；测试 `crates/drust-runtime/tests/session_ownership.rs`
+- 能力预设/inactive：`crates/drust-kernel/src/bundle.rs`、`crates/drust-presets/src/{preset.rs,inventory.rs}`；测试 `crates/drust-runtime/tests/capability_presets.rs` 与 presets/kernel 测试
 - 工具：`crates/drust-tools-builtin/src/lib.rs`（16 个）；执行器：`crates/drust-agent/src/executor.rs`
 - 事件：`crates/drust-session/src/event.rs`（40 种）；投影：`crates/drust-projection/src/builtin.rs`（10 个）
 - 提示词：`crates/drust-prompt/src/lib.rs` + `crates/drust-runtime/src/prompt.rs`

@@ -496,12 +496,14 @@ web_fetch / 默认关闭的 run_code）+ 二十条运行时行（`kind = "runtim
 approval / sandbox / team / asker / compaction / prune / auto-title / goal / interceptors / prompt /
 session / workspace / telemetry / agent / projection / mcp / ptc / schedule）。
 `drust_kernel::PluginKind{Tool, Runtime}` 挂在
-`BundleEntry.kind` 上（`#[serde(default)]`，旧文件照读），`Bundle::merged()` 负责把
-多层叠成一个 bundle，`drust_presets::layers()` 依次叠内置层、用户预设、`plugins.toml`。
+`BundleEntry.kind` 上（`#[serde(default)]`，旧文件照读），`BundleEntry.inactive`（`Option<bool>`，
+`#[serde(default)]`）支持 `inactive = true` 停用行、后层 `inactive = false` 重新启用；`Bundle::merged()`
+负责把多层叠成一个 bundle，`drust_presets::layers()` 依次叠内置层、用户预设、`plugins.toml`。
 装配由 `drust_runtime::FactoryRegistry::default_registry()` 的 20 个 `RuntimeFactory`
-完成；`Runtime::assemble_with` 把服务装进 `Services`，`Runtime` 交回
-`session` / `telemetry` / `projection` / `mcp` / `agent` / `team` / `workspace` / `goal` /
-`schedule` / `ptc` 等服务与 `hooks()`、`take_session_writer()`。
+完成；`Runtime::assemble_with` 把服务装进 kernel 的 `Services`，`Runtime` 只持有 kernel 与 writer，
+通过 `service::<T>()`/`require::<T>()` 交回 `SessionService` / `TelemetryService` / `AgentService` /
+`McpService` / `TeamService` / `WorkspaceService` / `GoalService` / `ScheduleService` / `PtcService`
+等服务，并提供 `hooks()`、`take_session_writer()`。
 
 降级语义是这一节的重点：`runtime-telemetry` 行标了 `critical = false`，删掉它 build 照样成功，
 只是 `telemetry` 与 `hooks()` 为 None、不建 traces/usage，一轮仍然能跑完（测试
@@ -630,9 +632,9 @@ server 的工具，`apply` 时注册进共享 `ToolHost` 并把 `McpService` 放
 ### 2.33 插件设置页与单插件重载
 
 `drust_presets::inventory(data_dir, name)` 把合并后的每一行原样交给 UI：`PluginRow { id, plugin,
-kind, critical, config, schema }`，工具行经工具行工厂拿 schema 并做预检，runtime 行从
-`drust-plugin-schema` 的共享目录拿 schema（缺失即报错）；`PluginReport` 列出工具行与 runtime 行的
-applied/skipped/failed。桌面 `plugins_get` 读它，
+kind, critical, inactive, config, schema }`，工具行经工具行工厂拿 schema 并做预检，runtime 行从
+`drust-plugin-schema` 的共享目录拿 schema（缺失即报错）；`PluginReport` 列出 applied/skipped/inactive/
+failed。`inactive = true` 的行保留展示（runtime 行仍带 schema）但不参与装配。桌面 `plugins_get` 读它，
 `plugins_set` 把改过的行写成**用户层补丁**（`<data>/plugins.toml`，同 id 用 `merge_patch` 就地合并，
 未改的行不写），所以内置预设不动、下一轮对话生效；保存前 UI 会丢弃「原配置里没有的键」的布尔
 默认值，避免把缺省 true 写成 false。
@@ -828,7 +830,9 @@ status/restart` 是进程外管理面，直接使用 `drust-mcp` 的 `McpHost`�
 2. **用户预设**：`<data_dir>/presets/<name>.toml`，同 id 即 patch。
 3. **用户插件**：`<data_dir>/plugins.toml`，最后一层，通常是"关掉某个我不想要的东西"。
 
-`load(data_dir, name)` 返回 `Preset`：`rows()`（合并后的声明式行）、`tool_rows()`、`ids()`。
+`load(data_dir, name)` 返回 `Preset`：`rows()`（合并后的声明式行，含 inactive 行）、`tool_rows()`
+（跳过 inactive）、`ids()`。行字段里 `inactive` 三态合入：未写继承下层，`true` 停用，`false` 重新启用；
+`Bundle::assemble` 与 runtime 装配都跳过 inactive 行，`tool_registry` 也跳过 inactive 工具行。
 工具行由 `drust_presets::build_tool_plugin(plugin, config)` 构建后直接挂到 `drust_runtime`
 的主 kernel 上；`ToolHost` 由主 kernel 先挂载的 `HostPlugin` 提供，每个工具插件都通过
 `requires` 依赖它；`runtime-tools` 在所有工具行之后收口共享工具表。MCP 工具由
@@ -841,9 +845,9 @@ status/restart` 是进程外管理面，直接使用 `drust-mcp` 的 `McpHost`�
 而 `tool-shell` 的**配置**键叫 `require_approval`（默认 true）——它只声明"这个工具该不该问人"，
 真正问不问由宿主传给 loop 的 `ApprovalPolicy` 决定。两个 `critical` 同义不同责，所以刻意没沿用旧名。
 
-运行时是主要使用点：`Runtime::build` 调 `drust_presets::layers()` 把内置层、
-用户预设与 `plugins.toml` 叠成 bundle；能力行固定来自 standard，`--preset` 只选择工具行
-来自哪个内置预设（缺省 standard）。所有行都挂到同一个主 kernel，按 `FactoryRegistry`
+运行时是主要使用点：`Runtime::build` 调 `drust_presets::layers()`。`standard` 的 runtime 能力行是
+基线；非 standard 预设的完整层（runtime + tool 行）叠加在基线上，所以 `--preset` 既能选择工具行，
+也能用 `inactive = true` 停用能力行或补丁 runtime 行配置（缺省 standard）。所有行都挂到同一个主 kernel，按 `FactoryRegistry`
 （runtime 工厂）与 `build_tool_plugin`（工具行工厂）构建，`plugin_schemas()` 因此能看到
 工具行与运行时行的 schema。**预设加载先于 provider 构造**，所以 `--preset nope` 报的是
 "未知预设"而不是"缺少 API Key"。见 §2.27。

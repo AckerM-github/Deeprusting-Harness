@@ -300,5 +300,22 @@
   必需服务检查保留在 `from_kernel`，缺服务仍报 `MissingService { service, row }`。
 - 提交：`refactor(runtime): 将 Runtime 收缩为薄 facade`；文档同步见 `ARCHITECTURE.md` §2.18/§2.40/§4.3、
   `AGENT.md` B25、`docs/DSH-ALIGNMENT.md`。
-- 后续：HostServices/TurnContext 长期分层、capability preset/inactive 行、纯策略行合并/薄壳下沉
-  仍待实施。
+- 后续：HostServices/TurnContext 长期分层、纯策略行合并/薄壳下沉仍待实施（capability preset/inactive 行
+  已在 §12.2 完成）。
+
+### 12.2 capability preset / inactive 行（已实施）
+
+- `BundleEntry.inactive: Option<bool>`（`#[serde(default)]`）三态合入：未写继承，`Some(true)` 停用，
+  `Some(false)` 后层重新启用；`Bundle::merged`、`Bundle::assemble`、`Runtime::assemble_with`、
+  `Preset::tool_rows`/`tool_registry` 都跳过 inactive 行；inactive critical 行也不要求工厂。
+- 非 standard 预设的完整层（runtime + tool 行 + 用户层）叠加在 standard 的 runtime 能力基线上：
+  预设可补丁 runtime 行配置、追加行，或用 `inactive = true` 停用标准能力行；工具行仍由选中预设决定。
+  因此 `--preset` 不再只能换工具行。
+- `PluginRow.inactive` 与 `PluginReport.inactive` 暴露给清单；inactive 行保留展示（runtime 行仍可带
+  schema）但不进入 applied/skipped/error；`save_plugin_patch` 写回时保留 inactive/before/after。
+- 测试：`drust-kernel` bundle 单测（三态合入、跳过 inactive critical 行）、`drust-presets` 的
+  `preset.rs`/`inventory.rs` 测试、`runtime/tests/capability_presets.rs`（停用/重新启用、必需行缺失语义、
+  minimal 预设停用 team + 把 session 切到 memory、工具仍为文件工具）。
+- 提交：`feat(presets): 支持能力预设与 inactive 行`（代码/测试）与文档同步。
+- 限制/后续：内置 minimal 仍是"工具行预设"（runtime 基线来自 standard）；桌面插件页尚未加 inactive
+  开关（`apps/desktop` 有在途改动，后端字段已就绪）；HostServices/TurnContext 与行合并仍待实施。

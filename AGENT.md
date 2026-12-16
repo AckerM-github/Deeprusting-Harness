@@ -89,7 +89,7 @@ core ← session ← kernel / llm / tools ← agent ← runtime / presets ← he
 
 **B8 沙箱 fail-closed**：没有等价隔离设施的平台上，`PathGuardSandbox::run()` 一律拒绝；不许假装执行过。默认权限是 workspace-write，放宽必须显式。
 
-**B9 能力走预设**：新增工具/provider/telemetry/投影的接线点只有预设文件（`presets/*.toml` + `<data-dir>/plugins.toml` 补丁）。不要在 runtime 装配/桌面里写 if 分支给某个能力开后门。
+**B9 能力走预设**：新增工具/provider/telemetry/投影的接线点只有预设文件（`presets/*.toml` + `<data-dir>/plugins.toml` 补丁）。不要在 runtime 装配/桌面里写 if 分支给某个能力开后门。行支持 `inactive = true` 停用、后层 `inactive = false` 重新启用（`BundleEntry.inactive: Option<bool>`）；非 standard 预设的 runtime 行叠加在 standard 能力基线上，可补丁配置或停用能力行。
 
 **B10 桌面是客户端**：UI 不做业务规则；Rust 侧只暴露窄语义命令（见 `apps/desktop/src/commands.rs`）。页面代码里不得出现 `if (window.__TAURI__)`，桥接差异只在 `ui/src/bridge/`。
 
