@@ -813,8 +813,11 @@ status/restart` 是进程外管理面，直接使用 `drust-mcp` 的 `McpHost`�
   工具表、agent、team、PTC、goal、workspace、遥测；writer 仍一次性取走。并行会话各自持有 Host。
 - `RuntimeConfig` 新增 `model_info`（复用 provider 时保持标签/模型）与 `mcp_service`（复用 MCP 连接、
   本轮重新注册工具快照）；`mcp = false` 时仍不复用连接。
-- 现有 headless/桌面单轮入口未改（桌面接入需改在途的 `apps/desktop` 生命周期，CLI 无复用收益），
-  `Host` API 已可供宿主长期持有；行合并/薄壳下沉仍在后续批次。
+- headless 已通过 [`SessionHost`](crates/drust-headless/src/run.rs) 接入：它把首个
+  `Host::build` 的宿主持有并在后续 `run_turn`/`run_turn_streaming`/`resume_turn` 调用中复用
+  `Host::turn`，未指定会话时记住首轮打开的 session id；原单轮 API 保留为临时 `SessionHost`
+  包装（行为不变）。桌面宿主尚未接入（在途改动不触碰），CLI 一次性进程无复用收益；
+  行合并/薄壳下沉仍在后续批次。
 
 ## 3. 事件与关联
 

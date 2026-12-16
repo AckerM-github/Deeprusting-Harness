@@ -336,8 +336,8 @@
   `subagent_hooks`。`HostServices::apply` 优先于目标配置同名普通字段。
 - 测试：`runtime/tests/host_services.rs`（provider/model 元信息/内存 store 跨轮复用、旧/新会话读回、
   schedule/interceptor/asker/hooks 注入、MCP 注入、Runtime 访问器）；`cargo clippy`/`cargo test` 全绿。
-- 未做/边界：现有 headless/桌面单轮入口仍直接 `Runtime::build`（CLI 无复用收益；桌面宿主生命周期的
-  接入需要改在途的 apps/desktop，未触碰）；不做 HMR/动态 loader/per-agent Context。
+- 未做/边界：headless 已用 `SessionHost` 接入（单轮 API 保留包装）；桌面宿主生命周期接入需要改
+  在途的 apps/desktop（未触碰），CLI 一次性进程无复用收益；不做 HMR/动态 loader/per-agent Context。
 - 提交：`feat(runtime): 增加 HostServices 与 TurnContext 分层`（代码/测试/ADR）与文档同步。
 
 ### 12.4 纯策略行合并（已实施）

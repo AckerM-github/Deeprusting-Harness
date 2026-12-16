@@ -167,7 +167,7 @@ capability preset 仍待设计）：
 - 新增长期 `HostServices` / `TurnContext` / `Host`（`runtime/src/host.rs`）：provider+`ModelInfoService`、
   session store、MCP、调度、拦截器、asker、子会话 hooks 可跨轮复用；轮级 kernel/writer/agent/team/
   PTC/goal/workspace/遥测每轮重建；`Host::turn` 通过 `RuntimeConfig.model_info`/`mcp_service` 等注入缝复用。
-  现有 headless/桌面单轮入口未改（桌面在途改动不触碰）；Host API 已就绪供后续宿主接入。
+  headless 已用 `SessionHost` 接入（单轮 API 包装）；桌面尚未接入（在途改动不触碰）。
 - `BundleEntry.inactive: Option<bool>` 三态合入：`inactive = true` 跳过装配，`inactive = false`
   在后层重新启用；kernel bundle 装配、runtime 装配与 `tool_registry` 都跳过 inactive 行。
 - 非 standard 预设只继承 `CORE_RUNTIME_ROWS`（provider/tools/approval/sandbox/policy/prompt/session/

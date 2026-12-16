@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 use drust_agent::{AgentError, BudgetLimits, EventBus, PolicyHook};
 use drust_headless::{
     list_sessions, resume_turn, run_turn, run_turn_streaming, CancelToken, HeadlessConfig,
-    HeadlessError, OutputMode, TurnEvent,
+    HeadlessError, OutputMode, SessionHost, TurnEvent,
 };
 
 /// 一段固定的 OpenAI 兼容流式响应：文本增量，然后带 usage 的 stop 帧。
@@ -737,5 +737,43 @@ async fn a_policy_hook_vetoes_a_tool_and_the_turn_still_finishes() {
         bodies[1].to_ascii_lowercase().contains("denied by hook"),
         "the model is told about the veto: {}",
         bodies[1]
+    );
+}
+
+// SessionHost 复用同一份 HostServices，并把未指定会话的第一轮 id 固定给后续轮次：
+// 两轮只产生一个会话，且后续轮次不需要调用方手工传 session id。
+#[tokio::test]
+async fn session_host_reuses_host_services_and_session_across_turns() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = FakeServer::start(HELLO_BODY).await;
+    let config = config(dir.path(), &server.base_url);
+
+    let mut host = SessionHost::new(&config, None);
+    assert!(host.session_id().is_none());
+    let first = host.run_turn("first").await.expect("first turn");
+    assert_eq!(host.session_id(), Some(first.session_id.as_str()));
+
+    let second = host.run_turn("second").await.expect("second turn");
+    assert_eq!(
+        second.session_id, first.session_id,
+        "the second turn keeps writing the first session"
+    );
+    assert_eq!(host.session_id(), Some(second.session_id.as_str()));
+
+    let sessions = list_sessions(dir.path()).expect("list sessions");
+    assert_eq!(sessions.len(), 1, "two turns produce one session log");
+    let lines = read_lines(Path::new(&second.session_path));
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("\"type\":\"run.started\""))
+            .count(),
+        2,
+        "both turns are appended to the same log"
+    );
+    assert_eq!(
+        server.request_bodies().await.len(),
+        2,
+        "both turns reached the model"
     );
 }

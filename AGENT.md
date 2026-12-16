@@ -176,7 +176,8 @@ raw/any 通道退出核心服务表，`Kernel::services()` 不再公开；`Servi
 长期宿主资源与每轮状态分在 `HostServices` / `TurnContext`（`crates/drust-runtime/src/host.rs`）；
 宿主用 `Host::build`/`Host::turn` 复用 provider+`ModelInfoService`、session store、MCP、调度、拦截器、
 asker、subagent hooks，轮级能力每轮重建。`RuntimeConfig.model_info` 与 `mcp_service` 是复用注入缝；
-现有 headless/桌面单轮入口尚未持有 Host（桌面在途改动暂不触碰）。需要长期复用/换资源时重建 Host。
+headless 通过 `SessionHost` 持有并跨轮复用 Host（单轮 API 是临时包装）；桌面宿主尚未接入
+（在途改动暂不触碰）。需要长期复用/换资源时重建 Host/`SessionHost`。
 禁止字符串服务注入、按 plugin id 依赖或复刻动态 loader/HMR。
 ## 6. 代码规范
 

@@ -39,7 +39,7 @@ pub use paths::{data_dir, ensure_sessions_dir, sessions_dir};
 /// 跑一轮、流式跑一轮、跑定时任务、续跑，以及取消句柄与产出结构。
 pub use run::{
     resume_turn, resume_turn_with, run_scheduled_turn, run_scheduled_turn_with_cancel, run_turn,
-    run_turn_streaming, run_turn_with, CancelToken, TurnOutcome,
+    run_turn_streaming, run_turn_with, CancelToken, SessionHost, TurnOutcome,
 };
 /// 会话搜索入口与结果结构。
 pub use search::{search_session, search_sessions, SearchHit, SearchResults};

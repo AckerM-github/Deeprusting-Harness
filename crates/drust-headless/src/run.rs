@@ -129,6 +129,172 @@ impl CancelToken {
     }
 }
 
+/// 可跨轮复用的 headless 会话宿主。
+///
+/// 第一次 turn 走 [`drust_runtime::Host::build`]（从正常装配的服务表提取
+/// `HostServices`）；后续 turn 走 [`drust_runtime::Host::turn`] 复用 provider/模型
+/// 元信息、会话 store、MCP、调度、拦截器、提问通道与子会话 hooks，但每轮仍重建
+/// 工具表、agent、team、PTC、goal、workspace、遥测与 session writer。
+///
+/// 构造时没有 session id 时，第一轮打开的新会话 id 会被记住，后续轮次写回同一会话；
+/// 要更换配置或 provider 语义请新建 SessionHost（Host 代表固定的长期资源）。
+pub struct SessionHost {
+    config: HeadlessConfig,
+    session: Option<String>,
+    host: Option<drust_runtime::Host>,
+}
+
+impl SessionHost {
+    /// 用一份配置与会话 id（可缺省）创建宿主；校验在第一次运行前进行。
+    pub fn new(config: &HeadlessConfig, session: Option<&str>) -> Self {
+        Self {
+            config: config.clone(),
+            session: session.map(str::to_string),
+            host: None,
+        }
+    }
+
+    /// 当前绑定的会话 id；第一轮打开新会话后从 `None` 变成 `Some`。
+    pub fn session_id(&self) -> Option<&str> {
+        self.session.as_deref()
+    }
+
+    async fn turn_context(
+        &mut self,
+        config: &HeadlessConfig,
+        observer: Option<Arc<dyn RunHooks>>,
+        subagent_progress: Option<drust_runtime::drust_team::ProgressTx>,
+    ) -> Result<drust_runtime::TurnContext> {
+        let mut runtime_config = config.runtime_config(config.provider(), self.session.as_deref());
+        runtime_config.observer = observer;
+        runtime_config.subagent_progress = subagent_progress;
+        if let Some(host) = self.host.clone() {
+            return host.turn(&runtime_config).await.map_err(runtime_error);
+        }
+        let (host, turn) = drust_runtime::Host::build(&runtime_config)
+            .await
+            .map_err(runtime_error)?;
+        self.host = Some(host);
+        Ok(turn)
+    }
+
+    fn remember_session(&mut self, writer: &SessionWriter) {
+        self.session = Some(writer.session_id().to_string());
+    }
+
+    /// 跑一轮（无额外观察者）。
+    pub async fn run_turn(&mut self, prompt: &str) -> Result<TurnOutcome> {
+        self.run_turn_with(prompt, None).await
+    }
+
+    /// 跑一轮并挂额外观察者；同一 SessionHost 的后续调用复用宿主服务。
+    pub async fn run_turn_with(
+        &mut self,
+        prompt: &str,
+        observer: Option<Arc<dyn RunHooks>>,
+    ) -> Result<TurnOutcome> {
+        check(&self.config, Some(prompt), self.session.as_deref())?;
+        let config = self.config.clone();
+        let mut turn = self.turn_context(&config, observer, None).await?;
+        let goal = turn
+            .service::<GoalService>()
+            .map(|service| (*service).clone());
+        let mut writer = turn.take_session_writer().map_err(runtime_error)?;
+        self.remember_session(&writer);
+        let agent = runtime_agent(&turn)?;
+        let mut watch = workspace_watch(&turn, &writer);
+        let result = agent.run(&mut writer, prompt).await;
+        if result.is_err() {
+            record_workspace_best_effort(&mut watch, &mut writer);
+        }
+        let result = result?;
+        record_workspace(&mut watch, &mut writer)?;
+        let result = continue_goal(goal, agent.as_ref(), &mut writer, &mut watch, result).await?;
+        Ok(outcome(&writer, result))
+    }
+
+    /// 跑流式一轮；事件发送、取消与进度泵语义与原单轮入口相同。
+    pub async fn run_turn_streaming(
+        &mut self,
+        prompt: &str,
+        tx: UnboundedSender<TurnEvent>,
+        cancel: CancelToken,
+    ) -> Result<TurnOutcome> {
+        check(&self.config, Some(prompt), self.session.as_deref())?;
+        let mut stream_config = self.config.clone();
+        stream_config.mode = OutputMode::Quiet;
+        let (bus, progress_events) =
+            tokio::sync::broadcast::channel::<drust_runtime::drust_team::AgentProgress>(128);
+        let stream = Arc::new(StreamHooks::deferred(tx.clone()));
+        let observer: Arc<dyn RunHooks> = stream.clone();
+        let mut turn = self
+            .turn_context(&stream_config, Some(observer), Some(bus))
+            .await?;
+        let goal = turn
+            .service::<GoalService>()
+            .map(|service| (*service).clone());
+        let mut writer = turn.take_session_writer().map_err(runtime_error)?;
+        self.remember_session(&writer);
+        stream.set_session_id(writer.session_id().as_str());
+        let progress_tx = tx.clone();
+        let progress_pump = tokio::spawn(pump_subagent_progress(progress_events, progress_tx));
+        let agent = runtime_agent(&turn)?;
+        cancel.bind(agent.cancel_handle());
+        let mut watch = workspace_watch(&turn, &writer);
+        let first = agent.run(&mut writer, prompt).await;
+        let result = match first {
+            Ok(result) => {
+                record_workspace(&mut watch, &mut writer)?;
+                continue_goal(goal, agent.as_ref(), &mut writer, &mut watch, result).await
+            }
+            Err(err) => Err(err.into()),
+        };
+        progress_pump.abort();
+        let _ = progress_pump.await;
+        match result {
+            Ok(result) => {
+                stream.finished(result.status, &result.final_text, &result.reason);
+                Ok(outcome(&writer, result))
+            }
+            Err(err) => {
+                stream.failed(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    /// 续跑当前会话中未完成的 run（无额外观察者）。
+    pub async fn resume_turn(&mut self) -> Result<TurnOutcome> {
+        self.resume_turn_with(None).await
+    }
+
+    /// 续跑当前会话中未完成的 run，并挂额外观察者；要求已绑定会话 id。
+    pub async fn resume_turn_with(
+        &mut self,
+        observer: Option<Arc<dyn RunHooks>>,
+    ) -> Result<TurnOutcome> {
+        let Some(session) = self.session.clone() else {
+            return Err(HeadlessError::BadUsage(
+                "resume requires a session id".to_string(),
+            ));
+        };
+        check(&self.config, None, Some(session.as_str()))?;
+        let config = self.config.clone();
+        let mut turn = self.turn_context(&config, observer, None).await?;
+        let mut writer = turn.take_session_writer().map_err(runtime_error)?;
+        self.remember_session(&writer);
+        let agent = runtime_agent(&turn)?;
+        let mut watch = workspace_watch(&turn, &writer);
+        let result = agent.resume(&mut writer).await;
+        if result.is_err() {
+            record_workspace_best_effort(&mut watch, &mut writer);
+        }
+        let result = result?;
+        record_workspace(&mut watch, &mut writer)?;
+        Ok(outcome(&writer, result))
+    }
+}
+
 /// 跑单轮：给了 session 就续写该会话，否则新建会话。
 ///
 /// # Errors
@@ -152,23 +318,8 @@ pub async fn run_turn_with(
     session: Option<&str>,
     observer: Option<Arc<dyn RunHooks>>,
 ) -> Result<TurnOutcome> {
-    check(config, Some(prompt), session)?;
-    let mut runtime = build_runtime(config, session, observer.clone()).await?;
-    let goal = runtime
-        .service::<GoalService>()
-        .map(|service| (*service).clone());
-    let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
-    let agent = runtime_agent(&runtime)?;
-    let mut watch = workspace_watch(&runtime, &writer);
-    let result = agent.run(&mut writer, prompt).await;
-    // 失败/中止的轮次也要留下工作区改动，否则卡片只在成功的轮次出现。
-    if result.is_err() {
-        record_workspace_best_effort(&mut watch, &mut writer);
-    }
-    let result = result?;
-    record_workspace(&mut watch, &mut writer)?;
-    let result = continue_goal(goal, agent.as_ref(), &mut writer, &mut watch, result).await?;
-    Ok(outcome(&writer, result))
+    let mut host = SessionHost::new(config, session);
+    host.run_turn_with(prompt, observer).await
 }
 
 /// 跑单轮，并把过程事件流式发到 channel。
@@ -182,55 +333,8 @@ pub async fn run_turn_streaming(
     tx: UnboundedSender<TurnEvent>,
     cancel: CancelToken,
 ) -> Result<TurnOutcome> {
-    check(config, Some(prompt), session)?;
-    // runtime 的打印观察者按输出模式直接写 stdout；流式调用方自己消费事件，裸文本会
-    // 插进它的输出（CLI --stream 的 JSONL 就是这样被污染的），所以本轮内部按 Quiet 装配。
-    let mut stream_config = config.clone();
-    stream_config.mode = OutputMode::Quiet;
-    // 每轮一条独立总线：本轮派生的子 agent 把实时进度广播进来，下面的 pump 再把
-    // 它转成 turn 事件。日志里只保留最终的 task.state 效果，这里的进度一律不落盘。
-    let (bus, progress_events) =
-        tokio::sync::broadcast::channel::<drust_runtime::drust_team::AgentProgress>(128);
-    // 观察者必须在装配前交给 runtime（agent 与遥测都由插件装配），但 session_id
-    // 要到 runtime 打开会话之后才知道，所以先用延迟绑定的事件流。
-    let stream = Arc::new(StreamHooks::deferred(tx.clone()));
-    let observer: Arc<dyn RunHooks> = stream.clone();
-    let mut runtime =
-        build_runtime_with_bus(&stream_config, session, Some(observer), Some(bus)).await?;
-    let goal = runtime
-        .service::<GoalService>()
-        .map(|service| (*service).clone());
-    let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
-    stream.set_session_id(writer.session_id().as_str());
-    let progress_tx = tx.clone();
-    let progress_pump = tokio::spawn(pump_subagent_progress(progress_events, progress_tx));
-    let agent = runtime_agent(&runtime)?;
-    cancel.bind(agent.cancel_handle());
-    let mut watch = workspace_watch(&runtime, &writer);
-    let first = agent.run(&mut writer, prompt).await;
-    let result = match first {
-        Ok(result) => {
-            record_workspace(&mut watch, &mut writer)?;
-            continue_goal(goal, agent.as_ref(), &mut writer, &mut watch, result).await
-        }
-        Err(err) => Err(err.into()),
-    };
-    // turn 已结束，但子 agent 可能活得更久；留着 pump 只会往没人读的 channel 里
-    // 继续灌事件，所以收尾前直接 abort。
-    progress_pump.abort();
-    // abort 之后还要等它真正结束：pump 自己持有一个 tx 克隆，只要它还活着，
-    // 调用方的接收端就看不到 channel 关闭，会一直等下去、收不到最后的 turn 事件。
-    let _ = progress_pump.await;
-    match result {
-        Ok(result) => {
-            stream.finished(result.status, &result.final_text, &result.reason);
-            Ok(outcome(&writer, result))
-        }
-        Err(err) => {
-            stream.failed(err.to_string());
-            Err(err)
-        }
-    }
+    let mut host = SessionHost::new(config, session);
+    host.run_turn_streaming(prompt, tx, cancel).await
 }
 
 /// 把子 agent 的实时进度转成 turn 事件，直到总线关闭。
@@ -271,7 +375,7 @@ pub async fn run_scheduled_turn_with_cancel(
     check(config, Some(prompt), None)?;
     let runtime_config =
         config.runtime_config_with_origin(config.provider(), None, Origin::Schedule);
-    let mut runtime = drust_runtime::Runtime::build(&runtime_config)
+    let (_host, mut runtime) = drust_runtime::Host::build(&runtime_config)
         .await
         .map_err(runtime_error)?;
     let goal = runtime
@@ -372,45 +476,8 @@ pub async fn resume_turn_with(
     session: &str,
     observer: Option<Arc<dyn RunHooks>>,
 ) -> Result<TurnOutcome> {
-    check(config, None, Some(session))?;
-    let mut runtime = build_runtime(config, Some(session), observer.clone()).await?;
-    let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
-    let agent = runtime_agent(&runtime)?;
-    let mut watch = workspace_watch(&runtime, &writer);
-    let result = agent.resume(&mut writer).await;
-    if result.is_err() {
-        record_workspace_best_effort(&mut watch, &mut writer);
-    }
-    let result = result?;
-    record_workspace(&mut watch, &mut writer)?;
-    Ok(outcome(&writer, result))
-}
-
-/// 装配一次 turn 需要的整套运行时：会话、插件与内核服务都在这里就位。
-///
-/// 会话的创建/打开、工具集合、MCP、子 agent、沙箱、审批、提示词与遥测全部由
-/// runtime 的插件装配；headless 只提供配置与一个额外的观察者。
-async fn build_runtime(
-    config: &HeadlessConfig,
-    session: Option<&str>,
-    observer: Option<Arc<dyn RunHooks>>,
-) -> Result<drust_runtime::Runtime> {
-    build_runtime_with_bus(config, session, observer, None).await
-}
-
-/// 与 [build_runtime] 相同，另外把子代理进度总线装进运行时配置。
-async fn build_runtime_with_bus(
-    config: &HeadlessConfig,
-    session: Option<&str>,
-    observer: Option<Arc<dyn RunHooks>>,
-    subagent_progress: Option<drust_runtime::drust_team::ProgressTx>,
-) -> Result<drust_runtime::Runtime> {
-    let mut runtime_config = config.runtime_config(config.provider(), session);
-    runtime_config.observer = observer;
-    runtime_config.subagent_progress = subagent_progress;
-    drust_runtime::Runtime::build(&runtime_config)
-        .await
-        .map_err(runtime_error)
+    let mut host = SessionHost::new(config, Some(session));
+    host.resume_turn_with(observer).await
 }
 
 /// 经 runtime-goal 服务继续驱动目标；行被删掉时只保留当前轮。

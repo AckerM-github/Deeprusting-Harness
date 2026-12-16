@@ -67,9 +67,10 @@ agent、team、PTC、goal、workspace、遥测又必须随轮重建（会话/取
 - 测试 `crates/drust-runtime/tests/host_services.rs`：跨轮复用 provider 与 `ModelInfoService`（目标配置
   故意放另一个 provider）、memory session store 跨轮可读旧会话/新会话且不落盘、schedule/interceptor/
   asker/hooks 注入缝、`mcp_service` 注入优先于读取 mcp 配置。
-- 未改现有 headless/桌面单轮入口：它们仍按轮 `Runtime::build`；CLI 一次性进程没有复用收益，桌面把
-  Host 提到窗口/会话状态需要改在途的 `apps/desktop` 代码（本批不触碰）。`Host` API 已就绪，宿主可按需
-  采用，后续在桌面宿主生命周期里接入。
+- headless 已接入：`drust_headless::SessionHost` 首次调用 `Host::build`，后续轮次复用 `Host::turn`，
+  并在未指定会话时记住首轮打开的新 session id；`run_turn`/`run_turn_with`/`run_turn_streaming`/
+  `resume_turn_with` 保留为临时 `SessionHost` 包装（单轮行为不变）。桌面宿主尚未接入（在途改动
+  不触碰）；CLI 一次性进程没有复用收益。需要更换 provider/MCP 等宿主资源时新建 SessionHost。
 
 ## 4. 回滚
 
