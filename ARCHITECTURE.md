@@ -321,8 +321,8 @@ headless 不再自己决定工具集、MCP、委派、沙箱、提示词，也�
 `HostPlugin`），供测试与插件页诊断；`Runtime::service::<T>() -> Option<Arc<T>>` 是宿主按类型取服务的
 统一入口，`Runtime::require::<T>(service, row)` 对必需服务报 `MissingService`；`provider` / `session`
 的两个新服务（`ModelInfoService`、`SessionHandle`）与遥测的 `SubagentHooksService` 也走同一契约。
-`Runtime` 的专用服务字段已移除（只剩 kernel 与 writer），后续阶段再做 `HostServices` / `TurnContext`
-的长期宿主分层（见 `docs/SERVICE-CONTRACT-PLAN.md`）。
+`Runtime` 的专用服务字段已移除（只剩 kernel 与 writer）；`HostServices` / `TurnContext` 的长期
+宿主/每轮分层见 §2.41 与 `docs/HOST-TURN-OWNERSHIP.md`。
 
 循环本身也是插件：`drust-agent` 定义 `Agent` trait（run / resume / cancel）与装配声明 `AgentSpec`、
 工厂 `AgentFactory`。生产默认只有 `AgentLoopFactory -> AgentLoop` 一套实现；`RuntimeConfig.agent_factory`
@@ -789,7 +789,26 @@ status/restart` 是进程外管理面，直接使用 `drust-mcp` 的 `McpHost`�
   候选注册、`RuntimeConfig` 注入 seam、`Runtime::build/assemble_with`/
   `Runtime::service`/`require`/`plugin_contracts`/`take_session_writer` 保持。**批次三**把
   `Runtime` 收缩为薄 facade（只持有 kernel 与 writer，专用字段已移除），headless 已迁到
-  `service`/`require`；`HostServices`/`TurnContext` 的长期宿主分层仍是后续方向；不引入动态加载/HMR。
+  `service`/`require`；`HostServices`/`TurnContext` 长期宿主分层见 §2.41；不引入动态加载/HMR。
+
+### 2.41 HostServices 与 TurnContext：长期宿主 vs 每轮上下文
+
+批次三把“可跨轮复用的宿主资源”从每轮装配体中显式分出来（ADR 见
+[`docs/HOST-TURN-OWNERSHIP.md`](docs/HOST-TURN-OWNERSHIP.md)）：
+
+- `HostServices`（长期）：provider 实例与 `ModelInfoService`、`SessionStore`、MCP 宿主、
+  `ScheduleService`、拦截器注册表、提问通道、子会话 hooks；全部来自一次正常 `Runtime` 装配的
+  服务表（`HostServices::from_runtime`/`Runtime::host_services()`），不是手工构造。
+- `Host` 长期持有 `HostServices`；`Host::build(config)` 构建首个 `TurnContext`，之后 `Host::turn(config)`
+  把宿主句柄写进 `RuntimeConfig` 的注入缝（`provider`+`model_info`、`session_store`、`mcp_service`、
+  `schedule_service`、`interceptors`、`asker`、`subagent_hooks`），再走正常插件装配。
+  宿主值优先于该轮配置同名字段；换 provider/MCP/调度表需重建 Host。
+- `TurnContext` 是每轮/每 agent 的 `Runtime` 薄包装（`Deref`/`DerefMut`），每轮重建 kernel、writer、
+  工具表、agent、team、PTC、goal、workspace、遥测；writer 仍一次性取走。并行会话各自持有 Host。
+- `RuntimeConfig` 新增 `model_info`（复用 provider 时保持标签/模型）与 `mcp_service`（复用 MCP 连接、
+  本轮重新注册工具快照）；`mcp = false` 时仍不复用连接。
+- 现有 headless/桌面单轮入口未改（桌面接入需改在途的 `apps/desktop` 生命周期，CLI 无复用收益），
+  `Host` API 已可供宿主长期持有；行合并/薄壳下沉仍在后续批次。
 
 ## 3. 事件与关联
 
@@ -898,8 +917,9 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
 - **与 Cordis 的对齐边界**：对齐「plugin 提供/依赖 service、作用域 effect 清理、配置 schema、一插件
   多服务」的语义，用 Rust 类型系统承载；不对齐字符串服务名、动态 loader/HMR、per-agent 动态
   Context、可选 inject 自动跳过（我们用 `missing_optional` + `Option`/`ctx.get` 显式降级）。
-- **后续方向（未实施）**：薄组合根收口、`HostServices` / `TurnContext` 所有权分层、capability
-  preset 与纯策略行合并；计划见 `docs/SERVICE-CONTRACT-PLAN.md` 批次三。
+- **已落地**：`Runtime` 薄 facade、`HostServices` / `TurnContext` 分层（§2.41）、capability
+  preset / inactive 行。**后续方向**：纯策略行合并/薄壳下沉、桌面宿主对 Host 生命周期的采用；
+  计划见 `docs/SERVICE-CONTRACT-PLAN.md` 批次三。
 
 ## 5. 工具
 

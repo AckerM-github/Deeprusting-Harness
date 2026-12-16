@@ -165,6 +165,10 @@ plugin id 不再作为依赖匹配键；同一 `TypeId` 被两个插件声明提
 在 `apply` 读取服务而不是宿主预填 `RuntimeConfig`。`BuildEnv` 只带 `config` 与 provider 候选表。
 会话打开失败通过 `KernelError::Apply` 携带原始 `RuntimeError`（runtime 还原 `UnknownSession`/
 `InvalidSessionId`/`Session`）；缺 provider/session 行由结构预检保留 `MissingService` 语义。
+长期宿主资源与每轮状态分在 `HostServices` / `TurnContext`（`crates/drust-runtime/src/host.rs`）；
+宿主用 `Host::build`/`Host::turn` 复用 provider+`ModelInfoService`、session store、MCP、调度、拦截器、
+asker、subagent hooks，轮级能力每轮重建。`RuntimeConfig.model_info` 与 `mcp_service` 是复用注入缝；
+现有 headless/桌面单轮入口尚未持有 Host（桌面在途改动暂不触碰）。需要长期复用/换资源时重建 Host。
 禁止字符串服务注入、按 plugin id 依赖或复刻动态 loader/HMR。
 ## 6. 代码规范
 

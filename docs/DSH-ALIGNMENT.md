@@ -146,7 +146,8 @@ capability preset 仍待设计）：
 
 ### 4.6 批次二 provider/session 所有权（已实施）
 
-按 `docs/PROVIDER-SESSION-OWNERSHIP.md` 完成（后续 HostServices/TurnContext 与行合并仍待设计）：
+按 `docs/PROVIDER-SESSION-OWNERSHIP.md` 完成（后续 HostServices/TurnContext 已由批次三 ADR 落地：
+见 `docs/HOST-TURN-OWNERSHIP.md`；行合并仍待设计）：
 
 - `ProviderFactory` 解析并构造 provider（注入实例 > 行配置 > provider_spec 保持不变），
   `ProviderPlugin` 提供 `LlmService` + `ModelInfoService`（provider 标签 + 模型名，不含密钥/端点）；
@@ -160,9 +161,13 @@ capability preset 仍待设计）：
   `KernelError::Apply` 携带原始 `RuntimeError`，runtime 还原 `UnknownSession`/`InvalidSessionId`/`Session`；
 - 验证：`runtime/tests/session_ownership.rs`、`runtime/tests/contracts.rs`、既有 runtime/headless/CLI/桌面测试。
 
-### 4.7 批次三（进行中）：Runtime 薄 facade、能力预设与 inactive 行（已实施）
+### 4.7 批次三（进行中）：Runtime 薄 facade、HostServices/TurnContext、能力预设与 inactive 行（已实施）
 
 - `Runtime` 只持有 kernel 与 writer；宿主用 `service::<T>()` / `require::<T>()`；headless 与测试已迁移。
+- 新增长期 `HostServices` / `TurnContext` / `Host`（`runtime/src/host.rs`）：provider+`ModelInfoService`、
+  session store、MCP、调度、拦截器、asker、子会话 hooks 可跨轮复用；轮级 kernel/writer/agent/team/
+  PTC/goal/workspace/遥测每轮重建；`Host::turn` 通过 `RuntimeConfig.model_info`/`mcp_service` 等注入缝复用。
+  现有 headless/桌面单轮入口未改（桌面在途改动不触碰）；Host API 已就绪供后续宿主接入。
 - `BundleEntry.inactive: Option<bool>` 三态合入：`inactive = true` 跳过装配，`inactive = false`
   在后层重新启用；kernel bundle 装配、runtime 装配与 `tool_registry` 都跳过 inactive 行。
 - 非 standard 预设的 runtime 行叠加在 standard 能力基线上，可配置补丁或停用能力行；
@@ -181,7 +186,7 @@ capability preset 仍待设计）：
 尚未做的架构项（按需再做，不要提前）：
 
 - 单行配置重载已有 `Kernel::reload`；不做运行时 HMR/任意插件热替换（整内核 `dispose` 仍是整体卸载）；
-- 服务契约后续批次：HostServices/TurnContext 分层与纯策略行合并（待设计评审）；
+- 服务契约后续批次：纯策略行合并/薄壳下沉，以及桌面/CLI 宿主对 `Host` 生命周期的实际接入；
 - 第二存储后端（云形态）与跨设备同步；
 - 父会话团队服务在桌面外的跨轮复用（`RuntimeConfig.team_service` 注入口已有，宿主尚未默认持有）；
 - 动态插件运行时、npm 安装/热重载、客户端 UI 插件运行时：明确非目标。
@@ -193,6 +198,7 @@ capability preset 仍待设计）：
 - 服务契约：`crates/drust-kernel/src/service.rs`、`crates/drust-runtime/src/services.rs`、`crates/drust-presets/src/host.rs`
 - provider/session 所有权：`crates/drust-runtime/src/{factory.rs,plugin.rs,session.rs,telemetry.rs}`；测试 `crates/drust-runtime/tests/session_ownership.rs`
 - 能力预设/inactive：`crates/drust-kernel/src/bundle.rs`、`crates/drust-presets/src/{preset.rs,inventory.rs}`；测试 `crates/drust-runtime/tests/capability_presets.rs` 与 presets/kernel 测试
+- HostServices/TurnContext：`crates/drust-runtime/src/host.rs`、`docs/HOST-TURN-OWNERSHIP.md`；测试 `crates/drust-runtime/tests/host_services.rs`
 - 工具：`crates/drust-tools-builtin/src/lib.rs`（16 个）；执行器：`crates/drust-agent/src/executor.rs`
 - 事件：`crates/drust-session/src/event.rs`（40 种）；投影：`crates/drust-projection/src/builtin.rs`（10 个）
 - 提示词：`crates/drust-prompt/src/lib.rs` + `crates/drust-runtime/src/prompt.rs`

@@ -1,7 +1,8 @@
 # 服务契约与组合收口实施计划
 
-> 状态：**批次一、批次二已实施**（2026-12-16）；**批次三进行中**：Runtime 薄 facade 已实施，
-> HostServices/TurnContext 长期分层、capability preset 与行合并继续推进。实施记录见 §10 / §11 / §12。
+> 状态：**批次一、批次二已实施**（2026-12-16）；**批次三进行中**：Runtime 薄 facade、
+> HostServices/TurnContext 运行时分层、capability preset/inactive 行已实施，行合并推进中。
+> 实施记录见 §10 / §11 / §12。
 > 基线：P1–P14 插件对齐工作单已完成并删除后的主干；本文是独立后继任务，不回退已有成果。
 > 2026-12-15 / 2026-12-16 讨论沉淀：DSH plugin/service 对比、runtime 行数、去中心化组合、Cordis 语义的 Rust 原生对齐、Rust 开源参考项目。
 
@@ -318,4 +319,24 @@
   minimal 预设停用 team + 把 session 切到 memory、工具仍为文件工具）。
 - 提交：`feat(presets): 支持能力预设与 inactive 行`（代码/测试）与文档同步。
 - 限制/后续：内置 minimal 仍是"工具行预设"（runtime 基线来自 standard）；桌面插件页尚未加 inactive
-  开关（`apps/desktop` 有在途改动，后端字段已就绪）；HostServices/TurnContext 与行合并仍待实施。
+  开关（`apps/desktop` 有在途改动，后端字段已就绪）；HostServices/TurnContext 运行时分层已在 §12.3
+  实施，行合并仍待实施。
+
+### 12.3 HostServices / TurnContext（已实施，运行时层）
+
+- ADR：`docs/HOST-TURN-OWNERSHIP.md`。新增 `crates/drust-runtime/src/host.rs`：
+  `HostServices`（长期句柄）、`Host`（长期持有并 `turn` 构建下一轮）、`TurnContext`（`Runtime` 的
+  薄包装，`Deref`/`DerefMut`），`Runtime::host_services()`；根导出三个类型。
+- 长期句柄：provider + `ModelInfoService`、`SessionStore`、MCP 宿主、`ScheduleService`、拦截器注册表、
+  提问通道、子会话 hooks；全部经 `HostServices::from_runtime` 从正常装配的服务表提取。
+- 每轮重建：kernel、writer、工具表、agent、team、PTC、goal、workspace、遥测；`take_session_writer`
+  仍一次性。并行会话各自持有 Host。
+- 注入缝：`RuntimeConfig.model_info`（与注入 provider 配套，保持 provider kind/模型元信息）与
+  `RuntimeConfig.mcp_service`（`McpPlugin::from_service` 复用连接、重建本轮工具快照；`mcp = false`
+  不复用）；其余复用 `provider`/`session_store`/`schedule_service`/`interceptors`/`asker`/
+  `subagent_hooks`。`HostServices::apply` 优先于目标配置同名普通字段。
+- 测试：`runtime/tests/host_services.rs`（provider/model 元信息/内存 store 跨轮复用、旧/新会话读回、
+  schedule/interceptor/asker/hooks 注入、MCP 注入、Runtime 访问器）；`cargo clippy`/`cargo test` 全绿。
+- 未做/边界：现有 headless/桌面单轮入口仍直接 `Runtime::build`（CLI 无复用收益；桌面宿主生命周期的
+  接入需要改在途的 apps/desktop，未触碰）；不做 HMR/动态 loader/per-agent Context。
+- 提交：`feat(runtime): 增加 HostServices 与 TurnContext 分层`（代码/测试/ADR）与文档同步。
