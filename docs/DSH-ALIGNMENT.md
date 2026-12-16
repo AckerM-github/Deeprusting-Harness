@@ -170,7 +170,9 @@ capability preset 仍待设计）：
   现有 headless/桌面单轮入口未改（桌面在途改动不触碰）；Host API 已就绪供后续宿主接入。
 - `BundleEntry.inactive: Option<bool>` 三态合入：`inactive = true` 跳过装配，`inactive = false`
   在后层重新启用；kernel bundle 装配、runtime 装配与 `tool_registry` 都跳过 inactive 行。
-- 非 standard 预设的 runtime 行叠加在 standard 能力基线上，可配置补丁或停用能力行；
+- 非 standard 预设只继承 `CORE_RUNTIME_ROWS`（provider/tools/approval/sandbox/policy/prompt/session/
+  telemetry/agent/projection），standard 自己写全 17 条 runtime 行（含可选能力）；selected 预设的
+  runtime 行叠加在 core 基线上，可追加/停用能力或补丁配置；
   `inventory` 展示 `PluginRow.inactive` 与 `PluginReport.inactive`，停用行不参与 applied/error。
 - 上下文策略行合并为 `runtime-policy`（一插件四服务：Asker/Compaction/Prune/AutoTitle），行配置开关可
   单独停用；旧 `runtime-asker`/`runtime-compaction`/`runtime-prune`/`runtime-auto-title` 行由

@@ -89,7 +89,7 @@ core ← session ← kernel / llm / tools ← agent ← runtime / presets ← he
 
 **B8 沙箱 fail-closed**：没有等价隔离设施的平台上，`PathGuardSandbox::run()` 一律拒绝；不许假装执行过。默认权限是 workspace-write，放宽必须显式。
 
-**B9 能力走预设**：新增工具/provider/telemetry/投影的接线点只有预设文件（`presets/*.toml` + `<data-dir>/plugins.toml` 补丁）。不要在 runtime 装配/桌面里写 if 分支给某个能力开后门。行支持 `inactive = true` 停用、后层 `inactive = false` 重新启用（`BundleEntry.inactive: Option<bool>`）；非 standard 预设的 runtime 行叠加在 standard 能力基线上，可补丁配置或停用能力行。
+**B9 能力走预设**：新增工具/provider/telemetry/投影的接线点只有预设文件（`presets/*.toml` + `<data-dir>/plugins.toml` 补丁）。不要在 runtime 装配/桌面里写 if 分支给某个能力开后门。行支持 `inactive = true` 停用、后层 `inactive = false` 重新启用（`BundleEntry.inactive: Option<bool>`）；非 standard 预设只继承 `CORE_RUNTIME_ROWS`（provider/tools/approval/sandbox/policy/prompt/session/telemetry/agent/projection），standard 自己写全 17 条 runtime 行，可选能力需在 selected 预设/用户层声明或停用。
 
 **上下文策略行**：asker/compaction/prune/auto-title 合并为 `runtime-policy`（`PolicyPlugin`，一插件四服务）；行配置布尔开关 `asker`/`compaction`/`prune`/`auto_title`（缺省 true）单独停用能力。旧行 id（`runtime-asker` 等）由 `drust_presets::layers`/`normalize_legacy_layers` 与 `Runtime::assemble_with` 自动迁移成 `runtime-policy` 的开关（旧行 `inactive=true` → `false`，否则 `true`）；不要在新预设写旧行 id。
 

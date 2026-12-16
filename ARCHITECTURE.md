@@ -869,9 +869,12 @@ status/restart` 是进程外管理面，直接使用 `drust-mcp` 的 `McpHost`�
 而 `tool-shell` 的**配置**键叫 `require_approval`（默认 true）——它只声明"这个工具该不该问人"，
 真正问不问由宿主传给 loop 的 `ApprovalPolicy` 决定。两个 `critical` 同义不同责，所以刻意没沿用旧名。
 
-运行时是主要使用点：`Runtime::build` 调 `drust_presets::layers()`。`standard` 的 runtime 能力行是
-基线；非 standard 预设的完整层（runtime + tool 行）叠加在基线上，所以 `--preset` 既能选择工具行，
-也能用 `inactive = true` 停用能力行或补丁 runtime 行配置（缺省 standard）。所有行都挂到同一个主 kernel，按 `FactoryRegistry`
+运行时是主要使用点：`Runtime::build` 调 `drust_presets::layers()`。非 standard 预设只继承
+`CORE_RUNTIME_ROWS`（provider/tools/approval/sandbox/policy/prompt/session/telemetry/agent/projection），
+不继承 standard 的可选能力行（team/goal/interceptors/workspace/ptc/mcp/schedule）；standard 自己写全
+这 17 条 runtime 行。选中预设的完整层（runtime + tool 行）叠加在 core 基线上，所以 `--preset`
+既能选择工具行，也能追加/停用能力行或补丁 runtime 行配置（缺省 standard；minimal 因此只装配 core
+runtime + 文件工具）。所有行都挂到同一个主 kernel，按 `FactoryRegistry`
 （runtime 工厂）与 `build_tool_plugin`（工具行工厂）构建，`plugin_schemas()` 因此能看到
 工具行与运行时行的 schema。**预设加载先于 provider 构造**，所以 `--preset nope` 报的是
 "未知预设"而不是"缺少 API Key"。见 §2.27。

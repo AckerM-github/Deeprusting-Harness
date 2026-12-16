@@ -306,8 +306,10 @@
 - `BundleEntry.inactive: Option<bool>`（`#[serde(default)]`）三态合入：未写继承，`Some(true)` 停用，
   `Some(false)` 后层重新启用；`Bundle::merged`、`Bundle::assemble`、`Runtime::assemble_with`、
   `Preset::tool_rows`/`tool_registry` 都跳过 inactive 行；inactive critical 行也不要求工厂。
-- 非 standard 预设的完整层（runtime + tool 行 + 用户层）叠加在 standard 的 runtime 能力基线上：
-  预设可补丁 runtime 行配置、追加行，或用 `inactive = true` 停用标准能力行；工具行仍由选中预设决定。
+- 非 standard 预设的完整层（runtime + tool 行 + 用户层）叠加在 **core runtime 基线**上：
+  预设可补丁 runtime 行配置、追加行，或用 `inactive = true` 停用基线能力；工具行仍由选中预设决定。
+  standard 自己写全 17 条 runtime 行（含可选能力）；minimal 只继承 core 10 条 runtime 行 +
+  文件工具，不再把 standard 的 team/goal/interceptors/workspace/ptc/mcp/schedule 一起装出来。
   因此 `--preset` 不再只能换工具行。
 - `PluginRow.inactive` 与 `PluginReport.inactive` 暴露给清单；inactive 行保留展示（runtime 行仍可带
   schema）但不进入 applied/skipped/error；`save_plugin_patch` 写回时保留 inactive/before/after。
@@ -315,7 +317,7 @@
   `preset.rs`/`inventory.rs` 测试、`runtime/tests/capability_presets.rs`（停用/重新启用、必需行缺失语义、
   minimal 预设停用 team + 把 session 切到 memory、工具仍为文件工具）。
 - 提交：`feat(presets): 支持能力预设与 inactive 行`（代码/测试）与文档同步。
-- 限制/后续：内置 minimal 仍是"工具行预设"（runtime 基线来自 standard）；桌面插件页尚未加 inactive
+- 限制/后续：内置 minimal 已改为 core runtime 基线；桌面插件页尚未加 inactive
   开关（`apps/desktop` 有在途改动，后端字段已就绪）；HostServices/TurnContext 运行时分层已在 §12.3
   实施，行合并仍待实施。
 
@@ -359,3 +361,14 @@
   生命周期与模型元信息依赖；`runtime-projection` 是无状态纯视图服务；`runtime-tools` 是工具行收口点。
   三者删行降级/依赖边界清晰，合并会混淆生命周期与失败语义，收益低于成本；保留独立行，后续如有
   实际使用痛点再做迁移。桌面/CLI 仍未持有 Host。
+
+### 12.5 minimal core runtime 基线（补丁）
+
+- 问题：非 standard 预设原先继承 standard 的全部 runtime 行，因此 `minimal` 仍装配 17 条 runtime
+  行（team/goal/workspace/telemetry/ptc/mcp/schedule 等），只有工具行不同。
+- 修正：`Runtime::build` 对非 standard 预设只继承 `CORE_RUNTIME_ROWS` 的 10 条基线
+  （provider/tools/approval/sandbox/policy/prompt/session/telemetry/agent/projection）；standard
+  仍写全 17 条（含可选能力）；selected 预设/用户层可追加、补丁或停用。`minimal` 现在装配
+  10 条 core runtime + 1 条 tool-fs（共 11 条行），可选能力服务均为 None。
+- 测试：`runtime/tests/capability_presets.rs::minimal_preset_only_inherits_the_core_runtime_rows`；
+  `presets/minimal.toml` 注释同步。保持 Rust 原生/编译期装配，不引入动态加载。
