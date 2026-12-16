@@ -1,6 +1,6 @@
 # 服务契约与去中心化组合计划（Service Contract & Composition）
 
-> 状态：待实施（下一次任务，尚未动代码）。记录 2026-12-15 关于「DeepRusting 对比 DSH 的 plugin/service 架构」「为什么我们的 runtime 行多」「去中心化组合是否贴合 Rust」的讨论结论与实施计划。P1–P14 插件对齐工作单已完成并删除；本文是独立后继任务，不回退已有成果。
+> 状态：待实施（下一次任务，尚未动代码）。记录 2026-12-15 关于「DeepRusting 对比 DSH 的 plugin/service 架构」「为什么我们的 runtime 行多」「去中心化组合是否贴合 Rust」的讨论结论与实施计划；2026-12-16 补充「对齐 Cordis 语义中适合 Rust 的部分」的映射。P1–P14 插件对齐工作单已完成并删除；本文是独立后继任务，不回退已有成果。
 
 ## 0. 三条原则与本计划的落点
 
@@ -70,6 +70,31 @@
 - 字符串服务注入、运行时插件启停/热替换、跨轮长期可变 context 树；
 - `RunHooks`、`EventBus`、`RuntimeConfig` 的宿主注入 seam（`provider_registry`/`agent_factory`/`event_bus`/`observer`/`team_service`/`schedule_service`/`interceptors` 等）暂不改成插件行，作为下一独立话题；
 - 不把 `kernel` / session envelope/fold / core 类型 / agent loop 骨架 / host 适配器本身做成插件。
+
+### 2.4 Cordis 语义的 Rust 原生对齐（2026-12-16 决定）
+
+原则：**对齐 Cordis 中适合 Rust 的语义与边界，不逐项复刻其动态运行时。** 保留我们已有的编译期注册、类型化服务表和固定拦截链；需要借鉴的是「插件提供/依赖服务」「effect 随作用域清理」「插件可以同时提供多个服务」「配置/schema 是插件契约」这些语义。
+
+| Cordis 语义 | Rust 原生做法（本项目） | 对齐范围 |
+|---|---|---|
+| Context 服务容器 | `Kernel` / `Ctx` 类型化服务表；长期宿主服务放 `HostServices`，每轮组合放 `TurnContext` | 对齐容器与作用域概念；服务身份用 `TypeId`/`ServiceKey`，不用字符串 |
+| Plugin（`apply(ctx, config)` 或 Service 类） | `Plugin` trait + `RuntimeFactory` + 预设行；插件模块通过工厂注册 | 对齐插件=生命周期/配置/注册单位；编译期注册，不做动态 import |
+| Service（`ctx.tools` 等具名 API） | 类型化 service 值/trait object，`ctx.provide::<T>`/`ctx.require::<T>`；`ServiceKey { name, TypeId }` | 对齐；`name` 只用于诊断/报告，解析按类型 |
+| `inject: ['tools']` | `Plugin::requires` / `optional_requires` 返回 `&'static [ServiceKey]`；构造函数显式接收依赖 | 对齐按服务依赖（不再按 plugin id）；硬依赖缺失即明确错误 |
+| `ctx.effect` / Fiber 清理 | 每插件 `Scope` + `Ctx::effect` 登记 disposer；值所有权/`Drop`；内核 dispose 逆序执行 | 对齐作用域清理语义；由所有权/RAII 承载，不做动态 fiber 图 |
+| 插件可提供多个 service/工具 | `Plugin::apply` 可 `ctx.provide` 多个类型并注册工具（`McpPlugin`/`TeamPlugin` 已是例）；ServiceKey 支持多个 `provides` | 对齐；后续合并策略行时使用，不强制“一行一服务” |
+| `Config` schema / loader patch | 行配置 struct + schema（当前 `drust-plugin-schema` 手写目录 + 一致性测试）；预设 TOML 多层 merge patch | 对齐契约边界；schema 由类型派生（如引入 `schemars`）列为后续 Rust 化候选，阶段 1–2 不改 |
+| `ctx.plugin()` 动态挂载/卸载、loader/HMR | `FactoryRegistry` + 预设行 + `Kernel::reload(id, config)`（单行配置重载）；重建 kernel 切换能力 | 不对齐动态加载/卸载/HMR；保留编译期/装配期边界 |
+| 可选 inject（缺失时不激活/等待） | 保留当前 `optional_requires` 语义：缺失记 `missing_optional`，插件照常 apply，自行用 `Option`/`ctx.get` 降级 | 部分对齐：用 Rust `Option`/类型化句柄表达可选；不引入 Cordis 隐式 skip/激活状态机 |
+| Context 继承 / per-agent `agent.ctx` | 显式 `HostServices` / `TurnContext` / `AgentProfile`，以 `Arc`/trait 句柄传入；per-agent Scope | 不对齐动态 ctx 覆盖；用所有权分层和显式配置 |
+| Events / waterfall | session `EventKind` 闭集 + 类型化 `EventBus` veto + 固定点 `Interceptor` 链 + `RunHooks` 观察 | 对齐「事件/拦截/观察」能力划分；不做动态字符串事件注册/waterfall |
+| Service 类本身可作为 plugin | 一个插件可实现并注册一个或多个服务；`Service` 是类型化 API 值，不强制与 Plugin 合并成一个类型 | 语义对齐即可；保持 Rust 的 Plugin（安装/生命周期）与 Service（API 值）分离 |
+
+与 Rust 生态现有语义的关系：
+
+- 采用 Rust 原生机制：`TypeId`/泛型/`Arc<dyn Trait>`/`Option`/`Drop`/`Scope`，不引入全局可变单例；服务依赖用构造函数/类型化句柄显式传递。
+- 参考但不引入：`shaku` 等 DI 容器的构造函数注入/作用域思想（本仓库 kernel 已覆盖依赖图、配置 schema、生命周期，直接替换代价大）；`tower` 的 `Service/Layer` 只适合执行器/中间件语义，不适合替代插件容器；`petgraph` 只作为未来依赖图实现选项。
+- 不作为方案：`linkme`/`inventory` 之类链接期自动注册（工厂表已显式且可测试）；`schemars` 可作为后续从配置结构体派生 schema 的候选（需先确认现有 JSON Schema 校验器和 UI 可消费），不在阶段 1–2。
 
 ## 3. 服务契约目录（首批迁移目标态）
 

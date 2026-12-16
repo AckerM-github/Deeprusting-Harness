@@ -30,7 +30,9 @@
 - **服务契约类型化与去中心化组合（待做）**：先把 Plugin 与 Service 的边界正式化——provider/消费者按
   类型化 `ServiceKey`（TypeId）声明与解析依赖，名字只作诊断；后续方向是薄组合根、HostServices/TurnContext
   所有权分层与 provider/session 归还插件，保持 Rust 原生与编译期装配，不引入动态加载/HMR/字符串 DI。
-  详细计划、已拍板决策与分阶段边界见 [`docs/SERVICE-CONTRACT-PLAN.md`](docs/SERVICE-CONTRACT-PLAN.md)。
+  对齐 Cordis 中适合 Rust 的语义（服务注入、作用域清理、一插件多服务、配置 schema），不复刻动态 loader/
+  HMR/per-agent 动态 Context。详细计划、已拍板决策与分阶段边界见
+  [`docs/SERVICE-CONTRACT-PLAN.md`](docs/SERVICE-CONTRACT-PLAN.md)。
 - **桌面 UI 的组件级测试**：纯函数（投影解析、markdown、切轮）已由 vitest 覆盖；组件层仍只有 CDP
   端到端。要做需要引入 DOM 测试环境，收益要单独评估，不默认引入。
 
