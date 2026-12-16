@@ -2,6 +2,27 @@
 
 use thiserror::Error;
 
+/// 插件/Capability 失败的构建阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureStage {
+    /// 工厂构造/行级前置校验失败（插件实例尚未进入 apply）。
+    Factory,
+    /// 插件 apply 返回错误（含 apply 内的契约写入错误）。
+    Apply,
+    /// apply 成功后声明/实际服务集合不符（ProvidesMismatch）。
+    Contract,
+}
+
+impl std::fmt::Display for FailureStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Factory => "factory",
+            Self::Apply => "apply",
+            Self::Contract => "contract",
+        })
+    }
+}
+
 /// 装配或运行内核时可能出现的错误。
 #[derive(Debug, Error)]
 pub enum KernelError {
@@ -106,6 +127,16 @@ pub enum KernelError {
         failed: usize,
         /// 因可选依赖缺失被跳过的插件数。
         skipped: usize,
+    },
+    /// 进入 apply 前已经记录的插件失败（例如工厂构造失败）。
+    #[error("plugin {id} failed at {stage}: {error}")]
+    EntryFailed {
+        /// 失败行的稳定 id。
+        id: String,
+        /// 失败阶段。
+        stage: FailureStage,
+        /// 失败文本。
+        error: String,
     },
     /// 显式排序提示指向了未挂载的插件。
     #[error("plugin {plugin} orders against unknown plugin {target}")]

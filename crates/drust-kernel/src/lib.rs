@@ -20,7 +20,7 @@ pub use config::{merge_patch, ConfigLayers};
 /// 插件上下文与清理作用域。
 pub use ctx::{Ctx, Scope, Services};
 /// 内核错误类型。
-pub use error::{BundleError, KernelError, Result};
+pub use error::{BundleError, FailureStage, KernelError, Result};
 /// 内核构建、依赖排序与构建报告。
 pub use kernel::{
     build, valid_plugin_id, BuildReport, Builder, Kernel, MissingOptional, PluginFailure,

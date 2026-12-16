@@ -545,9 +545,12 @@ let (result, report) = builder.build_report();
 `additionalProperties: false`、`enum`、`minimum`/`maximum`。错误带 plugin id 与
 JSON Pointer（`/plugins/3/config/model`，`~` 与 `/` 按 RFC 6901 转义），`null` 配置视作 `{}`。
 
-`fail_fast(false)` 让一台插件失败后继续装配，`build_report()` 返回
-`BuildReport { applied, skipped（历史字段恒空）, missing_optional: [{id, missing}], failed: [{id, error}] }`；
-一个都没成功时才是 `NothingApplied`。
+构建失败统一走 `critical` / `fail_fast` 与可查询的 `BuildReport`：`fail_fast(false)` 时非关键失败
+（工厂构造、apply、apply 后契约校验）记入 `failed: [{id, stage, error}]`（`FailureStage` 为
+factory / apply / contract）并继续；关键行或 `fail_fast(true)` 时中止（预构建失败为
+`KernelError::EntryFailed`，apply 失败保留原错误形状）。`BuildReport` 还带 `applied`、
+`missing_optional`、`inactive`（运行时过滤掉的 inactive 行）与历史 `skipped`（恒空）；一个插件都
+没应用成功时返回 `NothingApplied`。工厂失败不再绕过审计/报告，失败插件已写入的服务与清理回调会回滚。
 
 raw/any 松散通道已退出核心服务表；插件间能力交换只能用类型化 `ServiceKey`/`Ctx::provide`。
 需要跨进程/领域扩展的无类型数据走外部协议或明确的领域边界，不进入内核服务表。

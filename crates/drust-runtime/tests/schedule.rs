@@ -14,7 +14,7 @@ use drust_runtime::drust_schedule::{
     fires_path, schedules_path, CancelSlot, Clock, DueFire, FireOutcome, Schedule, ScheduleDriver,
     ScheduleService, SchedulesChanged,
 };
-use drust_runtime::{Runtime, RuntimeConfig, RuntimeError, ToolsService, SCHEDULE_PLUGIN_ID};
+use drust_runtime::{Runtime, RuntimeConfig, ToolsService, SCHEDULE_PLUGIN_ID};
 
 /// 不需要真实网络的假 provider：任何请求都直接失败。
 struct FakeProvider;
@@ -172,20 +172,17 @@ every = 5
         .expect("schedule patch layer parses"),
     );
 
-    let error = Runtime::assemble_with(&base_config(dir.path()), &layers)
+    let runtime = Runtime::assemble_with(&base_config(dir.path()), &layers)
         .await
-        .expect_err("unknown schedule row fields must be rejected");
-
-    match error {
-        RuntimeError::Config { plugin, message } => {
-            assert_eq!(plugin, SCHEDULE_PLUGIN_ID);
-            assert!(
-                message.contains("every"),
-                "message lacks the field: {message}"
-            );
-        }
-        other => panic!("unexpected error: {other}"),
-    }
+        .expect("a non-critical runtime-schedule factory failure must not abort");
+    let report = runtime.build_report();
+    let failure = report
+        .failed
+        .iter()
+        .find(|failure| failure.id == SCHEDULE_PLUGIN_ID)
+        .expect("runtime-schedule is reported as failed");
+    assert!(failure.error.contains("every"), "{}", failure.error);
+    assert!(runtime.service::<ScheduleService>().is_none());
 }
 
 /// 记录状态变化与刷新的驱动；到点触发的结果由测试预设。

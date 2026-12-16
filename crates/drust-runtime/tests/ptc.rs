@@ -12,14 +12,14 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use drust_core::Role;
 use drust_kernel::Bundle;
+use drust_kernel::FailureStage;
 use drust_llm::{
     LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest, ToolCall, ToolSpec, Usage,
 };
 use drust_ptc::{CodeResult, CodeRunner, CodeRunnerFactory, CodeRunnerRegistry, ToolBridge};
 use drust_runtime::services::PTC_SERVICE;
 use drust_runtime::{
-    AgentService, ApprovalMode, PtcService, Runtime, RuntimeConfig, RuntimeError, ToolsService,
-    PTC_PLUGIN_ID,
+    AgentService, ApprovalMode, PtcService, Runtime, RuntimeConfig, ToolsService, PTC_PLUGIN_ID,
 };
 use drust_session::FinishReason;
 
@@ -356,25 +356,35 @@ async fn ptc_executor_sees_tools_registered_after_tool_rows() {
     }
 }
 
-// 未知后端在启用时必须让装配失败，并列出已知后端；绝不静默回退到 node。
+// 未知后端在启用时是 runtime-ptc（critical=false）的工厂失败：记录进
+// BuildReport 并继续装配，绝不静默回退到 node。
 #[tokio::test]
-async fn an_unknown_runner_backend_fails_the_build() {
+async fn an_unknown_runner_backend_is_reported_as_a_factory_failure() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = config(dir.path(), Arc::new(Capture::new(vec![reply("ok")])));
     config.ptc = true;
     config.ptc_backend = Some("missing-backend".to_string());
 
-    let error = Runtime::build(&config)
+    let runtime = Runtime::build(&config)
         .await
-        .expect_err("an unknown backend must abort assembly");
-    match error {
-        RuntimeError::Config { plugin, message } => {
-            assert_eq!(plugin, PTC_PLUGIN_ID);
-            assert!(message.contains("missing-backend"), "{message}");
-            assert!(message.contains("node"), "{message}");
-        }
-        other => panic!("unexpected error: {other}"),
-    }
+        .expect("a non-critical PTC factory failure must not abort the whole runtime");
+    let report = runtime.build_report();
+    let failure = report
+        .failed
+        .iter()
+        .find(|failure| failure.id == PTC_PLUGIN_ID)
+        .expect("runtime-ptc is reported as failed");
+    assert_eq!(failure.stage, FailureStage::Factory);
+    assert!(
+        failure.error.contains("missing-backend"),
+        "{}",
+        failure.error
+    );
+    assert!(failure.error.contains("node"), "{}", failure.error);
+    assert!(
+        runtime.service::<PtcService>().is_none(),
+        "a failed PTC factory must not leave a PtcService behind"
+    );
 }
 
 // 缺行降级：删掉 runtime-ptc 行后即使宿主请求 PTC，也明确回到普通工具执行，
@@ -464,12 +474,18 @@ mystery = true
         )
         .expect("bad layer parses"),
     );
-    let error = Runtime::assemble_with(&config, &layers)
+    let runtime = Runtime::assemble_with(&config, &layers)
         .await
-        .expect_err("unknown row field must be rejected");
-    let rendered = error.to_string();
-    assert!(rendered.contains(PTC_PLUGIN_ID), "{rendered}");
-    assert!(rendered.contains("mystery"), "{rendered}");
+        .expect("a non-critical runtime-ptc factory failure must not abort the runtime");
+    let report = runtime.build_report();
+    let failure = report
+        .failed
+        .iter()
+        .find(|failure| failure.id == PTC_PLUGIN_ID)
+        .expect("runtime-ptc is reported as failed");
+    assert_eq!(failure.stage, FailureStage::Factory);
+    assert!(failure.error.contains("mystery"), "{}", failure.error);
+    assert!(runtime.service::<PtcService>().is_none());
 }
 
 // B19：run_code 仍逐次需要审批；ApprovalPolicy::Deny 下后端一次都不执行。

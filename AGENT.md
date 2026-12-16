@@ -161,6 +161,9 @@ plugin id 不再作为依赖匹配键；同一 `TypeId` 被两个插件声明提
 构建期强制契约：`ctx.provide` 只接受 `provides()` 声明过的服务，重复/覆盖 owner 被拒绝；apply 后实际
 注册集合必须与声明一致（`ProvidesMismatch`）；构建成功后服务表 seal，晚到写入报 `ServiceTableSealed`。
 raw/any 通道退出核心服务表，`Kernel::services()` 不再公开；`Services` 只保留类型化通道。
+构建失败统一规则：工厂构造/apply/契约校验失败都使用 `critical` / `fail_fast` 并进入 `BuildReport`
+（`failed: [{id, stage, error}]`、`inactive`）；非关键失败 `fail_fast(false)` 可继续且回滚半成品，
+关键行或 `fail_fast(true)` 中止。新增行级失败阶段必须复用 `FailureStage`，不要另造绕过报告的路径。
 一个插件可提供多个服务；`HostPlugin` 提供 `ToolHost`，工具行与 `runtime-tools`/`runtime-mcp` 依赖它。
 `Kernel::plugin_contracts()`/`Runtime::plugin_contracts()` 是只读诊断，`Runtime::service::<T>()` 是
 宿主按类型取服务的入口，`Runtime::require::<T>(service, row)` 对必需服务报 `MissingService`；

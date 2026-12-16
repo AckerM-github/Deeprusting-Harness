@@ -78,6 +78,10 @@ async fn inactive_rows_are_skipped_and_later_layers_can_reactivate_them() {
         "the inactive team row must not register delegation tools"
     );
     assert!(!disabled.build_report().applied.contains(&"runtime-team"));
+    assert!(disabled
+        .build_report()
+        .inactive
+        .contains(&"runtime-team".to_string()));
 
     let mut enabled_layers = standard_layers(dir.path());
     enabled_layers.push(inactive_team(true));

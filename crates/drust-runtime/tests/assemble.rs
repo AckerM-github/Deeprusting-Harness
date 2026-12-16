@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use drust_agent::{ApprovalPolicy, CompactionPolicy, PrunePolicy, TitlePolicy};
-use drust_kernel::{Kernel, KernelError, Mounted};
+use drust_kernel::{FailureStage, Kernel, KernelError, Mounted};
 use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest};
 use drust_runtime::services::LLM_SERVICE;
 use drust_runtime::{
@@ -450,18 +450,28 @@ async fn a_config_without_a_provider_fails() {
     assert!(matches!(error, RuntimeError::MissingProvider));
 }
 
-// mcp.toml 语法损坏时装配失败，错误信息必须带文件路径方便定位。
+// mcp.toml 语法损坏是 runtime-mcp（critical=false）的工厂失败：记录进
+// BuildReport 并继续装配，错误信息必须带文件路径方便定位。
 #[tokio::test]
 async fn a_broken_mcp_file_is_reported_with_its_path() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("mcp.toml"), "[[servers]]\nname = 1\n").unwrap();
 
-    let error = assemble(&base_config(dir.path())).await.unwrap_err();
-
-    match error {
-        RuntimeError::Mcp(message) => assert!(message.contains("mcp.toml"), "{message}"),
-        other => panic!("unexpected error: {other}"),
-    }
+    let runtime = assemble(&base_config(dir.path()))
+        .await
+        .expect("a non-critical MCP factory failure must not abort assembly");
+    let report = runtime.build_report();
+    let failure = report
+        .failed
+        .iter()
+        .find(|failure| failure.id == "runtime-mcp")
+        .expect("runtime-mcp is reported as failed");
+    assert_eq!(failure.stage, FailureStage::Factory);
+    assert!(failure.error.contains("mcp.toml"), "{}", failure.error);
+    assert!(
+        runtime.mcp_host().is_none(),
+        "a failed MCP factory must not leave a McpService behind"
+    );
 }
 
 // 没有 mcp.toml 时 MCP host 仍然存在，只是 0 个 server、状态为空。

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::ctx::{Ctx, Scope, Services};
-use crate::error::{KernelError, Result};
+use crate::error::{FailureStage, KernelError, Result};
 use crate::plugin::{Mounted, Plugin, PluginContract};
 use crate::service::ServiceKey;
 use crate::validate;
@@ -273,7 +273,9 @@ pub struct MissingOptional {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginFailure {
     /// 失败的插件 id。
-    pub id: &'static str,
+    pub id: String,
+    /// 失败发生阶段：factory / apply / contract。
+    pub stage: FailureStage,
     /// `apply` 返回错误的展示形式。
     pub error: String,
 }
@@ -290,6 +292,8 @@ pub struct BuildReport {
     pub missing_optional: Vec<MissingOptional>,
     /// 被 `fail_fast(false)` 容忍的插件失败。
     pub failed: Vec<PluginFailure>,
+    /// 运行时装配层标记为 inactive 的行 id（未进入本内核）。
+    pub inactive: Vec<String>,
 }
 
 /// 附加在某个已挂载插件上的一条显式排序约束。
@@ -321,12 +325,22 @@ struct MountedEntry {
     critical: bool,
 }
 
+/// 构建前已经失败的条目（运行时工厂阶段产生），由 Builder 统一应用失败策略。
+struct PendingFailure {
+    id: String,
+    critical: bool,
+    stage: FailureStage,
+    error: String,
+}
+
 /// 先收集插件，再按依赖顺序解析它们。
 pub struct Builder {
     entries: Vec<MountedEntry>,
     hints: Vec<OrderHint>,
     validate_config: bool,
     fail_fast: bool,
+    pending_failures: Vec<PendingFailure>,
+    inactive: Vec<String>,
 }
 
 impl Default for Builder {
@@ -338,6 +352,8 @@ impl Default for Builder {
             // 坏配置在 apply 之前就以带 pointer 的错误暴露。
             validate_config: true,
             fail_fast: true,
+            pending_failures: Vec::new(),
+            inactive: Vec::new(),
         }
     }
 }
@@ -421,6 +437,33 @@ impl Builder {
         self
     }
 
+    /// 记录一条进入 apply 前已失败的条目（例如工厂构造失败）。
+    ///
+    /// 记录后仍使用本 Builder 的 `fail_fast` 与 `critical` 语义：`fail_fast(true)`
+    /// 或关键条目失败会以 [`KernelError::EntryFailed`] 中止；否则进入
+    /// [`BuildReport::failed`] 并继续装配（stage 取 `Factory`）。
+    pub fn record_failure(
+        mut self,
+        id: impl Into<String>,
+        critical: bool,
+        stage: FailureStage,
+        error: impl Into<String>,
+    ) -> Self {
+        self.pending_failures.push(PendingFailure {
+            id: id.into(),
+            critical,
+            stage,
+            error: error.into(),
+        });
+        self
+    }
+
+    /// 记录被运行时装配层过滤掉的 inactive 行 id；只进入 [`BuildReport::inactive`]。
+    pub fn record_inactive(mut self, id: impl Into<String>) -> Self {
+        self.inactive.push(id.into());
+        self
+    }
+
     /// 构建内核。
     ///
     /// 默认 `fail_fast(true)`：第一次 `apply` 失败即中止构建。`fail_fast(false)`
@@ -447,8 +490,30 @@ impl Builder {
             hints,
             validate_config,
             fail_fast,
+            pending_failures,
+            inactive,
         } = self;
-        let mut report = BuildReport::default();
+        let mut report = BuildReport {
+            inactive,
+            ..BuildReport::default()
+        };
+        for failure in pending_failures {
+            if fail_fast || failure.critical {
+                return (
+                    Err(KernelError::EntryFailed {
+                        id: failure.id,
+                        stage: failure.stage,
+                        error: failure.error,
+                    }),
+                    report,
+                );
+            }
+            report.failed.push(PluginFailure {
+                id: failure.id,
+                stage: failure.stage,
+                error: failure.error,
+            });
+        }
 
         let mut mounted: HashMap<&'static str, usize> = HashMap::new();
         for (index, entry) in entries.iter().enumerate() {
@@ -546,9 +611,13 @@ impl Builder {
             let declared = plugin.provides();
             let ctx = Ctx::with_scope(services.clone(), id, scope.clone(), declared);
             tracing::debug!(plugin = id, "applying plugin");
-            let result = plugin
-                .apply(&ctx, &config)
-                .and_then(|()| verify_contract(plugin.as_ref(), &scope));
+            let apply_result = plugin.apply(&ctx, &config);
+            let failure_stage = if apply_result.is_ok() {
+                FailureStage::Contract
+            } else {
+                FailureStage::Apply
+            };
+            let result = apply_result.and_then(|()| verify_contract(plugin.as_ref(), &scope));
             match result {
                 Ok(()) => {
                     applied.push(id);
@@ -599,7 +668,8 @@ impl Builder {
                     }
                     tracing::warn!(plugin = id, error = %source, "plugin failed; continuing");
                     report.failed.push(PluginFailure {
-                        id,
+                        id: id.to_string(),
+                        stage: failure_stage,
                         error: source.to_string(),
                     });
                 }

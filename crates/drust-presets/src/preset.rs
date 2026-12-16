@@ -407,6 +407,7 @@ fn failure_plugin_id(failure: &KernelError) -> Option<&str> {
         KernelError::Apply { id, .. } => Some(id.as_str()),
         KernelError::UnknownRequirement { plugin, .. } => Some(plugin.as_str()),
         KernelError::UnknownPlugin { id } => Some(id.as_str()),
+        KernelError::EntryFailed { id, .. } => Some(id.as_str()),
         KernelError::UnknownOrderTarget { plugin, .. } => Some(plugin.as_str()),
         KernelError::ProvidesMismatch { plugin, .. }
         | KernelError::UndeclaredProvide { plugin, .. }

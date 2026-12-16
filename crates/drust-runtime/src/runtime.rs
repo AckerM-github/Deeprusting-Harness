@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use drust_agent::RunHooks;
 use drust_kernel::{
-    valid_plugin_id, Bundle, BundleEntry, Kernel, KernelError, Mounted, Plugin, PluginKind,
+    valid_plugin_id, Bundle, BundleEntry, FailureStage, Kernel, KernelError, Mounted, Plugin,
+    PluginKind,
 };
 use drust_presets::HOST_PLUGIN_ID;
 use drust_session::{EventIds, EventKind, McpServerData, SessionWriter};
@@ -205,6 +206,12 @@ impl Runtime {
         // runtime-policy 行；标准/用户层都经过同一迁移，重复调用幂等。
         let normalized = drust_presets::normalize_legacy_layers(layers);
         let merged = Bundle::merged(&normalized)?;
+        let inactive: Vec<String> = merged
+            .plugins
+            .iter()
+            .filter(|row| row.inactive == Some(true))
+            .map(|row| row.id.clone())
+            .collect();
         let rows: Vec<&BundleEntry> = merged
             .plugins
             .iter()
@@ -233,69 +240,117 @@ impl Runtime {
 
         let registry = FactoryRegistry::default_registry();
         let mut built: Vec<(&BundleEntry, Box<dyn Plugin>)> = Vec::with_capacity(rows.len());
+        let mut factory_failures: Vec<(String, FailureStage, String)> = Vec::new();
         for row in rows {
             if !valid_plugin_id(&row.id) {
-                return Err(RuntimeError::Bundle(drust_kernel::BundleError::InvalidId {
+                let error = RuntimeError::Bundle(drust_kernel::BundleError::InvalidId {
                     id: row.id.clone(),
-                }));
+                });
+                if row.critical {
+                    return Err(error);
+                }
+                factory_failures.push((row.id.clone(), FailureStage::Factory, error.to_string()));
+                continue;
             }
             let plugin: Box<dyn Plugin> = match row.kind {
                 PluginKind::Runtime => {
                     let Some(factory) = registry.get(&row.plugin) else {
+                        let error =
+                            RuntimeError::Bundle(drust_kernel::BundleError::MissingFactory {
+                                id: row.id.clone(),
+                                plugin: row.plugin.clone(),
+                            });
                         if row.critical {
-                            return Err(RuntimeError::Bundle(
-                                drust_kernel::BundleError::MissingFactory {
-                                    id: row.id.clone(),
-                                    plugin: row.plugin.clone(),
-                                },
-                            ));
+                            return Err(error);
                         }
                         tracing::warn!(
                             id = %row.id,
                             plugin = %row.plugin,
                             "runtime plugin factory is unknown; skipping non-critical row"
                         );
+                        factory_failures.push((
+                            row.id.clone(),
+                            FailureStage::Factory,
+                            error.to_string(),
+                        ));
                         continue;
                     };
-                    factory.build(&env, &row.config).await?
+                    match factory.build(&env, &row.config).await {
+                        Ok(plugin) => plugin,
+                        Err(error) => {
+                            if row.critical {
+                                return Err(error);
+                            }
+                            factory_failures.push((
+                                row.id.clone(),
+                                FailureStage::Factory,
+                                error.to_string(),
+                            ));
+                            continue;
+                        }
+                    }
                 }
                 PluginKind::Tool => {
                     match drust_presets::build_tool_plugin(&row.plugin, &row.config) {
                         Ok(Some(plugin)) => plugin,
                         Ok(None) => {
+                            let error =
+                                RuntimeError::Bundle(drust_kernel::BundleError::MissingFactory {
+                                    id: row.id.clone(),
+                                    plugin: row.plugin.clone(),
+                                });
                             if row.critical {
-                                return Err(RuntimeError::Bundle(
-                                    drust_kernel::BundleError::MissingFactory {
-                                        id: row.id.clone(),
-                                        plugin: row.plugin.clone(),
-                                    },
-                                ));
+                                return Err(error);
                             }
                             tracing::warn!(
                                 id = %row.id,
                                 plugin = %row.plugin,
                                 "tool plugin factory is unknown; skipping non-critical row"
                             );
+                            factory_failures.push((
+                                row.id.clone(),
+                                FailureStage::Factory,
+                                error.to_string(),
+                            ));
                             continue;
                         }
-                        Err(failure) => return Err(locate_runtime_failure(config, failure)),
+                        Err(failure) => {
+                            let error = locate_runtime_failure(config, failure);
+                            if row.critical {
+                                return Err(error);
+                            }
+                            factory_failures.push((
+                                row.id.clone(),
+                                FailureStage::Factory,
+                                error.to_string(),
+                            ));
+                            continue;
+                        }
                     }
                 }
             };
             if plugin.id() != row.id {
-                return Err(RuntimeError::Bundle(
-                    drust_kernel::BundleError::IdMismatch {
-                        declared: row.id.clone(),
-                        actual: plugin.id().to_string(),
-                    },
-                ));
+                let error = RuntimeError::Bundle(drust_kernel::BundleError::IdMismatch {
+                    declared: row.id.clone(),
+                    actual: plugin.id().to_string(),
+                });
+                if row.critical {
+                    return Err(error);
+                }
+                factory_failures.push((row.id.clone(), FailureStage::Factory, error.to_string()));
+                continue;
             }
             // runtime 行必须能被插件页发现与校验：没有 schema 的 runtime 插件不允许。
             // 工具行的 schema 由工具行工厂决定；这里只约束 runtime 能力行。
             if row.kind == PluginKind::Runtime && plugin.schema().is_none() {
-                return Err(RuntimeError::MissingSchema {
+                let error = RuntimeError::MissingSchema {
                     plugin: row.id.clone(),
-                });
+                };
+                if row.critical {
+                    return Err(error);
+                }
+                factory_failures.push((row.id.clone(), FailureStage::Factory, error.to_string()));
+                continue;
             }
             built.push((row, plugin));
         }
@@ -310,6 +365,12 @@ impl Runtime {
         let mut builder = Kernel::builder()
             .fail_fast(false)
             .mount_critical(Mounted::bare(drust_presets::HostPlugin), true);
+        for id in inactive {
+            builder = builder.record_inactive(id);
+        }
+        for (id, stage, error) in factory_failures {
+            builder = builder.record_failure(id, false, stage, error);
+        }
         for (row, plugin) in built {
             builder = builder.mount_critical(
                 Mounted {

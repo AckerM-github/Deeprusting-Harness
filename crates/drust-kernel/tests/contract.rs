@@ -7,8 +7,8 @@
 use serde_json::{json, Value};
 
 use drust_kernel::{
-    Builder, Ctx, KernelError, MissingOptional, Mounted, Plugin, PluginFailure, Result, ServiceKey,
-    Services,
+    Builder, Ctx, FailureStage, KernelError, MissingOptional, Mounted, Plugin, PluginFailure,
+    Result, ServiceKey, Services,
 };
 
 struct CacheSvc;
@@ -522,7 +522,8 @@ fn fail_fast_false_continues_after_a_failure() {
     assert_eq!(
         report.failed,
         vec![PluginFailure {
-            id: "broken",
+            id: "broken".to_string(),
+            stage: FailureStage::Apply,
             error: "service boom is not registered".to_string(),
         }]
     );
@@ -719,6 +720,78 @@ fn late_typed_provide_is_rejected_after_build() {
         KernelError::ServiceTableSealed { plugin, .. } => assert_eq!(plugin, "late"),
         other => panic!("unexpected error: {other:?}"),
     }
+}
+
+#[test]
+fn recorded_factory_failures_follow_fail_fast_and_expose_stage() {
+    let (result, report) = Builder::default()
+        .fail_fast(false)
+        .record_failure("runtime-opt", false, FailureStage::Factory, "factory boom")
+        .record_inactive("runtime-off")
+        .build_report();
+    let kernel = result.expect("fail_fast(false) tolerates a recorded non-critical failure");
+    assert!(kernel.applied().is_empty());
+    assert_eq!(report.inactive, vec!["runtime-off".to_string()]);
+    assert_eq!(
+        report.failed,
+        vec![PluginFailure {
+            id: "runtime-opt".to_string(),
+            stage: FailureStage::Factory,
+            error: "factory boom".to_string(),
+        }]
+    );
+
+    let (result, _report) = Builder::default()
+        .record_failure("runtime-critical", true, FailureStage::Factory, "fatal")
+        .build_report();
+    match result.expect_err("a recorded failure aborts under fail_fast(true)") {
+        KernelError::EntryFailed { id, stage, .. } => {
+            assert_eq!(id, "runtime-critical");
+            assert_eq!(stage, FailureStage::Factory);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+struct FailsAfterProviding;
+
+impl Plugin for FailsAfterProviding {
+    fn id(&self) -> &'static str {
+        "fails-after-providing"
+    }
+
+    fn provides(&self) -> &'static [ServiceKey] {
+        FEED_KEYS
+    }
+
+    fn apply(&self, ctx: &Ctx, _config: &Value) -> Result<()> {
+        ctx.provide(FeedSvc)?;
+        Err(KernelError::MissingService {
+            service: "simulated-after-provide",
+        })
+    }
+}
+
+#[test]
+fn a_tolerated_apply_failure_rolls_back_its_services() {
+    let (result, report) = Builder::default()
+        .fail_fast(false)
+        .mount(Mounted::bare(FailsAfterProviding))
+        .mount(Mounted::bare(ProvidesCache))
+        .build_report();
+    let kernel = result.expect("the later plugin still applies");
+    assert_eq!(kernel.applied(), &["provides-cache"]);
+    assert!(
+        kernel.get::<FeedSvc>().is_none(),
+        "a failed plugin's half-provided service must be removed"
+    );
+    assert!(kernel.get::<CacheSvc>().is_some());
+    let failure = report
+        .failed
+        .iter()
+        .find(|failure| failure.id == "fails-after-providing")
+        .expect("failed plugin is reported");
+    assert_eq!(failure.stage, FailureStage::Apply);
 }
 
 /// 插件 apply 以同 id 的 `KernelError::Apply` 携带结构化 source 时，kernel 保留

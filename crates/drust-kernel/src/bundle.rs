@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::config::merge_patch;
-use crate::error::{BundleError, Result};
+use crate::error::{BundleError, FailureStage, KernelError, Result};
 use crate::kernel::{valid_plugin_id, Builder, Kernel};
 use crate::plugin::{Mounted, Plugin};
 
@@ -253,6 +253,8 @@ struct Assembled {
 /// 已完全装配的插件集合，可直接挂载进内核。
 pub struct Assembly {
     entries: Vec<Assembled>,
+    /// 非关键条目在工厂阶段失败，交给 Builder 按 fail_fast/报告语义处理。
+    failures: Vec<(String, FailureStage, String)>,
 }
 
 impl std::fmt::Debug for Assembly {
@@ -271,6 +273,9 @@ impl Assembly {
     /// requires 一起考虑。
     pub fn mount_into(self, builder: Builder) -> Builder {
         let mut builder = builder;
+        for (id, stage, error) in self.failures {
+            builder = builder.record_failure(id, false, stage, error);
+        }
         for entry in self.entries {
             // critical 是包文件语义，只有经由 bundle 装配的插件才带上它；内核
             // 在 fail_fast(false) 时据此决定中止还是记失败继续。
@@ -314,43 +319,63 @@ pub fn assemble(registry: &Registry, layers: &[Bundle]) -> Result<Assembly> {
     let merged = merge_layers(layers)?;
     let mut instantiated: Vec<(Mounted, Merged)> = Vec::with_capacity(merged.len());
     let mut static_ids: HashMap<String, &'static str> = HashMap::new();
+    let mut failures: Vec<(String, FailureStage, String)> = Vec::new();
 
     for entry in merged {
         if entry.inactive == Some(true) {
             continue;
         }
         if !valid_plugin_id(&entry.id) {
-            return Err(BundleError::InvalidId {
+            let error = KernelError::Bundle(BundleError::InvalidId {
                 id: entry.id.clone(),
+            });
+            if entry.critical {
+                return Err(error);
             }
-            .into());
+            failures.push((entry.id, FailureStage::Factory, error.to_string()));
+            continue;
         }
         let Some(factory) = registry.get(&entry.plugin) else {
+            let error = KernelError::Bundle(BundleError::MissingFactory {
+                id: entry.id.clone(),
+                plugin: entry.plugin.clone(),
+            });
             if entry.critical {
-                return Err(BundleError::MissingFactory {
-                    id: entry.id,
-                    plugin: entry.plugin,
-                }
-                .into());
+                return Err(error);
             }
             tracing::warn!(
                 plugin = entry.id.as_str(),
                 factory = entry.plugin.as_str(),
                 "skipping non-critical plugin: no factory registered"
             );
+            failures.push((entry.id, FailureStage::Factory, error.to_string()));
             continue;
         };
-        let plugin = factory(&entry.config).map_err(|source| BundleError::Factory {
-            id: entry.id.clone(),
-            source: Box::new(source),
-        })?;
+        let plugin = match factory(&entry.config) {
+            Ok(plugin) => plugin,
+            Err(source) => {
+                let error = KernelError::Bundle(BundleError::Factory {
+                    id: entry.id.clone(),
+                    source: Box::new(source),
+                });
+                if entry.critical {
+                    return Err(error);
+                }
+                failures.push((entry.id, FailureStage::Factory, error.to_string()));
+                continue;
+            }
+        };
         let actual = plugin.id();
         if actual != entry.id {
-            return Err(BundleError::IdMismatch {
+            let error = KernelError::Bundle(BundleError::IdMismatch {
                 declared: entry.id.clone(),
                 actual: actual.to_string(),
+            });
+            if entry.critical {
+                return Err(error);
             }
-            .into());
+            failures.push((entry.id, FailureStage::Factory, error.to_string()));
+            continue;
         }
         static_ids.insert(entry.id.clone(), actual);
         instantiated.push((
@@ -398,7 +423,7 @@ pub fn assemble(registry: &Registry, layers: &[Bundle]) -> Result<Assembly> {
         });
     }
 
-    Ok(Assembly { entries })
+    Ok(Assembly { entries, failures })
 }
 
 #[cfg(test)]
@@ -410,7 +435,7 @@ mod tests {
 
     use super::*;
     use crate::ctx::Ctx;
-    use crate::error::KernelError;
+    use crate::error::{FailureStage, KernelError};
     use crate::service::ServiceKey;
 
     struct Simple {
@@ -770,7 +795,7 @@ plugin = "third"
     }
 
     #[test]
-    fn non_critical_missing_factory_is_skipped() {
+    fn non_critical_missing_factory_is_reported_and_skipped() {
         let registry = registry(vec![("known", factory("kept"))]);
         let layers = [parse(
             r#"
@@ -784,9 +809,20 @@ plugin = "known"
 "#,
         )];
 
-        let assembly = assemble(&registry, &layers).expect("only the missing plugin is skipped");
+        let assembly = assemble(&registry, &layers).expect("planning defers the missing plugin");
         assert_eq!(assembly.ids(), ["kept"]);
-        assert_eq!(assembly.build().expect("kernel builds").applied(), ["kept"]);
+        let (result, report) = assembly
+            .mount_into(Builder::default().fail_fast(false))
+            .build_report();
+        let kernel = result.expect("fail_fast(false) tolerates a non-critical factory failure");
+        assert_eq!(kernel.applied(), ["kept"]);
+        let failure = report
+            .failed
+            .iter()
+            .find(|failure| failure.id == "ghost")
+            .expect("the missing factory is reported");
+        assert_eq!(failure.stage, FailureStage::Factory);
+        assert!(failure.error.contains("nowhere"), "{}", failure.error);
     }
 
     #[test]
@@ -829,7 +865,7 @@ critical = true
     fn id_mismatch_is_rejected() {
         let registry = registry(vec![("renamed", factory("actual"))]);
         let layers = [parse(
-            "[[plugins]]\nid = \"declared\"\nplugin = \"renamed\"\n",
+            "[[plugins]]\nid = \"declared\"\nplugin = \"renamed\"\ncritical = true\n",
         )];
 
         match assemble(&registry, &layers).expect_err("declared id must match the plugin") {
@@ -844,7 +880,9 @@ critical = true
     #[test]
     fn invalid_id_is_rejected() {
         let registry = registry(vec![("known", factory("bad-id"))]);
-        let layers = [parse("[[plugins]]\nid = \"Bad\"\nplugin = \"known\"\n")];
+        let layers = [parse(
+            "[[plugins]]\nid = \"Bad\"\nplugin = \"known\"\ncritical = true\n",
+        )];
 
         match assemble(&registry, &layers).expect_err("invalid id must be rejected") {
             KernelError::Bundle(BundleError::InvalidId { id }) => assert_eq!(id, "Bad"),
@@ -1003,7 +1041,7 @@ after = ["a"]
     fn factory_error_is_wrapped_with_the_entry_id() {
         let registry = registry(vec![("picky", failing_factory("config"))]);
         let layers = [parse(
-            "[[plugins]]\nid = \"picky-entry\"\nplugin = \"picky\"\n",
+            "[[plugins]]\nid = \"picky-entry\"\nplugin = \"picky\"\ncritical = true\n",
         )];
 
         match assemble(&registry, &layers).expect_err("factory failure must abort") {
@@ -1013,6 +1051,40 @@ after = ["a"]
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn non_critical_factory_error_is_deferred_to_the_build_report() {
+        let registry = registry(vec![
+            ("picky", failing_factory("config")),
+            ("kept", factory("kept")),
+        ]);
+        let layers = [parse(
+            r#"
+[[plugins]]
+id = "picky-entry"
+plugin = "picky"
+
+[[plugins]]
+id = "kept"
+plugin = "kept"
+"#,
+        )];
+
+        let assembly =
+            assemble(&registry, &layers).expect("non-critical factory errors are deferred");
+        let (result, report) = assembly
+            .mount_into(Builder::default().fail_fast(false))
+            .build_report();
+        let kernel = result.expect("fail_fast(false) tolerates the factory error");
+        assert_eq!(kernel.applied(), ["kept"]);
+        let failure = report
+            .failed
+            .iter()
+            .find(|failure| failure.id == "picky-entry")
+            .expect("picky-entry is reported as failed");
+        assert_eq!(failure.stage, FailureStage::Factory);
+        assert!(failure.error.contains("config"), "{}", failure.error);
     }
 
     #[test]

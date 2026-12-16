@@ -16,8 +16,8 @@ use drust_runtime::drust_session::{
     read_session, FinishReason, Origin, SessionHeader, SessionWriter,
 };
 use drust_runtime::{
-    AgentService, OutputMode, Runtime, RuntimeConfig, RuntimeError, SessionService,
-    WorkspacePlugin, WorkspaceService, WorkspaceWatch, WORKSPACE_PLUGIN_ID,
+    AgentService, OutputMode, Runtime, RuntimeConfig, SessionService, WorkspacePlugin,
+    WorkspaceService, WorkspaceWatch, WORKSPACE_PLUGIN_ID,
 };
 
 /// 不需要网络的假 provider：直接回一句固定文本，用来跑通“删行后仍能跑一轮”。
@@ -266,19 +266,17 @@ enabled = true
         .expect("workspace patch parses"),
     );
 
-    let error = Runtime::assemble_with(&base_config(dir.path()), &layers)
+    let runtime = Runtime::assemble_with(&base_config(dir.path()), &layers)
         .await
-        .expect_err("an unknown field must fail");
-    match error {
-        RuntimeError::Config { plugin, message } => {
-            assert_eq!(plugin, WORKSPACE_PLUGIN_ID);
-            assert!(
-                message.contains("enabled"),
-                "message lacks the field: {message}"
-            );
-        }
-        other => panic!("unexpected error: {other:?}"),
-    }
+        .expect("a non-critical runtime-workspace factory failure must not abort");
+    let report = runtime.build_report();
+    let failure = report
+        .failed
+        .iter()
+        .find(|failure| failure.id == WORKSPACE_PLUGIN_ID)
+        .expect("runtime-workspace is reported as failed");
+    assert!(failure.error.contains("enabled"), "{}", failure.error);
+    assert!(runtime.service::<WorkspaceService>().is_none());
 }
 
 // 删掉 runtime-workspace 行后装配照样成功，Runtime 没有该服务，一轮仍能跑且不写 workspace 事件。
