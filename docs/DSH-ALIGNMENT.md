@@ -136,7 +136,8 @@ capability preset 仍待设计）：
 - runtime/presets：20 条 runtime 行与 5 个工具行迁移到 `drust-runtime::services` 常量；
   `HostPlugin` 提供 `ToolHost`，工具行/runtime-tools/runtime-mcp 依赖它；
 - 宿主：`Runtime::plugin_contracts()` 与 `Runtime::service::<T>() -> Option<Arc<T>>`；
-  现有 `Runtime` 专用字段保留兼容；
+  （批次三继续收缩：`Runtime` 现为只持有 kernel 与 writer 的薄 facade，宿主改用
+  `service::<T>()` / `require::<T>()`，专用服务字段已移除）；
 - 验证：`drust-kernel/tests/contract.rs`、`drust-runtime/tests/contracts.rs`、既有 runtime 删行/降级测试；
   根 workspace fmt/clippy/test 全绿。
 

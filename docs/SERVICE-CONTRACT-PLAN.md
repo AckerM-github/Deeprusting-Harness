@@ -1,7 +1,7 @@
 # 服务契约与组合收口实施计划
 
-> 状态：**批次一、批次二已实施**（2026-12-16；T1–T4 + provider/session 所有权完成并提交）。
-> 批次三（HostServices/TurnContext、capability preset 与行合并）仍待设计评审；实施记录见 §10 / §11。
+> 状态：**批次一、批次二已实施**（2026-12-16）；**批次三进行中**：Runtime 薄 facade 已实施，
+> HostServices/TurnContext 长期分层、capability preset 与行合并继续推进。实施记录见 §10 / §11 / §12。
 > 基线：P1–P14 插件对齐工作单已完成并删除后的主干；本文是独立后继任务，不回退已有成果。
 > 2026-12-15 / 2026-12-16 讨论沉淀：DSH plugin/service 对比、runtime 行数、去中心化组合、Cordis 语义的 Rust 原生对齐、Rust 开源参考项目。
 
@@ -285,3 +285,20 @@
   更新 `runtime/tests/contracts.rs` 与 `assemble.rs`；根 workspace、headless/CLI 与桌面测试通过。
 - **未做/后续**：批次三 HostServices/TurnContext 分层、`Runtime` 收缩、capability preset/inactive 行、
   纯策略行合并；本批未改 runtime 行 id/数量、预设 TOML、session JSONL/事件格式，未引入动态加载/HMR。
+
+## 12. 批次三实施记录（进行中）
+
+### 12.1 Runtime 薄 facade（已实施）
+
+- `Runtime` 现在只持有 `kernel` 与 `writer`；移除了 agent/provider/tools/approval/sandbox/asker/
+  compaction/prune/auto_title/system/turn_context/session/telemetry/projection/mcp/team/ptc/
+  workspace/goal/schedule 等专用字段。
+- 宿主入口：`Runtime::service::<T>() -> Option<Arc<T>>`、`Runtime::require::<T>(service, row)`、
+  `Runtime::hooks()`、`Runtime::mcp_host()`、`Runtime::take_session_writer()`、`Runtime::build_report()`、
+  `Runtime::plugin_schemas()`、`Runtime::plugin_contracts()`；从 kernel 服务表按类型取用。
+- headless 运行路径（run/resume/scheduled/goal/workspace）与全部 runtime 测试已迁移到服务访问；
+  必需服务检查保留在 `from_kernel`，缺服务仍报 `MissingService { service, row }`。
+- 提交：`refactor(runtime): 将 Runtime 收缩为薄 facade`；文档同步见 `ARCHITECTURE.md` §2.18/§2.40/§4.3、
+  `AGENT.md` B25、`docs/DSH-ALIGNMENT.md`。
+- 后续：HostServices/TurnContext 长期分层、capability preset/inactive 行、纯策略行合并/薄壳下沉
+  仍待实施。

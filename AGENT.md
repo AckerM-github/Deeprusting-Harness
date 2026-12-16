@@ -158,7 +158,8 @@ plugin id 不再作为依赖匹配键；同一 `TypeId` 被两个插件声明提
 `UnknownRequirement`（带服务名）；可选缺失仍记 `missing_optional` 且插件照常 apply/自行降级。
 一个插件可提供多个服务；`HostPlugin` 提供 `ToolHost`，工具行与 `runtime-tools`/`runtime-mcp` 依赖它。
 `Kernel::plugin_contracts()`/`Runtime::plugin_contracts()` 是只读诊断，`Runtime::service::<T>()` 是
-宿主按类型取服务的入口（专用字段保留兼容）。`runtime-provider` 拥有 provider 解析与构造，提供
+宿主按类型取服务的入口，`Runtime::require::<T>(service, row)` 对必需服务报 `MissingService`；
+`Runtime` 只持有 kernel 与 writer（专用服务字段已移除）。`runtime-provider` 拥有 provider 解析与构造，提供
 `LlmService`+`ModelInfoService`；`runtime-session` 在 `apply` 选 store（`RuntimeConfig.session_store`
 注入 > 行 `backend = fs|memory` > fs）、打开会话并提供 `SessionService`+`SessionHandle`；模型/会话消费方
 在 `apply` 读取服务而不是宿主预填 `RuntimeConfig`。`BuildEnv` 只带 `config` 与 provider 候选表。

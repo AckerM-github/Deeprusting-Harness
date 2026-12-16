@@ -304,9 +304,10 @@ headless 不再自己决定工具集、MCP、委派、沙箱、提示词，也�
 解析/构造由 `runtime-provider` 的工厂完成并在 `apply` 安装服务；会话 store 构造与打开在
 `runtime-session` 的 `apply` 完成（`BuildEnv` 只剩 `config` 与 provider 候选表）；装配顺序由
 `requires()` 的 `ServiceKey` 依赖图与
-`before`/`after` 行提示拓扑排序保证，写错顺序会被 kernel 直接拒绝；`Runtime` 保留 kernel 并暴露
-agent 等服务，调用方（headless / 桌面）从 `runtime.agent` 取已装配好的循环，也可以经
-`Runtime::service::<T>()` 按类型读取服务。详见 §2.40。
+`before`/`after` 行提示拓扑排序保证，写错顺序会被 kernel 直接拒绝；`Runtime` 只持有 kernel 与本次
+会话 writer，是薄 facade；调用方（headless / 桌面）用 `Runtime::service::<T>()` /
+`Runtime::require::<T>()` 按类型取 agent、session、workspace、goal 等服务，不再有专用字段。
+详见 §2.40。
 
 **Plugin 与 Service 的分工（服务契约）**：预设行 id 是配置 / `plugins.toml` 补丁 / `before` / `after`
 的字符串键；插件间的能力依赖一律用类型化 `ServiceKey { name, TypeId }`（`name` 只作诊断/文档标签）。
@@ -318,9 +319,10 @@ agent 等服务，调用方（headless / 桌面）从 `runtime.agent` 取已装�
 类型声明，条件提供（例如 `TeamPlugin` 在 `subagents=false` 时不 provide）不做强制的 post-apply 校验。
 `Kernel::plugin_contracts()` / `Runtime::plugin_contracts()` 给出已应用插件的只读契约快照（含内部
 `HostPlugin`），供测试与插件页诊断；`Runtime::service::<T>() -> Option<Arc<T>>` 是宿主按类型取服务的
-统一入口。`provider` / `session` 的两个新服务（`ModelInfoService`、`SessionHandle`）与遥测的
-`SubagentHooksService` 也走同一契约；`Runtime` 现有专用字段仍保留兼容，后续阶段再把宿主迁移到
-`HostServices` / `TurnContext` 分层（见 `docs/SERVICE-CONTRACT-PLAN.md`）。
+统一入口，`Runtime::require::<T>(service, row)` 对必需服务报 `MissingService`；`provider` / `session`
+的两个新服务（`ModelInfoService`、`SessionHandle`）与遥测的 `SubagentHooksService` 也走同一契约。
+`Runtime` 的专用服务字段已移除（只剩 kernel 与 writer），后续阶段再做 `HostServices` / `TurnContext`
+的长期宿主分层（见 `docs/SERVICE-CONTRACT-PLAN.md`）。
 
 循环本身也是插件：`drust-agent` 定义 `Agent` trait（run / resume / cancel）与装配声明 `AgentSpec`、
 工厂 `AgentFactory`。生产默认只有 `AgentLoopFactory -> AgentLoop` 一套实现；`RuntimeConfig.agent_factory`
@@ -782,9 +784,10 @@ status/restart` 是进程外管理面，直接使用 `drust-mcp` 的 `McpHost`�
   `ModelInfoService + SessionHandle` 构造遥测，并提供 `SubagentHooksService`（宿主注入的
   `RuntimeConfig.subagent_hooks` 优先；`TeamPlugin` 可选读取，telemetry 行缺失时退回宿主注入值）。
 - **不变量**：不改变 preset 行 id / TOML 结构、session JSONL/header 格式、事件种类和顺序；provider
-  候选注册、`RuntimeConfig` 注入 seam、`Runtime::build/assemble_with`/公共字段/
-  `Runtime::service`/`plugin_contracts` 全部保持。后续批次再做 `HostServices`/`TurnContext` 与
-  `Runtime` 缩短；本批不引入动态加载/HMR。
+  候选注册、`RuntimeConfig` 注入 seam、`Runtime::build/assemble_with`/
+  `Runtime::service`/`require`/`plugin_contracts`/`take_session_writer` 保持。**批次三**把
+  `Runtime` 收缩为薄 facade（只持有 kernel 与 writer，专用字段已移除），headless 已迁到
+  `service`/`require`；`HostServices`/`TurnContext` 的长期宿主分层仍是后续方向；不引入动态加载/HMR。
 
 ## 3. 事件与关联
 
@@ -877,8 +880,9 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
   （`missing` 是服务名）；可选缺失记 `missing_optional` 且插件照常 `apply`。
 - **一插件多服务**：`provides()` 可返回多个 key，`apply` 可多次 `ctx.provide`；不强制一行一服务。
 - **诊断**：`Kernel::plugin_contracts()` / `Runtime::plugin_contracts()` 给出 id + provides/requires/
-  optional_requires 快照（含内部 `HostPlugin`）；`Runtime::service::<T>() -> Option<Arc<T>>` 是宿主
-  按类型取服务的只读入口。`drust-runtime::services` 集中 runtime 服务常量（含 `ModelInfoService` /
+  optional_requires 快照（含内部 `HostPlugin`）；`Runtime` 是只持有 kernel 与 writer 的薄 facade，
+  `Runtime::service::<T>() -> Option<Arc<T>>` / `require::<T>()` 是宿主按类型取服务的入口（没有
+  专用服务字段）。`drust-runtime::services` 集中 runtime 服务常量（含 `ModelInfoService` /
   `SessionHandle` / `SubagentHooksService`）；`ToolHost` 常量在 `drust-presets::host`，由 `HostPlugin`
   提供。
 - **服务所有权**：`runtime-provider` 在工厂/apply 解析并构造 provider，提供 `LlmService` +
