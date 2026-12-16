@@ -7,6 +7,7 @@
 >
 > 与 DSH 的取舍结论（抄了什么、刻意不抄什么、两轮对齐记录）见
 > [`docs/DSH-ALIGNMENT.md`](docs/DSH-ALIGNMENT.md)。
+> 当前产品方向、架构原则与模块改造工作单见 [`docs/ARCHITECTURE-DIRECTION.md`](docs/ARCHITECTURE-DIRECTION.md)；它未列入本文 backlog 不等于已否决，实施顺序以该文档为准。
 
 ## 已清空的批次（留作索引，不再是待办）
 
@@ -23,16 +24,25 @@
 | 服务契约批次二（provider/session 所有权） | provider 解析构造归 `runtime-provider`（`LlmService`+`ModelInfoService`）；session store/open 归 `runtime-session`（`SessionService`+`SessionHandle`、`backend=fs|memory`、`session_store` 注入）；`BuildEnv` 只剩 config+providers；会话打开错误保留原始 `RuntimeError` | `ARCHITECTURE.md` §2.40 / §4.3、`docs/DSH-ALIGNMENT.md` §4.6、`docs/PROVIDER-SESSION-OWNERSHIP.md`、`runtime/tests/session_ownership.rs` |
 | 服务契约批次三 | `Runtime` 收缩为只持有 kernel+writer 的薄 facade；`HostServices`/`Host`/`TurnContext` 长期宿主分层与 `model_info`/`mcp_service` 注入；capability preset 叠加 runtime 行 + `inactive` 三态行；asker/compaction/prune/auto-title 合并为 `runtime-policy` 并迁移旧行 id | `ARCHITECTURE.md` §2.18 / §2.40 / §2.41 / §4.1 / §4.3、`docs/DSH-ALIGNMENT.md` §4.7、`docs/HOST-TURN-OWNERSHIP.md`、`docs/SERVICE-CONTRACT-PLAN.md` §12 |
 | 插件对齐 P1–P14（`PLUGIN-ALIGNMENT-WORKORDER`） | 能力全插件化（20 条 runtime 行 + 工具行 + 全部 schema）、Agent 循环编译期可替换、team/goal/workspace/schedule/ptc/mcp 服务插件化、provider 候选注册、类型化循环内拦截链、eval 经预设工具行、宿主边界与文档收口 | `ARCHITECTURE.md` §2.18 / §2.38 / §2.39 / §4.1 / §5.1、`docs/DSH-ALIGNMENT.md` §4.4 |
+| F 阶段：契约与正确性（F1–F6，2026-12-16） | kernel 契约强制与后置校验、工厂/apply 统一失败语义、Q3 reload/effect 清点、headless `SessionHost` 接入 Host/Turn、Q4 回执/幂等/预算 RFC、文档与门禁；未 push；`apps/desktop` 在途改动未触碰 | `ARCHITECTURE.md` §2.18 / §2.28 / §2.40、`docs/Q3-RELOAD-EFFECT-INVENTORY.md`、`docs/Q4-EFFECT-RECEIPT-BUDGET-RFC.md`、`docs/HOST-TURN-OWNERSHIP.md`；提交 `cde0b86`、`08f7b6a`、`c755d02`、`388cad2`、`8e71e29`（F6 随后） |
 
 ## 还没有做的
 
-目前没有排期中的待办。下面两件是被刻意搁置的形态，真要启动时需要先改设计，不是「补一个实现」：
+目前没有排期中的待办；以下是被刻意搁置的形态与 F 后待维护者确认的决策，真要启动时需要先拍板
+或改设计：
 
 - **云形态的会话存储**：`SessionStore` 是 trait，`FsSessionStore` 与 `MemorySessionStore` 之外要加对象存储，
   前提是租约、跨设备同步与冲突合并的语义先定下来；现在的日志格式、锁与 fork 都假设单机文件。
-- **服务契约后续架构项（非排期）**：session/projection/tools 薄壳下沉的评估，以及桌面/CLI 宿主对
-  `Host` 生命周期的实际接入（现有单轮入口仍每轮 build）；保持 Rust 原生与编译期装配，不引入动态
-  加载/HMR/字符串 DI；方向见 [`docs/SERVICE-CONTRACT-PLAN.md`](docs/SERVICE-CONTRACT-PLAN.md)。
+- **服务契约后续架构项（非排期）**：session/projection/tools 薄壳下沉的评估，以及桌面宿主对
+  `SessionHost`/`Host` 生命周期的接入（headless 已接入，桌面在途改动暂不触碰）；保持 Rust 原生与
+  编译期装配，不引入动态加载/HMR/字符串 DI；方向见
+  [`docs/SERVICE-CONTRACT-PLAN.md`](docs/SERVICE-CONTRACT-PLAN.md)。
+- **Q3：公共 `Kernel::reload` / `Ctx::effect` 去留（待定）**：清点已完成，生产调用 0、仅 kernel 单测；
+  默认删除公共承诺、保留内部/测试 `Scope` 清理；F 未自行删除公共 API，见
+  [`docs/Q3-RELOAD-EFFECT-INVENTORY.md`](docs/Q3-RELOAD-EFFECT-INVENTORY.md)。
+- **Q4：回执/幂等/预算事件 schema（待定）**：RFC 已交付（建议新增 `tool.receipt`/
+  `budget.exhausted`，旧 reader 跳过未知类型，避免改旧载荷或升 schema），幂等 v2 与恢复矩阵见
+  [`docs/Q4-EFFECT-RECEIPT-BUDGET-RFC.md`](docs/Q4-EFFECT-RECEIPT-BUDGET-RFC.md)；未扩 `EventKind`。
 - **桌面 UI 的组件级测试**：纯函数（投影解析、markdown、切轮）已由 vitest 覆盖；组件层仍只有 CDP
   端到端。要做需要引入 DOM 测试环境，收益要单独评估，不默认引入。
 
