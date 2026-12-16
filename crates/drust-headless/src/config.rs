@@ -293,6 +293,7 @@ impl HeadlessConfig {
             provider_spec: Some(provider),
             provider_registry: None,
             session_id: session.map(str::to_string),
+            session_store: None,
             output: self.mode,
             observer: None,
             price_input: self.price_input,

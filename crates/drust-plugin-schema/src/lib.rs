@@ -34,7 +34,7 @@ const RUNTIME_ROWS: &[RowSchema] = &[
     ("runtime-goal", goal_schema),
     ("runtime-workspace", workspace_schema),
     ("runtime-prompt", prompt_schema),
-    ("runtime-session", empty_schema),
+    ("runtime-session", session_schema),
     ("runtime-telemetry", telemetry_schema),
     ("runtime-projection", empty_schema),
     ("runtime-mcp", mcp_schema),
@@ -142,6 +142,15 @@ fn goal_schema() -> Value {
 
 fn schedule_schema() -> Value {
     object(json!({}))
+}
+
+fn session_schema() -> Value {
+    object(json!({
+        "backend": string_enum(
+            &["fs", "memory"],
+            "会话存储后端；缺省 fs（文件 jsonl）。memory 仅当前 runtime 进程内有效，跨轮共享请注入 RuntimeConfig.session_store。"
+        )
+    }))
 }
 
 fn interceptors_schema() -> Value {

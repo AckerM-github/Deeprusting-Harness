@@ -70,19 +70,21 @@ pub use mcp::{McpPlugin, McpRuntime, McpService};
 pub use plugin::{
     AgentPlugin, AgentService, ApprovalPlugin, ApprovalService, AskerPlugin, AskerService,
     AutoTitlePlugin, AutoTitleService, CompactionPlugin, CompactionService, LlmService,
-    ProjectionPlugin, PromptPlugin, PromptService, ProviderPlugin, PrunePlugin, PruneService,
-    PtcPlugin, PtcService, SandboxPlugin, SandboxService, SchedulePlugin, SessionPlugin,
-    TeamPlugin, TelemetryPlugin, ToolsPlugin, ToolsService, WorkspacePlugin, AGENT_PLUGIN_ID,
-    APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID, AUTO_TITLE_PLUGIN_ID, COMPACTION_PLUGIN_ID, MCP_PLUGIN_ID,
-    PROJECTION_PLUGIN_ID, PROMPT_PLUGIN_ID, PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, PTC_PLUGIN_ID,
-    SANDBOX_PLUGIN_ID, SCHEDULE_PLUGIN_ID, SESSION_PLUGIN_ID, TEAM_PLUGIN_ID, TELEMETRY_PLUGIN_ID,
-    TOOLS_PLUGIN_ID, WORKSPACE_PLUGIN_ID,
+    ModelInfoService, ProjectionPlugin, PromptPlugin, PromptService, ProviderPlugin, PrunePlugin,
+    PruneService, PtcPlugin, PtcService, SandboxPlugin, SandboxService, SchedulePlugin,
+    SessionPlugin, TeamPlugin, TelemetryPlugin, ToolsPlugin, ToolsService, WorkspacePlugin,
+    AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID, AUTO_TITLE_PLUGIN_ID,
+    COMPACTION_PLUGIN_ID, MCP_PLUGIN_ID, PROJECTION_PLUGIN_ID, PROMPT_PLUGIN_ID,
+    PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, PTC_PLUGIN_ID, SANDBOX_PLUGIN_ID, SCHEDULE_PLUGIN_ID,
+    SESSION_PLUGIN_ID, TEAM_PLUGIN_ID, TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID, WORKSPACE_PLUGIN_ID,
 };
 pub use projection::ProjectionService;
 pub use prompt::DEFAULT_PERSONA;
 pub use runtime::{assemble, Runtime};
-pub use session::{FsSessionStore, MemorySessionStore, SessionService, SessionStore};
-pub use telemetry::{TelemetryHooks, TelemetryService};
+pub use session::{
+    FsSessionStore, MemorySessionStore, SessionBackend, SessionHandle, SessionService, SessionStore,
+};
+pub use telemetry::{SubagentHooksService, TelemetryHooks, TelemetryService};
 pub use workspace::{WorkspaceService, WorkspaceWatch};
 
 // 依赖 crate 的统一出口：headless 等下游只依赖本 crate，就能拿到这些类型。

@@ -31,12 +31,15 @@ use crate::projection::ProjectionService;
 use crate::prompt;
 use crate::services::{
     AGENT_SERVICE, APPROVAL_SERVICE, ASKER_SERVICE, AUTO_TITLE_SERVICE, COMPACTION_SERVICE,
-    INTERCEPTOR_SERVICE, LLM_SERVICE, MCP_SERVICE, PROJECTION_SERVICE, PROMPT_SERVICE,
-    PRUNE_SERVICE, PTC_SERVICE, SANDBOX_SERVICE, SCHEDULE_SERVICE, SESSION_SERVICE, TEAM_SERVICE,
+    INTERCEPTOR_SERVICE, LLM_SERVICE, MCP_SERVICE, MODEL_INFO_SERVICE, PROJECTION_SERVICE,
+    PROMPT_SERVICE, PRUNE_SERVICE, PTC_SERVICE, SANDBOX_SERVICE, SCHEDULE_SERVICE,
+    SESSION_HANDLE_SERVICE, SESSION_SERVICE, SUBAGENT_HOOKS_SERVICE, TEAM_SERVICE,
     TELEMETRY_SERVICE, TOOLS_SERVICE, WORKSPACE_SERVICE,
 };
-use crate::session::SessionService;
-use crate::telemetry::TelemetryService;
+use crate::session::{
+    FsSessionStore, MemorySessionStore, SessionBackend, SessionHandle, SessionService, SessionStore,
+};
+use crate::telemetry::{self, SubagentHooksService, TelemetryService};
 use crate::workspace::WorkspaceService;
 
 /// provider 插件的 id。
@@ -90,6 +93,29 @@ pub struct LlmService(
     /// 已构造好的 provider。
     pub Arc<dyn LlmProvider>,
 );
+
+/// 类型化服务：当前 provider 的模型元信息（不含 api_key / base_url）。
+///
+/// 由 `runtime-provider` 与 [`LlmService`] 一起提供；会话 header、
+/// `model.selected`、agent/team/telemetry 都从这里取有效 provider 标签与模型名，
+/// 不再依赖宿主在装配前改写 `RuntimeConfig.model`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelInfoService {
+    /// 用于诊断与 `model.selected` 的 provider 标签（候选 kind 或注入实例名）。
+    pub provider_label: String,
+    /// 生效的模型名。
+    pub model: String,
+}
+
+impl ModelInfoService {
+    /// 构造模型元信息。
+    pub fn new(provider_label: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            provider_label: provider_label.into(),
+            model: model.into(),
+        }
+    }
+}
 
 /// 类型化服务：装配好的 agent 循环。
 ///
@@ -194,15 +220,17 @@ pub struct PromptService {
 /// 放进服务表，并把该 kind 的配置 schema 挂到插件上供宿主查看。
 pub struct ProviderPlugin {
     provider: Arc<dyn LlmProvider>,
+    model_info: ModelInfoService,
     /// 选中 provider 的 runtime-provider 行配置 schema；未从候选工厂构建时为 None。
     schema: Option<Value>,
 }
 
 impl ProviderPlugin {
     /// 用已构造好的 provider 创建插件。
-    pub fn new(provider: Arc<dyn LlmProvider>) -> Self {
+    pub fn new(provider: Arc<dyn LlmProvider>, model_info: ModelInfoService) -> Self {
         Self {
             provider,
+            model_info,
             schema: None,
         }
     }
@@ -229,7 +257,11 @@ impl ProviderPlugin {
         let schema = registry
             .describe(&spec.kind)
             .map(|metadata| metadata.config_schema);
-        Ok(Self::new(provider).with_schema(schema))
+        Ok(Self::new(
+            provider,
+            ModelInfoService::new(spec.kind.clone(), spec.model.clone()),
+        )
+        .with_schema(schema))
     }
 }
 
@@ -239,7 +271,7 @@ impl Plugin for ProviderPlugin {
     }
 
     fn provides(&self) -> &'static [ServiceKey] {
-        &[LLM_SERVICE]
+        &[LLM_SERVICE, MODEL_INFO_SERVICE]
     }
 
     fn schema(&self) -> Option<Value> {
@@ -252,6 +284,7 @@ impl Plugin for ProviderPlugin {
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
         ctx.provide(LlmService(self.provider.clone()));
+        ctx.provide(self.model_info.clone());
         Ok(())
     }
 }
@@ -295,40 +328,16 @@ impl Plugin for ToolsPlugin {
 /// 除非宿主通过 [RuntimeConfig::team_service] 注入同一会话的既有服务。
 pub struct TeamPlugin {
     config: RuntimeConfig,
-    provider: Arc<dyn LlmProvider>,
     hooks: Option<drust_team::HooksFactory>,
-    /// 启用委派时预先解析好的父会话位置；`None` 表示不启用。
-    parent: Option<ParentInfo>,
 }
 
 impl TeamPlugin {
-    /// 校验父会话 id 并准备委派参数；`subagents = false` 时无需会话 id。
-    pub fn build(
-        config: &RuntimeConfig,
-        provider: &Arc<dyn LlmProvider>,
-        hooks: Option<drust_team::HooksFactory>,
-    ) -> Result<Self, RuntimeError> {
-        let parent = if config.subagents {
-            let session_id = config
-                .session_id
-                .as_deref()
-                .ok_or(RuntimeError::MissingSessionId)?;
-            let parsed = SessionId::parse(session_id)
-                .map_err(|error| RuntimeError::InvalidSessionId(error.to_string()))?;
-            Some(ParentInfo {
-                session_id: parsed,
-                depth: 0,
-                cwd: config.cwd.clone(),
-            })
-        } else {
-            None
-        };
-        Ok(Self {
+    /// 准备团队插件；provider、模型信息与会话句柄都在 `apply` 时从服务表读取。
+    pub fn build(config: &RuntimeConfig, hooks: Option<drust_team::HooksFactory>) -> Self {
+        Self {
             config: config.clone(),
-            provider: provider.clone(),
             hooks,
-            parent,
-        })
+        }
     }
 }
 
@@ -348,6 +357,8 @@ impl Plugin for TeamPlugin {
     fn requires(&self) -> &'static [ServiceKey] {
         &[
             LLM_SERVICE,
+            MODEL_INFO_SERVICE,
+            SESSION_HANDLE_SERVICE,
             TOOLS_SERVICE,
             APPROVAL_SERVICE,
             SANDBOX_SERVICE,
@@ -357,13 +368,23 @@ impl Plugin for TeamPlugin {
     fn optional_requires(&self) -> &'static [ServiceKey] {
         // MCP 工具必须先进入共享工具宿主，子代理 host 才能取到完整工具快照；
         // 删掉 runtime-mcp 行时只是少一组工具，不阻塞团队能力。
-        &[MCP_SERVICE, INTERCEPTOR_SERVICE]
+        &[MCP_SERVICE, INTERCEPTOR_SERVICE, SUBAGENT_HOOKS_SERVICE]
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
-        let Some(parent) = self.parent.clone() else {
+        if !self.config.subagents {
             return Ok(());
+        }
+        let session_handle = ctx.require::<SessionHandle>()?;
+        let session_id = SessionId::parse(session_handle.session_id())
+            .map_err(|error| apply_error(TEAM_PLUGIN_ID, error))?;
+        let parent = ParentInfo {
+            session_id,
+            depth: 0,
+            cwd: self.config.cwd.clone(),
         };
+        let provider = ctx.require::<LlmService>()?.0.clone();
+        let model_info = ctx.require::<ModelInfoService>()?;
         let host = ctx.require::<ToolHost>()?;
         let tools_service = ctx.require::<ToolsService>()?;
         let approval = ctx.require::<ApprovalService>()?.policy.clone();
@@ -373,8 +394,8 @@ impl Plugin for TeamPlugin {
             None => {
                 // 子代理 host 在团队工具注册之前取快照，所以子 agent 不能再派生子代理。
                 let mut host = SubagentHost::new(
-                    self.provider.clone(),
-                    self.config.model.clone(),
+                    provider,
+                    model_info.model.clone(),
                     tools_service.registry(),
                     self.config.sessions_dir(),
                 )
@@ -386,9 +407,13 @@ impl Plugin for TeamPlugin {
                 if let Some(sandbox) = sandbox {
                     host = host.with_sandbox(sandbox);
                 }
-                if let Some(factory) = &self.hooks {
+                let hooks = ctx
+                    .get::<SubagentHooksService>()
+                    .map(|service| service.hooks())
+                    .or_else(|| self.hooks.clone());
+                if let Some(factory) = hooks {
                     // 每个子会话单独建 hooks：它自带 session_id 与单轮状态，不能共用。
-                    host = host.with_hooks_factory(factory.clone());
+                    host = host.with_hooks_factory(factory);
                 }
                 if let Some(bus) = self.config.event_bus.clone() {
                     // 子 agent 默认继承父总线：策略 hook 不该靠委派绕过。
@@ -796,7 +821,6 @@ impl Plugin for PromptPlugin {
 /// apply 阶段经 kernel 服务表注入，所以依赖顺序由 `requires` / `optional_requires`
 /// 保证。
 pub struct AgentPlugin {
-    model: String,
     limits: BudgetLimits,
     plan_mode: bool,
     factory: Arc<dyn AgentFactory>,
@@ -809,7 +833,6 @@ impl AgentPlugin {
     /// 从运行时配置准备装配参数；真正的服务注入发生在 [Plugin::apply]。
     pub fn build(config: &RuntimeConfig) -> Self {
         Self {
-            model: config.model.clone(),
             limits: config.limits,
             plan_mode: config.plan_mode,
             factory: config.agent_factory(),
@@ -822,6 +845,7 @@ impl AgentPlugin {
     /// 用注入的服务构造循环；缺必需服务时返回 kernel 的 MissingService。
     fn assemble(&self, ctx: &Ctx) -> drust_kernel::Result<Arc<dyn Agent>> {
         let provider = ctx.require::<LlmService>()?.0.clone();
+        let model_info = ctx.require::<ModelInfoService>()?;
         let tools = ctx.require::<ToolsService>()?.registry();
         let prompt = (*ctx.require::<PromptService>()?).clone();
         let approval = ctx.require::<ApprovalService>()?.policy.clone();
@@ -855,7 +879,7 @@ impl AgentPlugin {
             }
             _ => (tools, None),
         };
-        let mut spec = AgentSpec::new(provider, self.model.clone(), tools);
+        let mut spec = AgentSpec::new(provider, model_info.model.clone(), tools);
         spec.system = prompt.system;
         spec.limits = self.limits;
         spec.turn_context = prompt.turn_context;
@@ -894,6 +918,7 @@ impl Plugin for AgentPlugin {
     fn requires(&self) -> &'static [ServiceKey] {
         &[
             LLM_SERVICE,
+            MODEL_INFO_SERVICE,
             TOOLS_SERVICE,
             PROMPT_SERVICE,
             APPROVAL_SERVICE,
@@ -922,15 +947,19 @@ impl Plugin for AgentPlugin {
     }
 }
 
-/// 会话插件：把会话存储放进服务表。
+/// 会话插件：拥有会话存储、打开会话并提供 writer 句柄。
 pub struct SessionPlugin {
-    service: SessionService,
+    config: RuntimeConfig,
+    backend: SessionBackend,
 }
 
 impl SessionPlugin {
-    /// 用已构造好的会话服务创建插件。
-    pub fn new(service: SessionService) -> Self {
-        Self { service }
+    /// 用运行时配置与默认存储后端创建会话插件；实际打开发生在 `apply`。
+    pub fn new(config: &RuntimeConfig, backend: SessionBackend) -> Self {
+        Self {
+            config: config.clone(),
+            backend,
+        }
     }
 }
 
@@ -944,24 +973,62 @@ impl Plugin for SessionPlugin {
     }
 
     fn provides(&self) -> &'static [ServiceKey] {
-        &[SESSION_SERVICE]
+        &[SESSION_SERVICE, SESSION_HANDLE_SERVICE]
+    }
+
+    fn requires(&self) -> &'static [ServiceKey] {
+        &[MODEL_INFO_SERVICE]
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
-        ctx.provide(self.service.clone());
+        let model_info = ctx.require::<ModelInfoService>()?;
+        let store: Arc<dyn SessionStore> = match self.config.session_store.clone() {
+            Some(store) => store,
+            None => match self.backend {
+                SessionBackend::Fs => Arc::new(FsSessionStore::from_config(
+                    &self.config,
+                    &model_info.provider_label,
+                    &model_info.model,
+                )),
+                SessionBackend::Memory => Arc::new(MemorySessionStore::from_config(
+                    &self.config,
+                    &model_info.provider_label,
+                    &model_info.model,
+                )),
+            },
+        };
+        let service = SessionService::new(store);
+        let writer = service
+            .open(&self.config.data_dir, self.config.session_id.as_deref())
+            .map_err(session_apply_error)?;
+        ctx.provide(service);
+        ctx.provide(SessionHandle::new(writer));
         Ok(())
+    }
+}
+
+/// 会话打开失败通过 kernel 的 Apply 携带原始 RuntimeError；runtime 装配层会把它
+/// 还原为原来的 RuntimeError（UnknownSession/InvalidSessionId/Session 等）。
+fn session_apply_error(error: RuntimeError) -> drust_kernel::KernelError {
+    drust_kernel::KernelError::Apply {
+        id: SESSION_PLUGIN_ID.to_string(),
+        source: Box::new(error),
     }
 }
 
 /// 遥测插件：把统一的 RunHooks 放进服务表。
 pub struct TelemetryPlugin {
-    service: TelemetryService,
+    config: RuntimeConfig,
+    mode: crate::config::OutputMode,
 }
 
 impl TelemetryPlugin {
-    /// 用已构造好的遥测服务创建插件。
-    pub fn new(service: TelemetryService) -> Self {
-        Self { service }
+    /// 用运行时配置与生效输出模式创建遥测插件；hooks 在 `apply` 时按服务构造。
+    pub fn build(config: &RuntimeConfig, mode: crate::config::OutputMode) -> Self {
+        Self {
+            config: config.clone(),
+            mode,
+        }
     }
 }
 
@@ -975,11 +1042,23 @@ impl Plugin for TelemetryPlugin {
     }
 
     fn provides(&self) -> &'static [ServiceKey] {
-        &[TELEMETRY_SERVICE]
+        &[TELEMETRY_SERVICE, SUBAGENT_HOOKS_SERVICE]
+    }
+
+    fn requires(&self) -> &'static [ServiceKey] {
+        &[MODEL_INFO_SERVICE, SESSION_HANDLE_SERVICE]
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
-        ctx.provide(self.service.clone());
+        let model_info = ctx.require::<ModelInfoService>()?;
+        let session = ctx.require::<SessionHandle>()?;
+        let service =
+            telemetry::build_service(&self.config, self.mode, &model_info, session.session_id());
+        let hooks = self.config.subagent_hooks.clone().unwrap_or_else(|| {
+            telemetry::subagent_hooks(&self.config, &model_info, session.session_id())
+        });
+        ctx.provide(service);
+        ctx.provide(SubagentHooksService::new(hooks));
         Ok(())
     }
 }

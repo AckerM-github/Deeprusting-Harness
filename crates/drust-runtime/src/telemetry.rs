@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::config::{OutputMode, RuntimeConfig};
+use crate::hooks::{FanoutHooks, OutputHooks};
+use crate::plugin::ModelInfoService;
 use drust_agent::{ContextPlan, RunHooks};
 use drust_core::{now_ms, CallId, RunId, SessionId};
 use drust_llm::ModelReply;
@@ -19,11 +22,32 @@ use drust_telemetry::PriceTable;
 use drust_telemetry::{append_usage, hash_text, TraceEvent, TraceWriter, UsageRecord};
 use drust_tools::ToolOutcome;
 use serde::Deserialize;
-use serde_json::Value;
 
-use crate::config::{OutputMode, RuntimeConfig, RuntimeError};
-use crate::factory::{row_config, BuildEnv};
-use crate::hooks::{FanoutHooks, OutputHooks};
+/// 类型化服务：子会话 hooks 工厂。
+///
+/// 由 `runtime-telemetry` 在 apply 时提供（宿主注入的 `RuntimeConfig.subagent_hooks`
+/// 优先）；`runtime-team` 通过可选依赖读取它，缺失时退回宿主注入值。
+#[derive(Clone)]
+pub struct SubagentHooksService(drust_team::HooksFactory);
+
+impl SubagentHooksService {
+    /// 用子会话 hooks 工厂构造服务。
+    pub fn new(hooks: drust_team::HooksFactory) -> Self {
+        Self(hooks)
+    }
+
+    /// 克隆一份 hooks 工厂。
+    pub fn hooks(&self) -> drust_team::HooksFactory {
+        self.0.clone()
+    }
+}
+
+impl std::fmt::Debug for SubagentHooksService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubagentHooksService")
+            .finish_non_exhaustive()
+    }
+}
 
 /// 类型化服务：统一了遥测与调用方 observer 的 fanout。
 #[derive(Clone)]
@@ -316,51 +340,43 @@ fn status_name(status: RunStatus) -> &'static str {
 pub(crate) struct TelemetryRowConfig {
     /// 覆盖 [`RuntimeConfig::output`] 的输出模式。
     #[serde(default)]
-    output: Option<OutputMode>,
+    pub(crate) output: Option<OutputMode>,
 }
 
-/// 按 telemetry 行构造统一 hooks：内置遥测在前，调用方 observer 在后。
+/// 按配置、生效模型信息与会话句柄构造统一 hooks：内置遥测在前，调用方 observer 在后。
 pub(crate) fn build_service(
-    env: &BuildEnv,
-    config: &Value,
-) -> Result<TelemetryService, RuntimeError> {
+    config: &RuntimeConfig,
+    mode: OutputMode,
+    model_info: &ModelInfoService,
+    session_id: &str,
+) -> TelemetryService {
     // 内置遥测排在前、调用方 observer 排在后，保证 UI 在终端输出之后收到事件。
-    let row: TelemetryRowConfig = row_config("runtime-telemetry", config)?;
-    let mode = row.output.unwrap_or(env.config.output);
-    let price = price_table(&env.config, &env.config.model);
-    // provider 标签与 model.selected 同源：从候选构建时记注册表 kind，注入实例
-    // 才退回 provider 自己上报的名字。
-    let provider = env
-        .config
-        .provider_spec
-        .as_ref()
-        .map(|spec| spec.kind.clone())
-        .unwrap_or_else(|| env.provider.name().to_string());
+    let price = price_table(config, &model_info.model);
     let telemetry = TelemetryHooks::new(
         OutputHooks::new(mode),
-        &env.config.data_dir,
-        env.session_id.clone(),
-        provider,
-        env.config.model.clone(),
+        &config.data_dir,
+        session_id.to_string(),
+        model_info.provider_label.clone(),
+        model_info.model.clone(),
     )
     .with_price(price);
     let mut sinks: Vec<Arc<dyn RunHooks>> = vec![Arc::new(telemetry)];
-    if let Some(observer) = env.config.observer.clone() {
+    if let Some(observer) = config.observer.clone() {
         sinks.push(observer);
     }
-    Ok(TelemetryService(Arc::new(FanoutHooks::new(sinks))))
+    TelemetryService(Arc::new(FanoutHooks::new(sinks)))
 }
 
 /// 子会话的 hooks 工厂：与父会话同一份账本，按父会话归因。
 pub(crate) fn subagent_hooks(
     config: &RuntimeConfig,
-    provider_name: &str,
+    model_info: &ModelInfoService,
     parent: &str,
 ) -> drust_team::HooksFactory {
     let data_dir = config.data_dir.clone();
     let mode = config.output;
-    let provider = provider_name.to_string();
-    let model = config.model.clone();
+    let provider = model_info.provider_label.clone();
+    let model = model_info.model.clone();
     let parent = parent.to_string();
     let price = price_table(config, &model);
     Arc::new(move |child: &SessionId| {

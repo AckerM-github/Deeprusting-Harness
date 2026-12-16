@@ -25,6 +25,7 @@ use crate::config::{ApprovalMode, RuntimeConfig, RuntimeError, SandboxBackend};
 use crate::goal::{GoalPlugin, GoalRowConfig, GOAL_PLUGIN_ID};
 use crate::interceptor::{InterceptorPlugin, InterceptorService, INTERCEPTOR_PLUGIN_ID};
 use crate::mcp::McpPlugin;
+use crate::plugin::ModelInfoService;
 use crate::plugin::{
     AgentPlugin, ApprovalPlugin, ApprovalService, AskerPlugin, AskerService, AutoTitlePlugin,
     AutoTitleService, CompactionPlugin, CompactionService, ProjectionPlugin, PromptPlugin,
@@ -36,37 +37,26 @@ use crate::plugin::{
     SESSION_PLUGIN_ID, TEAM_PLUGIN_ID, TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID, WORKSPACE_PLUGIN_ID,
 };
 use crate::projection::ProjectionService;
-use crate::session::SessionService;
+use crate::session::SessionBackend;
 use crate::telemetry;
 use crate::workspace::WorkspaceService;
 
 /// 构建一个 runtime 插件所需的输入。
 ///
-/// 装配层先把 provider 与 session 准备好，再按行序构建插件，所以所有工厂看到
-/// 的是同一份已确定 session_id 的配置。
+/// 装配层只提供配置与 provider 候选表；provider 与 session 的构造、会话打开
+/// 都在插件 `apply` 中完成（`runtime-provider` / `runtime-session`）。
 pub struct BuildEnv {
-    /// 生效中的运行时配置；session_id 已填入本次会话。
+    /// 运行时配置（原始配置，不预填会话 id 或解析后的模型）。
     pub config: RuntimeConfig,
     /// 可用的 provider 注册表。
     pub providers: ProviderRegistry,
-    /// 已构造好的当前 provider。
-    pub provider: Arc<dyn LlmProvider>,
-    /// 会话服务：新建或打开会话的唯一通道。
-    pub session: SessionService,
-    /// 当前会话 id。
-    pub session_id: String,
-    /// 子代理 hooks 工厂；装配层已决定是否启用遥测。
-    pub subagent_hooks: Option<drust_team::HooksFactory>,
 }
 
 impl fmt::Debug for BuildEnv {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BuildEnv")
             .field("config", &self.config)
-            .field("provider", &self.provider.name())
-            .field("session", &self.session)
-            .field("session_id", &self.session_id)
-            .field("subagent_hooks", &self.subagent_hooks.is_some())
+            .field("providers", &self.providers.kinds())
             .finish()
     }
 }
@@ -262,10 +252,12 @@ struct AgentRowConfig {}
 #[serde(default, deny_unknown_fields)]
 struct ScheduleRowConfig {}
 
-/// session 行目前没有行配置：会话存储来自 [RuntimeConfig] 与数据目录。
+/// session 行的可选配置：默认存储后端；注入的 `RuntimeConfig.session_store` 优先。
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct SessionRowConfig {}
+struct SessionRowConfig {
+    backend: Option<SessionBackend>,
+}
 
 /// projection 行目前没有行配置：投影注册表固定内置。
 #[derive(Debug, Default, Deserialize)]
@@ -378,18 +370,17 @@ fn trimmed(value: Option<&str>) -> Option<String> {
 
 /// provider 行解析结果：生效的 spec 与已构建好的 provider 实例。
 ///
-/// 单独起名是为了让装配层签名可读，也避免 clippy::type_complexity。
+/// 单独起名是为了让工厂签名可读，也避免 clippy::type_complexity。
 pub type RowProvider = (ProviderSpec, Arc<dyn LlmProvider>);
 
 /// 按 provider 行的原始配置解析出实际要使用的 provider 实例。
 ///
-/// 装配层要在创建 SessionService 之前调用它：会话 header 记录的 provider 名与
-/// 模型都来自这里解析出的 spec，否则“只改 `presets/standard.toml` 就换模型”
-/// 只会换掉 LlmService，会话与子代理仍用旧模型。
+/// 由 `ProviderFactory` 调用：`ProviderPlugin` 同时提供 `LlmService` 与
+/// `ModelInfoService`，会话 header、`model.selected`、子代理与遥测都从
+/// `ModelInfoService` 取生效的 provider 标签与模型名。
 ///
-/// 返回 Ok(None) 表示行不存在/为空（沿用装配层已解析的 provider）或注入实例
-/// 优先；两种情况下调用方回退到 [RuntimeConfig::provider] /
-/// [RuntimeConfig::provider_spec]。
+/// 返回 Ok(None) 表示行不存在/为空或注入实例优先；两种情况下调用方回退到
+/// [RuntimeConfig::provider] / [RuntimeConfig::provider_spec]。
 ///
 /// # Errors
 ///
@@ -416,22 +407,46 @@ impl RuntimeFactory for ProviderFactory {
         PROVIDER_PLUGIN_ID
     }
 
-    async fn build(
-        &self,
-        env: &BuildEnv,
-        _config: &Value,
-    ) -> Result<Box<dyn Plugin>, RuntimeError> {
-        // provider 行（kind/model/base_url/api_key）已在装配层经候选注册表解析并
-        // 构建好；这里只安装服务。schema 取自命中候选工厂的元数据，新增 provider
-        // 不需要改这里。
-        let schema = env
-            .config
-            .provider_spec
-            .as_ref()
-            .and_then(|spec| env.providers.describe(&spec.kind))
-            .map(|metadata| metadata.config_schema);
+    async fn build(&self, env: &BuildEnv, config: &Value) -> Result<Box<dyn Plugin>, RuntimeError> {
+        // provider 所有权在这里：优先级保持为注入实例 > 行配置 > provider_spec。
+        // 注入实例存在时忽略行配置（provider_from_row 会 warn）。
+        let (provider, model_info, schema) = if let Some((spec, provider)) =
+            provider_from_row(&env.config, &env.providers, config)?
+        {
+            let schema = env
+                .providers
+                .describe(&spec.kind)
+                .map(|metadata| metadata.config_schema);
+            (
+                provider,
+                ModelInfoService::new(spec.kind.clone(), spec.model.clone()),
+                schema,
+            )
+        } else if let Some(provider) = env.config.provider.clone() {
+            (
+                provider.clone(),
+                ModelInfoService::new(provider.name().to_string(), env.config.model.clone()),
+                None,
+            )
+        } else {
+            let spec = env
+                .config
+                .provider_spec
+                .clone()
+                .ok_or(RuntimeError::MissingProvider)?;
+            let provider = env.providers.build(&spec).map_err(RuntimeError::Provider)?;
+            let schema = env
+                .providers
+                .describe(&spec.kind)
+                .map(|metadata| metadata.config_schema);
+            (
+                provider,
+                ModelInfoService::new(spec.kind.clone(), spec.model.clone()),
+                schema,
+            )
+        };
         Ok(Box::new(
-            ProviderPlugin::new(env.provider.clone()).with_schema(schema),
+            ProviderPlugin::new(provider, model_info).with_schema(schema),
         ))
     }
 }
@@ -473,9 +488,8 @@ impl RuntimeFactory for TeamFactory {
         }
         Ok(Box::new(TeamPlugin::build(
             &config,
-            &env.provider,
-            env.subagent_hooks.clone(),
-        )?))
+            config.subagent_hooks.clone(),
+        )))
     }
 }
 
@@ -628,8 +642,11 @@ impl RuntimeFactory for SessionFactory {
     }
 
     async fn build(&self, env: &BuildEnv, config: &Value) -> Result<Box<dyn Plugin>, RuntimeError> {
-        let _: SessionRowConfig = row_config(SESSION_PLUGIN_ID, config)?;
-        Ok(Box::new(SessionPlugin::new(env.session.clone())))
+        let row: SessionRowConfig = row_config(SESSION_PLUGIN_ID, config)?;
+        Ok(Box::new(SessionPlugin::new(
+            &env.config,
+            row.backend.unwrap_or_default(),
+        )))
     }
 }
 
@@ -659,9 +676,11 @@ impl RuntimeFactory for TelemetryFactory {
     }
 
     async fn build(&self, env: &BuildEnv, config: &Value) -> Result<Box<dyn Plugin>, RuntimeError> {
-        Ok(Box::new(TelemetryPlugin::new(telemetry::build_service(
-            env, config,
-        )?)))
+        let row: telemetry::TelemetryRowConfig = row_config(TELEMETRY_PLUGIN_ID, config)?;
+        Ok(Box::new(TelemetryPlugin::build(
+            &env.config,
+            row.output.unwrap_or(env.config.output),
+        )))
     }
 }
 
@@ -1181,7 +1200,10 @@ mod tests {
             AUTO_TITLE_PLUGIN_ID,
             serde_json::json!({}),
         );
-        assert_row_schema_matches::<SessionRowConfig>(SESSION_PLUGIN_ID, serde_json::json!({}));
+        assert_row_schema_matches::<SessionRowConfig>(
+            SESSION_PLUGIN_ID,
+            serde_json::json!({ "backend": "memory" }),
+        );
         assert_row_schema_matches::<ProjectionRowConfig>(
             PROJECTION_PLUGIN_ID,
             serde_json::json!({}),

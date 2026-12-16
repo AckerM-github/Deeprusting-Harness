@@ -10,10 +10,10 @@ use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest};
 use drust_runtime::services::LLM_SERVICE;
 use drust_runtime::{
     assemble, AgentPlugin, AgentService, ApprovalMode, ApprovalPlugin, ApprovalService, LlmService,
-    PromptPlugin, PromptService, ProviderPlugin, PrunePlugin, PruneService, RuntimeConfig,
-    RuntimeError, SandboxPlugin, SandboxService, ToolsPlugin, ToolsService, AGENT_PLUGIN_ID,
-    APPROVAL_PLUGIN_ID, APPROVAL_TIMEOUT, PROMPT_PLUGIN_ID, PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID,
-    SANDBOX_PLUGIN_ID, TOOLS_PLUGIN_ID,
+    ModelInfoService, PromptPlugin, PromptService, ProviderPlugin, PrunePlugin, PruneService,
+    RuntimeConfig, RuntimeError, SandboxPlugin, SandboxService, ToolsPlugin, ToolsService,
+    AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, APPROVAL_TIMEOUT, PROMPT_PLUGIN_ID, PROVIDER_PLUGIN_ID,
+    PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID, TOOLS_PLUGIN_ID,
 };
 use drust_sandbox::SandboxMode;
 use drust_session::EventKind;
@@ -200,7 +200,10 @@ async fn the_kernel_applies_plugins_in_dependency_order() {
         .mount(Mounted::bare(sandbox))
         .mount(Mounted::bare(approval))
         .mount(Mounted::bare(tools))
-        .mount(Mounted::bare(ProviderPlugin::new(provider)))
+        .mount(Mounted::bare(ProviderPlugin::new(
+            provider,
+            ModelInfoService::new("fake", config.model.clone()),
+        )))
         .build()
         .unwrap();
 
@@ -239,7 +242,10 @@ async fn dispose_clears_every_runtime_service() {
 
     let mut kernel = Kernel::builder()
         .mount(Mounted::bare(drust_presets::HostPlugin))
-        .mount(Mounted::bare(ProviderPlugin::new(provider)))
+        .mount(Mounted::bare(ProviderPlugin::new(
+            provider,
+            ModelInfoService::new("fake", config.model.clone()),
+        )))
         .mount(Mounted::bare(tools))
         .mount(Mounted::bare(approval))
         .mount(Mounted::bare(sandbox))

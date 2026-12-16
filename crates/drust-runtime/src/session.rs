@@ -16,8 +16,70 @@ use drust_session::{
     create_in_memory, fold, open_in_memory, read_memory, read_session, Event, EventIds, EventKind,
     LoadedSession, ModelSelectedData, Origin, SessionHeader, SessionView, SessionWriter,
 };
+use serde::Deserialize;
 
 use crate::config::{RuntimeConfig, RuntimeError};
+
+/// 会话存储后端；`runtime-session` 行用它选择默认 store 实现。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionBackend {
+    /// 落盘到 `data_dir/sessions`（或 `sessions_dir`）的 jsonl 文件。
+    #[default]
+    Fs,
+    /// 进程内存储；只在当前 runtime 实例内有效，跨轮共享需由宿主注入同一 store。
+    Memory,
+}
+
+/// 当前会话的句柄：会话 id 与一次性取走的 writer 槽。
+///
+/// 由 `runtime-session` 插件在 apply 里构造；`Runtime::take_session_writer`
+/// 通过它取走唯一 writer。关键不变量：writer 只能被取走一次，clone 句柄不会
+/// 复制 writer。
+#[derive(Clone)]
+pub struct SessionHandle {
+    session_id: String,
+    writer: Arc<Mutex<Option<SessionWriter>>>,
+}
+
+impl SessionHandle {
+    pub(crate) fn new(writer: SessionWriter) -> Self {
+        let session_id = writer.session_id().to_string();
+        Self {
+            session_id,
+            writer: Arc::new(Mutex::new(Some(writer))),
+        }
+    }
+
+    /// 当前会话 id。
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// 取走 writer；重复调用返回 None。
+    pub fn take_writer(&self) -> Option<SessionWriter> {
+        self.writer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+}
+
+impl fmt::Debug for SessionHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionHandle")
+            .field("session_id", &self.session_id)
+            .field(
+                "writer_taken",
+                &self
+                    .writer
+                    .lock()
+                    .map(|slot| slot.is_none())
+                    .unwrap_or(false),
+            )
+            .finish()
+    }
+}
 
 /// 会话存储的抽象。
 ///

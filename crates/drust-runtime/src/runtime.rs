@@ -7,8 +7,10 @@ use std::sync::Arc;
 use drust_agent::{
     ApprovalPolicy, CompactionPolicy, PrunePolicy, RunHooks, SharedQuestionAsker, TitlePolicy,
 };
-use drust_kernel::{valid_plugin_id, Bundle, BundleEntry, Kernel, Mounted, Plugin, PluginKind};
-use drust_llm::{LlmProvider, ProviderRegistry, ProviderSpec};
+use drust_kernel::{
+    valid_plugin_id, Bundle, BundleEntry, Kernel, KernelError, Mounted, Plugin, PluginKind,
+};
+use drust_llm::LlmProvider;
 use drust_presets::HOST_PLUGIN_ID;
 use drust_sandbox::Sandbox;
 use drust_schedule::ScheduleService;
@@ -17,18 +19,18 @@ use drust_team::TeamService;
 use drust_tools::Registry;
 
 use crate::config::{RuntimeConfig, RuntimeError};
-use crate::factory::{provider_from_row, BuildEnv, FactoryRegistry};
+use crate::factory::{BuildEnv, FactoryRegistry};
 use crate::goal::GoalService;
 use crate::mcp::McpService;
 use crate::plugin::{
     AgentService, ApprovalService, AskerService, AutoTitleService, CompactionService, LlmService,
     PromptService, PruneService, PtcService, SandboxService, ToolsService, AGENT_PLUGIN_ID,
-    APPROVAL_PLUGIN_ID, PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID,
-    TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID,
+    APPROVAL_PLUGIN_ID, PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID, SESSION_PLUGIN_ID,
+    TOOLS_PLUGIN_ID,
 };
 use crate::projection::ProjectionService;
-use crate::session::{FsSessionStore, SessionService};
-use crate::telemetry::{subagent_hooks, TelemetryService};
+use crate::session::{SessionHandle, SessionService};
+use crate::telemetry::TelemetryService;
 use crate::workspace::WorkspaceService;
 
 /// 装配好的运行时：headless 直接把它铺到 AgentLoop 上。
@@ -131,10 +133,7 @@ impl Runtime {
     ///
     /// SessionService 是必需服务：删掉 runtime-session 行时这里会明确报缺
     /// SessionService，而不是让调用方到更远的地方才失败。
-    fn from_kernel(
-        kernel: Kernel,
-        mut writer: Option<SessionWriter>,
-    ) -> Result<Self, RuntimeError> {
+    fn from_kernel(kernel: Kernel) -> Result<Self, RuntimeError> {
         let llm = kernel
             .get::<LlmService>()
             .ok_or(RuntimeError::MissingService {
@@ -181,6 +180,17 @@ impl Runtime {
                 service: "SessionService",
                 row: crate::plugin::SESSION_PLUGIN_ID,
             })?;
+        let session_handle = kernel
+            .get::<SessionHandle>()
+            .ok_or(RuntimeError::MissingService {
+                service: "SessionHandle",
+                row: crate::plugin::SESSION_PLUGIN_ID,
+            })?;
+        let mut writer = Some(
+            session_handle
+                .take_writer()
+                .ok_or(RuntimeError::MissingSessionWriter)?,
+        );
         let projection = kernel
             .get::<ProjectionService>()
             .ok_or(RuntimeError::MissingService {
@@ -327,66 +337,24 @@ impl Runtime {
         let merged = Bundle::merged(layers)?;
         let rows: Vec<&BundleEntry> = merged.plugins.iter().collect();
 
-        // 没有 provider 能力行时，tools 等行会因缺依赖在 kernel 里报 UnknownRequirement；
-        // 在装配入口先给出明确的「缺哪个服务、对应哪一行」错误，与其它必需服务一致。
-        let Some(provider_row) = rows.iter().find(|row| row.plugin == PROVIDER_PLUGIN_ID) else {
+        // 结构性必需行的预检：只检查行是否存在，不构造 provider/session；真正的
+        // 构造与打开在插件 apply 中完成。这样删掉行时仍给出 MissingService 的
+        // 稳定错误形状，而不是 kernel 的泛化 UnknownRequirement。
+        if rows.iter().all(|row| row.plugin != PROVIDER_PLUGIN_ID) {
             return Err(RuntimeError::MissingService {
                 service: "LlmService",
                 row: PROVIDER_PLUGIN_ID,
             });
-        };
-
-        // provider 行可以改 kind/model/base_url/api_key：先看这一行，再回退到注入
-        // 实例或 provider_spec。会话 header、子代理与工具都用解析后的模型名，
-        // 否则「只改预设就换模型」只会换掉 LlmService。
-        let row_provider = provider_from_row(config, &providers, &provider_row.config)?;
-        let resolved = match row_provider {
-            Some((spec, provider)) => ResolvedProvider {
-                provider,
-                spec: Some(spec),
-            },
-            None => resolve_provider(config, &providers)?,
-        };
-        let provider = resolved.provider;
-        // model.selected 只记 kind 与 model（B12）：从候选工厂构建时用注册表 kind
-        // （例如 openai 而不是 wire 名 openai-compatible）；注入实例没有 kind，退回
-        // 它自己上报的稳定名字。base_url 与 api_key 永远不落日志。
-        let provider_label = resolved
-            .spec
-            .as_ref()
-            .map(|spec| spec.kind.clone())
-            .unwrap_or_else(|| provider.name().to_string());
-        let mut effective = config.clone();
-        // effective 记录真正生效的 provider 来源：注入实例没有 spec，空注册表 + 行
-        // 配置也不会被误当成 spec；ProviderPlugin 的 schema 与调试输出都从这里取。
-        effective.provider_spec = resolved.spec.clone();
-        if let Some(spec) = &resolved.spec {
-            effective.model = spec.model.clone();
         }
-
-        let session = SessionService::new(Arc::new(FsSessionStore::from_config(
-            &effective,
-            &provider_label,
-            &effective.model,
-        )));
-        let writer = session.open(&effective.data_dir, effective.session_id.as_deref())?;
-        let session_id = writer.session_id().to_string();
-
-        effective.session_id = Some(session_id.clone());
-
-        let has_telemetry = rows
-            .iter()
-            .any(|row| row.kind == PluginKind::Runtime && row.plugin == TELEMETRY_PLUGIN_ID);
-        let hooks = config.subagent_hooks.clone().or_else(|| {
-            has_telemetry.then(|| subagent_hooks(&effective, &provider_label, &session_id))
-        });
+        if rows.iter().all(|row| row.plugin != SESSION_PLUGIN_ID) {
+            return Err(RuntimeError::MissingService {
+                service: "SessionService",
+                row: SESSION_PLUGIN_ID,
+            });
+        }
         let env = BuildEnv {
-            config: effective,
+            config: config.clone(),
             providers,
-            provider: provider.clone(),
-            session: session.clone(),
-            session_id: session_id.clone(),
-            subagent_hooks: hooks,
         };
 
         let registry = FactoryRegistry::default_registry();
@@ -510,8 +478,8 @@ impl Runtime {
             }
         }
         let (kernel, _report) = builder.build_report();
-        let kernel = kernel.map_err(|failure| locate_runtime_failure(config, failure))?;
-        Self::from_kernel(kernel, Some(writer))
+        let kernel = kernel.map_err(|failure| map_kernel_failure(config, failure))?;
+        Self::from_kernel(kernel)
     }
 }
 
@@ -520,43 +488,6 @@ impl Runtime {
 /// 保留这个名字是为了既有调用方与测试；新代码应直接用 Runtime::build。
 pub async fn assemble(config: &RuntimeConfig) -> Result<Runtime, RuntimeError> {
     Runtime::build(config).await
-}
-
-/// 取 provider：已构造好的实例优先，否则按 spec 用候选注册表构造。
-///
-/// 两条路径都没有时报 MissingProvider；未知 kind 会以 Provider 错误透出
-/// 注册表的已知列表，调用方不需要自己维护。
-/// 返回里保留来源 spec：直接注入的实例没有 spec（`None`）。
-fn resolve_provider(
-    config: &RuntimeConfig,
-    providers: &ProviderRegistry,
-) -> Result<ResolvedProvider, RuntimeError> {
-    if let Some(provider) = config.provider.clone() {
-        return Ok(ResolvedProvider {
-            provider,
-            spec: None,
-        });
-    }
-    let spec = config
-        .provider_spec
-        .clone()
-        .ok_or(RuntimeError::MissingProvider)?;
-    let provider = providers.build(&spec).map_err(RuntimeError::Provider)?;
-    Ok(ResolvedProvider {
-        provider,
-        spec: Some(spec),
-    })
-}
-
-/// 装配解析出的 provider 实例与来源 spec。
-///
-/// 直接注入的实例没有 spec；从预设行或 `provider_spec` 构建时保留 spec，会话
-/// 记录的模型与 runtime-provider 行的 schema 都由它推导。
-struct ResolvedProvider {
-    /// 实际交给运行时的 provider 实例。
-    provider: Arc<dyn LlmProvider>,
-    /// 构建该实例所用的 spec；注入实例时为 None。
-    spec: Option<ProviderSpec>,
 }
 
 /// 组装本次运行时使用的层：能力行始终来自 standard，工具行来自选中的预设。
@@ -588,6 +519,19 @@ fn layers_for_runtime(config: &RuntimeConfig) -> Result<Vec<Bundle>, RuntimeErro
             .collect(),
     });
     Ok(runtime_layers.chain(tool_layers).collect())
+}
+
+// 插件 apply 失败时，runtime 插件可能把原始 RuntimeError 作为 Apply 的 source
+// 带出来（例如 session 打开失败）：优先还原它，避免丢失 UnknownSession/
+// InvalidSessionId 等结构化错误；其余失败再按原有路径定位到预设行。
+fn map_kernel_failure(config: &RuntimeConfig, failure: KernelError) -> RuntimeError {
+    match failure {
+        KernelError::Apply { id, source } => match source.downcast::<RuntimeError>() {
+            Ok(error) => *error,
+            Err(source) => locate_runtime_failure(config, KernelError::Apply { id, source }),
+        },
+        other => locate_runtime_failure(config, other),
+    }
 }
 
 // kernel 失败时尽量映射回用户层文件与行号；先按选中的预设找，再退回 standard。

@@ -557,13 +557,22 @@ impl Builder {
                         for record in records.into_iter().rev() {
                             record.scope.dispose();
                         }
-                        return (
-                            Err(KernelError::Apply {
+                        // 插件若已用同一插件 id 的 Apply 携带结构化 source（例如
+                        // runtime 把 RuntimeError 作为 source 交出来），保留它而不是
+                        // 再字符串化，调用方才能还原原始错误；其他错误仍按原路径包装。
+                        let already_apply = matches!(
+                            &source,
+                            KernelError::Apply { id: inner, .. } if inner.as_str() == id
+                        );
+                        let failure = if already_apply {
+                            source
+                        } else {
+                            KernelError::Apply {
                                 id: id.to_string(),
                                 source: Box::new(ApplyFailure(source.to_string())),
-                            }),
-                            report,
-                        );
+                            }
+                        };
+                        return (Err(failure), report);
                     }
                     tracing::warn!(plugin = id, error = %source, "plugin failed; continuing");
                     report.failed.push(PluginFailure {

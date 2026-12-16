@@ -19,6 +19,8 @@ use drust_session::{Origin, SessionError};
 use drust_tools::ToolError;
 use serde::Deserialize;
 
+use crate::session::SessionStore;
+
 /// 审批询问的默认超时，与 headless 的 `APPROVAL_TIMEOUT` 一致。
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -83,7 +85,8 @@ pub struct RuntimeConfig {
     pub sessions_dir: Option<PathBuf>,
     /// 工作目录：系统提示、子 agent、内置工具都按它工作。
     pub cwd: PathBuf,
-    /// 模型名，透传给 provider 与子 agent。
+    /// 默认模型名：provider 行/注入实例未指定模型时使用；实际生效的 provider 标签
+    /// 与模型由 `runtime-provider` 提供的 `ModelInfoService` 传播。
     pub model: String,
     /// provider 的 base url（由调用方构造 provider 时使用，这里只做记录）。
     pub base_url: Option<String>,
@@ -179,6 +182,9 @@ pub struct RuntimeConfig {
     pub provider_registry: Option<ProviderRegistry>,
     /// 当前会话 id；`None` 时装配阶段新建会话，`Some` 时打开已有会话。
     pub session_id: Option<String>,
+    /// 可注入的会话存储；`Some` 时 `runtime-session` 行直接使用它，优先于行内
+    /// `backend` 配置。用于宿主/测试共享内存存储或替换存储实现。
+    pub session_store: Option<Arc<dyn SessionStore>>,
     /// 输出的呈现方式。
     pub output: OutputMode,
     /// 调用方额外的观察者；与遥测一起 fan-out，`None` 时只走遥测。
@@ -234,6 +240,7 @@ impl RuntimeConfig {
             provider_spec: None,
             provider_registry: None,
             session_id: None,
+            session_store: None,
             output: OutputMode::default(),
             observer: None,
             price_input: None,
@@ -280,6 +287,12 @@ impl RuntimeConfig {
     /// 指定当前会话 id。
     pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
         self.session_id = Some(session_id.into());
+        self
+    }
+
+    /// 注入会话存储；优先于 `runtime-session` 行配置的后端选择。
+    pub fn with_session_store(mut self, store: Arc<dyn SessionStore>) -> Self {
+        self.session_store = Some(store);
         self
     }
 
@@ -367,6 +380,7 @@ impl fmt::Debug for RuntimeConfig {
                 &self.provider_registry.as_ref().map(ProviderRegistry::kinds),
             )
             .field("session_id", &self.session_id)
+            .field("session_store", &self.session_store.is_some())
             .field("output", &self.output)
             .field("observer", &self.observer.is_some())
             .field("price_input", &self.price_input)
@@ -387,9 +401,6 @@ pub enum RuntimeError {
     /// provider 构造失败（未知 kind、缺 api key、HTTP 客户端建不起来等）。
     #[error("provider failed: {0}")]
     Provider(#[from] LlmError),
-    /// 开了 subagents 却没有给会话 id。
-    #[error("missing session id: subagent tools need the current session id")]
-    MissingSessionId,
     /// 会话 id 不是合法格式。
     #[error("invalid session id: {0}")]
     InvalidSessionId(String),

@@ -12,13 +12,14 @@ use drust_team::TeamService;
 use crate::goal::GoalService;
 use crate::interceptor::InterceptorService;
 use crate::mcp::McpService;
+use crate::plugin::ModelInfoService;
 use crate::plugin::{
     AgentService, ApprovalService, AskerService, AutoTitleService, CompactionService, LlmService,
     PromptService, PruneService, PtcService, SandboxService, ToolsService,
 };
 use crate::projection::ProjectionService;
-use crate::session::SessionService;
-use crate::telemetry::TelemetryService;
+use crate::session::{SessionHandle, SessionService};
+use crate::telemetry::{SubagentHooksService, TelemetryService};
 use crate::workspace::WorkspaceService;
 
 /// provider 服务（模型调用入口）。
@@ -62,3 +63,10 @@ pub const INTERCEPTOR_SERVICE: ServiceKey =
     ServiceKey::of::<InterceptorService>("InterceptorService");
 /// Agent 循环服务。
 pub const AGENT_SERVICE: ServiceKey = ServiceKey::of::<AgentService>("AgentService");
+/// provider 的模型元信息服务（provider 标签 + 模型名，不含密钥/端点）。
+pub const MODEL_INFO_SERVICE: ServiceKey = ServiceKey::of::<ModelInfoService>("ModelInfoService");
+/// 当前会话句柄服务（session_id + 一次性 writer 槽）。
+pub const SESSION_HANDLE_SERVICE: ServiceKey = ServiceKey::of::<SessionHandle>("SessionHandle");
+/// 子会话 hooks 工厂服务（由 telemetry 行提供，宿主注入优先）。
+pub const SUBAGENT_HOOKS_SERVICE: ServiceKey =
+    ServiceKey::of::<SubagentHooksService>("SubagentHooksService");

@@ -13,11 +13,15 @@ use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest};
 use drust_presets::TOOL_HOST_SERVICE;
 use drust_runtime::services::{
     AGENT_SERVICE, APPROVAL_SERVICE, ASKER_SERVICE, AUTO_TITLE_SERVICE, COMPACTION_SERVICE,
-    GOAL_SERVICE, INTERCEPTOR_SERVICE, LLM_SERVICE, MCP_SERVICE, PROJECTION_SERVICE,
-    PROMPT_SERVICE, PRUNE_SERVICE, PTC_SERVICE, SANDBOX_SERVICE, SCHEDULE_SERVICE, SESSION_SERVICE,
+    GOAL_SERVICE, INTERCEPTOR_SERVICE, LLM_SERVICE, MCP_SERVICE, MODEL_INFO_SERVICE,
+    PROJECTION_SERVICE, PROMPT_SERVICE, PRUNE_SERVICE, PTC_SERVICE, SANDBOX_SERVICE,
+    SCHEDULE_SERVICE, SESSION_HANDLE_SERVICE, SESSION_SERVICE, SUBAGENT_HOOKS_SERVICE,
     TEAM_SERVICE, TELEMETRY_SERVICE, TOOLS_SERVICE, WORKSPACE_SERVICE,
 };
-use drust_runtime::{LlmService, Runtime, RuntimeConfig, ToolsService};
+use drust_runtime::{
+    LlmService, ModelInfoService, Runtime, RuntimeConfig, SessionHandle, SubagentHooksService,
+    ToolsService,
+};
 
 /// 不访问网络的假 provider；装配只需要一个已注入的 provider 实例。
 struct FakeProvider;
@@ -75,6 +79,9 @@ async fn standard_rows_declare_the_expected_service_contracts() {
 
     // 类型化只读访问器：服务按类型取回，未注册的类型返回 None。
     assert!(runtime.service::<LlmService>().is_some());
+    assert!(runtime.service::<ModelInfoService>().is_some());
+    assert!(runtime.service::<SessionHandle>().is_some());
+    assert!(runtime.service::<SubagentHooksService>().is_some());
     assert!(runtime.service::<ToolsService>().is_some());
     struct NotRegisteredService;
     assert!(runtime.service::<NotRegisteredService>().is_none());
@@ -103,32 +110,38 @@ async fn standard_rows_declare_the_expected_service_contracts() {
         );
     }
 
-    let expected_runtime = [
-        ("runtime-provider", LLM_SERVICE),
-        ("runtime-tools", TOOLS_SERVICE),
-        ("runtime-approval", APPROVAL_SERVICE),
-        ("runtime-sandbox", SANDBOX_SERVICE),
-        ("runtime-team", TEAM_SERVICE),
-        ("runtime-asker", ASKER_SERVICE),
-        ("runtime-compaction", COMPACTION_SERVICE),
-        ("runtime-prune", PRUNE_SERVICE),
-        ("runtime-auto-title", AUTO_TITLE_SERVICE),
-        ("runtime-goal", GOAL_SERVICE),
-        ("runtime-interceptors", INTERCEPTOR_SERVICE),
-        ("runtime-prompt", PROMPT_SERVICE),
-        ("runtime-session", SESSION_SERVICE),
-        ("runtime-workspace", WORKSPACE_SERVICE),
-        ("runtime-telemetry", TELEMETRY_SERVICE),
-        ("runtime-ptc", PTC_SERVICE),
-        ("runtime-agent", AGENT_SERVICE),
-        ("runtime-projection", PROJECTION_SERVICE),
-        ("runtime-mcp", MCP_SERVICE),
-        ("runtime-schedule", SCHEDULE_SERVICE),
+    let expected_runtime: Vec<(&str, Vec<ServiceKey>)> = vec![
+        ("runtime-provider", vec![LLM_SERVICE, MODEL_INFO_SERVICE]),
+        ("runtime-tools", vec![TOOLS_SERVICE]),
+        ("runtime-approval", vec![APPROVAL_SERVICE]),
+        ("runtime-sandbox", vec![SANDBOX_SERVICE]),
+        ("runtime-team", vec![TEAM_SERVICE]),
+        ("runtime-asker", vec![ASKER_SERVICE]),
+        ("runtime-compaction", vec![COMPACTION_SERVICE]),
+        ("runtime-prune", vec![PRUNE_SERVICE]),
+        ("runtime-auto-title", vec![AUTO_TITLE_SERVICE]),
+        ("runtime-goal", vec![GOAL_SERVICE]),
+        ("runtime-interceptors", vec![INTERCEPTOR_SERVICE]),
+        ("runtime-prompt", vec![PROMPT_SERVICE]),
+        (
+            "runtime-session",
+            vec![SESSION_SERVICE, SESSION_HANDLE_SERVICE],
+        ),
+        ("runtime-workspace", vec![WORKSPACE_SERVICE]),
+        (
+            "runtime-telemetry",
+            vec![TELEMETRY_SERVICE, SUBAGENT_HOOKS_SERVICE],
+        ),
+        ("runtime-ptc", vec![PTC_SERVICE]),
+        ("runtime-agent", vec![AGENT_SERVICE]),
+        ("runtime-projection", vec![PROJECTION_SERVICE]),
+        ("runtime-mcp", vec![MCP_SERVICE]),
+        ("runtime-schedule", vec![SCHEDULE_SERVICE]),
     ];
-    for (id, key) in expected_runtime {
+    for (id, keys) in expected_runtime {
         assert_keys(
             contract(&contracts, id).provides,
-            &[key],
+            &keys,
             &format!("{id} provides"),
         );
     }
@@ -148,6 +161,8 @@ async fn standard_rows_declare_the_expected_service_contracts() {
         contract(&contracts, "runtime-team").requires,
         &[
             LLM_SERVICE,
+            MODEL_INFO_SERVICE,
+            SESSION_HANDLE_SERVICE,
             TOOLS_SERVICE,
             APPROVAL_SERVICE,
             SANDBOX_SERVICE,
@@ -156,8 +171,18 @@ async fn standard_rows_declare_the_expected_service_contracts() {
     );
     assert_keys(
         contract(&contracts, "runtime-team").optional_requires,
-        &[MCP_SERVICE, INTERCEPTOR_SERVICE],
+        &[MCP_SERVICE, INTERCEPTOR_SERVICE, SUBAGENT_HOOKS_SERVICE],
         "runtime-team optional",
+    );
+    assert_keys(
+        contract(&contracts, "runtime-session").requires,
+        &[MODEL_INFO_SERVICE],
+        "runtime-session requires",
+    );
+    assert_keys(
+        contract(&contracts, "runtime-telemetry").requires,
+        &[MODEL_INFO_SERVICE, SESSION_HANDLE_SERVICE],
+        "runtime-telemetry requires",
     );
     assert_keys(
         contract(&contracts, "runtime-goal").optional_requires,
@@ -178,6 +203,7 @@ async fn standard_rows_declare_the_expected_service_contracts() {
         contract(&contracts, "runtime-agent").requires,
         &[
             LLM_SERVICE,
+            MODEL_INFO_SERVICE,
             TOOLS_SERVICE,
             PROMPT_SERVICE,
             APPROVAL_SERVICE,

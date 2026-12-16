@@ -714,3 +714,45 @@ fn fail_fast_true_stops_at_the_first_failure() {
     assert_eq!(report.applied, vec!["first"]);
     assert!(report.failed.is_empty());
 }
+
+/// 插件 apply 以同 id 的 `KernelError::Apply` 携带结构化 source 时，kernel 保留
+/// 该 source，而不是把它字符串化；调用方（如 runtime）可据此还原原始错误类型。
+#[test]
+fn a_structured_apply_error_with_the_plugin_id_keeps_its_source() {
+    #[derive(Debug)]
+    struct Structured;
+    impl std::fmt::Display for Structured {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("structured failure")
+        }
+    }
+    impl std::error::Error for Structured {}
+
+    struct StructuredFailure;
+    impl Plugin for StructuredFailure {
+        fn id(&self) -> &'static str {
+            "structured"
+        }
+        fn apply(&self, _ctx: &Ctx, _config: &Value) -> Result<()> {
+            Err(KernelError::Apply {
+                id: "structured".to_string(),
+                source: Box::new(Structured),
+            })
+        }
+    }
+
+    let error = Builder::default()
+        .mount(Mounted::bare(StructuredFailure))
+        .build()
+        .expect_err("the structured failure must abort the build");
+    match error {
+        KernelError::Apply { id, source } => {
+            assert_eq!(id, "structured");
+            assert!(
+                source.downcast::<Structured>().is_ok(),
+                "the original source must be preserved"
+            );
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
