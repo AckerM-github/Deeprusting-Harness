@@ -451,10 +451,7 @@ fn builtin_presets_are_parseable_bundles() {
             "runtime-approval",
             "runtime-sandbox",
             "runtime-team",
-            "runtime-asker",
-            "runtime-compaction",
-            "runtime-prune",
-            "runtime-auto-title",
+            "runtime-policy",
             "runtime-goal",
             "runtime-interceptors",
             "runtime-prompt",
@@ -663,8 +660,9 @@ fn layers_return_the_raw_source_layers_in_order() {
 
     let layers = layers(Some(dir.path()), "standard").expect("layers load");
     assert_eq!(layers.len(), 3);
-    // 内置 standard 层现在同时带工具行（5 条）和运行时行（20 条）。
-    assert_eq!(layers[0].plugins.len(), 25);
+    // 内置 standard 层现在同时带工具行（5 条）和运行时行（17 条；
+    // asker/compaction/prune/auto-title 已合并为 runtime-policy）。
+    assert_eq!(layers[0].plugins.len(), 22);
     let tool_ids: Vec<&str> = layers[0]
         .plugins
         .iter()
@@ -695,10 +693,7 @@ fn layers_return_the_raw_source_layers_in_order() {
             "runtime-approval",
             "runtime-sandbox",
             "runtime-team",
-            "runtime-asker",
-            "runtime-compaction",
-            "runtime-prune",
-            "runtime-auto-title",
+            "runtime-policy",
             "runtime-goal",
             "runtime-interceptors",
             "runtime-prompt",
@@ -799,4 +794,45 @@ inactive = false
     );
     let tools = tool_registry(Some(dir.path()), "standard");
     assert!(names(&tools).contains(&"shell".to_string()));
+}
+
+#[test]
+// 旧的分立策略行在层加载时迁移为一条 runtime-policy 行，开关映射旧 inactive。
+fn legacy_policy_rows_normalize_to_one_policy_row() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(
+        dir.path(),
+        "plugins.toml",
+        r#"
+[[plugins]]
+id = "runtime-asker"
+plugin = "runtime-asker"
+inactive = true
+
+[[plugins]]
+id = "runtime-compaction"
+plugin = "runtime-compaction"
+
+[[plugins]]
+id = "runtime-auto-title"
+plugin = "runtime-auto-title"
+inactive = true
+"#,
+    );
+
+    let layers = layers(Some(dir.path()), "standard").expect("layers load");
+    let user = &layers[1];
+    assert_eq!(
+        user.plugins.len(),
+        1,
+        "legacy rows fold into one policy row"
+    );
+    let row = &user.plugins[0];
+    assert_eq!(row.id, "runtime-policy");
+    assert_eq!(row.plugin, "runtime-policy");
+    assert_eq!(row.kind, PluginKind::Runtime);
+    assert_eq!(
+        row.config,
+        json!({"asker": false, "compaction": true, "auto_title": false})
+    );
 }

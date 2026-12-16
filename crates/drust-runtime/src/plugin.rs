@@ -62,6 +62,8 @@ pub const COMPACTION_PLUGIN_ID: &str = "runtime-compaction";
 pub const PRUNE_PLUGIN_ID: &str = "runtime-prune";
 /// 自动标题插件的 id。
 pub const AUTO_TITLE_PLUGIN_ID: &str = "runtime-auto-title";
+/// 合并后的上下文策略插件 id：一个插件提供 asker/compaction/prune/auto-title 四个服务。
+pub const POLICY_PLUGIN_ID: &str = "runtime-policy";
 /// 提示词插件的 id。
 pub const PROMPT_PLUGIN_ID: &str = "runtime-prompt";
 /// 会话插件的 id。
@@ -722,6 +724,92 @@ impl Plugin for AutoTitlePlugin {
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
         ctx.provide(self.service.clone());
+        Ok(())
+    }
+}
+
+/// 合并的上下文策略插件（asker / compaction / prune / auto-title）：一插件多服务。
+///
+/// 各字段为 `Some` 表示该能力启用；`None` 时 `apply` 不 provide 对应服务，消费者
+/// 按原降级/缺失语义处理。默认全部启用，行配置可用布尔开关单独停用。
+pub struct PolicyPlugin {
+    asker: Option<AskerService>,
+    compaction: Option<CompactionService>,
+    prune: Option<PruneService>,
+    auto_title: Option<AutoTitleService>,
+}
+
+impl PolicyPlugin {
+    /// 用四个可选服务构造合并策略插件。
+    pub fn new(
+        asker: Option<AskerService>,
+        compaction: Option<CompactionService>,
+        prune: Option<PruneService>,
+        auto_title: Option<AutoTitleService>,
+    ) -> Self {
+        Self {
+            asker,
+            compaction,
+            prune,
+            auto_title,
+        }
+    }
+}
+
+impl Plugin for PolicyPlugin {
+    fn id(&self) -> &'static str {
+        POLICY_PLUGIN_ID
+    }
+
+    fn schema(&self) -> Option<Value> {
+        row_schema(POLICY_PLUGIN_ID)
+    }
+
+    fn provides(&self) -> &'static [ServiceKey] {
+        // 条件提供必须如实反映在契约里：prune=false 时 kernel 才能按旧语义报
+        // UnknownRequirement，而不是等 runtime-agent apply 才发现服务缺失。
+        let mask = u8::from(self.asker.is_some())
+            | (u8::from(self.compaction.is_some()) << 1)
+            | (u8::from(self.prune.is_some()) << 2)
+            | (u8::from(self.auto_title.is_some()) << 3);
+        match mask {
+            0 => &[],
+            1 => &[ASKER_SERVICE],
+            2 => &[COMPACTION_SERVICE],
+            3 => &[ASKER_SERVICE, COMPACTION_SERVICE],
+            4 => &[PRUNE_SERVICE],
+            5 => &[ASKER_SERVICE, PRUNE_SERVICE],
+            6 => &[COMPACTION_SERVICE, PRUNE_SERVICE],
+            7 => &[ASKER_SERVICE, COMPACTION_SERVICE, PRUNE_SERVICE],
+            8 => &[AUTO_TITLE_SERVICE],
+            9 => &[ASKER_SERVICE, AUTO_TITLE_SERVICE],
+            10 => &[COMPACTION_SERVICE, AUTO_TITLE_SERVICE],
+            11 => &[ASKER_SERVICE, COMPACTION_SERVICE, AUTO_TITLE_SERVICE],
+            12 => &[PRUNE_SERVICE, AUTO_TITLE_SERVICE],
+            13 => &[ASKER_SERVICE, PRUNE_SERVICE, AUTO_TITLE_SERVICE],
+            14 => &[COMPACTION_SERVICE, PRUNE_SERVICE, AUTO_TITLE_SERVICE],
+            _ => &[
+                ASKER_SERVICE,
+                COMPACTION_SERVICE,
+                PRUNE_SERVICE,
+                AUTO_TITLE_SERVICE,
+            ],
+        }
+    }
+
+    fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {
+        if let Some(service) = &self.asker {
+            ctx.provide(service.clone());
+        }
+        if let Some(service) = &self.compaction {
+            ctx.provide(service.clone());
+        }
+        if let Some(service) = &self.prune {
+            ctx.provide(service.clone());
+        }
+        if let Some(service) = &self.auto_title {
+            ctx.provide(service.clone());
+        }
         Ok(())
     }
 }

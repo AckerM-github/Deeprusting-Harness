@@ -28,11 +28,11 @@ use crate::mcp::McpPlugin;
 use crate::plugin::ModelInfoService;
 use crate::plugin::{
     AgentPlugin, ApprovalPlugin, ApprovalService, AskerPlugin, AskerService, AutoTitlePlugin,
-    AutoTitleService, CompactionPlugin, CompactionService, ProjectionPlugin, PromptPlugin,
-    ProviderPlugin, PrunePlugin, PruneService, PtcPlugin, SandboxPlugin, SandboxService,
-    SchedulePlugin, SessionPlugin, TeamPlugin, TelemetryPlugin, ToolsPlugin, WorkspacePlugin,
-    AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID, AUTO_TITLE_PLUGIN_ID,
-    COMPACTION_PLUGIN_ID, MCP_PLUGIN_ID, PROJECTION_PLUGIN_ID, PROMPT_PLUGIN_ID,
+    AutoTitleService, CompactionPlugin, CompactionService, PolicyPlugin, ProjectionPlugin,
+    PromptPlugin, ProviderPlugin, PrunePlugin, PruneService, PtcPlugin, SandboxPlugin,
+    SandboxService, SchedulePlugin, SessionPlugin, TeamPlugin, TelemetryPlugin, ToolsPlugin,
+    WorkspacePlugin, AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID, AUTO_TITLE_PLUGIN_ID,
+    COMPACTION_PLUGIN_ID, MCP_PLUGIN_ID, POLICY_PLUGIN_ID, PROJECTION_PLUGIN_ID, PROMPT_PLUGIN_ID,
     PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, PTC_PLUGIN_ID, SANDBOX_PLUGIN_ID, SCHEDULE_PLUGIN_ID,
     SESSION_PLUGIN_ID, TEAM_PLUGIN_ID, TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID, WORKSPACE_PLUGIN_ID,
 };
@@ -123,6 +123,7 @@ impl FactoryRegistry {
             .register(CompactionFactory)
             .register(PruneFactory)
             .register(AutoTitleFactory)
+            .register(PolicyFactory)
             .register(PromptFactory)
             .register(SessionFactory)
             .register(WorkspaceFactory)
@@ -223,6 +224,16 @@ struct PruneRowConfig {}
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct AutoTitleRowConfig {}
+
+/// `runtime-policy` 行配置：四个布尔开关，缺省全部启用。
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct PolicyRowConfig {
+    asker: Option<bool>,
+    compaction: Option<bool>,
+    prune: Option<bool>,
+    auto_title: Option<bool>,
+}
 
 /// workspace 行的可选配置：覆盖 [RuntimeConfig::workspace_diff] 开关。
 #[derive(Debug, Default, Deserialize)]
@@ -605,6 +616,34 @@ impl RuntimeFactory for AutoTitleFactory {
         Ok(Box::new(AutoTitlePlugin::new(AutoTitleService {
             policy: env.config.auto_title,
         })))
+    }
+}
+
+struct PolicyFactory;
+
+#[async_trait]
+impl RuntimeFactory for PolicyFactory {
+    fn id(&self) -> &'static str {
+        POLICY_PLUGIN_ID
+    }
+
+    async fn build(&self, env: &BuildEnv, config: &Value) -> Result<Box<dyn Plugin>, RuntimeError> {
+        let row: PolicyRowConfig = row_config(POLICY_PLUGIN_ID, config)?;
+        let asker = row.asker.unwrap_or(true).then(|| AskerService {
+            asker: env.config.asker.clone(),
+        });
+        let compaction = row.compaction.unwrap_or(true).then_some(CompactionService {
+            policy: env.config.compaction,
+        });
+        let prune = row.prune.unwrap_or(true).then_some(PruneService {
+            policy: env.config.prune,
+        });
+        let auto_title = row.auto_title.unwrap_or(true).then_some(AutoTitleService {
+            policy: env.config.auto_title,
+        });
+        Ok(Box::new(PolicyPlugin::new(
+            asker, compaction, prune, auto_title,
+        )))
     }
 }
 
@@ -1203,6 +1242,15 @@ mod tests {
         assert_row_schema_matches::<AutoTitleRowConfig>(
             AUTO_TITLE_PLUGIN_ID,
             serde_json::json!({}),
+        );
+        assert_row_schema_matches::<PolicyRowConfig>(
+            POLICY_PLUGIN_ID,
+            serde_json::json!({
+                "asker": true,
+                "compaction": false,
+                "prune": true,
+                "auto_title": false
+            }),
         );
         assert_row_schema_matches::<SessionRowConfig>(
             SESSION_PLUGIN_ID,

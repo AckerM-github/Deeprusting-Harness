@@ -108,10 +108,18 @@ async fn runtime_rows_use_the_shared_schema_catalog() {
     let catalog = drust_plugin_schema::runtime_row_schemas();
     assert!(!catalog.is_empty());
     for (plugin, expected) in &catalog {
-        let (_, actual) = schemas
-            .iter()
-            .find(|(id, _)| id == plugin)
-            .unwrap_or_else(|| panic!("{plugin} is missing from the standard runtime"));
+        let Some((_, actual)) = schemas.iter().find(|(id, _)| id == plugin) else {
+            // 旧的分立策略行 id 只保留在 schema 目录里做迁移/旧插件兼容；
+            // standard 已合并为 runtime-policy。
+            assert!(
+                matches!(
+                    *plugin,
+                    "runtime-asker" | "runtime-compaction" | "runtime-prune" | "runtime-auto-title"
+                ),
+                "{plugin} is missing from the standard runtime"
+            );
+            continue;
+        };
         let actual = actual
             .as_ref()
             .unwrap_or_else(|| panic!("{plugin} has no schema in runtime"));
@@ -134,6 +142,12 @@ async fn runtime_rows_use_the_shared_schema_catalog() {
             assert_eq!(actual, expected, "{plugin} schema drifted from the catalog");
         }
     }
+    assert!(
+        schemas
+            .iter()
+            .any(|(id, schema)| *id == "runtime-policy" && schema.is_some()),
+        "runtime-policy must expose its schema"
+    );
 }
 
 // 行配置的未知字段在装配期由 schema 拒绝（additionalProperties=false）；报错带

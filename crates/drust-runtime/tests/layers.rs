@@ -17,9 +17,9 @@ use drust_runtime::services::{APPROVAL_SERVICE, MCP_SERVICE, PRUNE_SERVICE, SAND
 use drust_runtime::{
     AgentService, ApprovalService, AskerService, AutoTitleService, CompactionService, GoalService,
     Runtime, RuntimeConfig, RuntimeError, SandboxService, SessionService, TelemetryService,
-    ToolsService, AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID, AUTO_TITLE_PLUGIN_ID,
-    COMPACTION_PLUGIN_ID, GOAL_PLUGIN_ID, MCP_PLUGIN_ID, PRUNE_PLUGIN_ID, PTC_PLUGIN_ID,
-    SANDBOX_PLUGIN_ID, SESSION_PLUGIN_ID, TEAM_PLUGIN_ID, TELEMETRY_PLUGIN_ID,
+    ToolsService, AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, GOAL_PLUGIN_ID, MCP_PLUGIN_ID,
+    POLICY_PLUGIN_ID, PTC_PLUGIN_ID, SANDBOX_PLUGIN_ID, SESSION_PLUGIN_ID, TEAM_PLUGIN_ID,
+    TELEMETRY_PLUGIN_ID,
 };
 use drust_session::{FinishReason, RunStatus, TurnReason};
 
@@ -843,9 +843,10 @@ async fn removing_the_goal_row_degrades_to_single_turn() {
     assert_eq!(result.final_text, "ok");
 }
 
-/// 删掉可缺省的上下文策略行：对应能力按约定降级为关闭/无人可问，其余照常运行。
+/// 上下文策略合并为 runtime-policy 后，行配置开关单独停用能力：按约定降级为
+/// 关闭/无人可问，其余照常运行。
 #[tokio::test]
-async fn removing_optional_policy_rows_degrades_explicitly() {
+async fn disabling_policy_flags_degrades_explicitly() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = base_config(dir.path());
     config.asker = Some(Arc::new(NoUser));
@@ -867,12 +868,28 @@ async fn removing_optional_policy_rows_degrades_explicitly() {
         .is_some());
     drop(full);
 
-    let dir = tempfile::tempdir().unwrap();
-    let merged = standard_merged(dir.path());
-    let without_asker =
-        Runtime::assemble_with(&config, &[without_row(merged.clone(), ASKER_PLUGIN_ID)])
-            .await
-            .expect("missing asker row degrades");
+    let layers = |field: &str| {
+        let mut layers = standard_layers(dir.path());
+        layers.push(
+            Bundle::parse(&format!(
+                r#"
+[[plugins]]
+id = "runtime-policy"
+plugin = "runtime-policy"
+kind = "runtime"
+
+[plugins.config]
+{field} = false
+"#
+            ))
+            .expect("policy flag patch parses"),
+        );
+        layers
+    };
+
+    let without_asker = Runtime::assemble_with(&config, &layers("asker"))
+        .await
+        .expect("asker=false degrades");
     assert!(
         without_asker
             .service::<AskerService>()
@@ -881,21 +898,17 @@ async fn removing_optional_policy_rows_degrades_explicitly() {
         "no asker means nobody to ask"
     );
 
-    let without_compaction = Runtime::assemble_with(
-        &config,
-        &[without_row(merged.clone(), COMPACTION_PLUGIN_ID)],
-    )
-    .await
-    .expect("missing compaction row degrades");
+    let without_compaction = Runtime::assemble_with(&config, &layers("compaction"))
+        .await
+        .expect("compaction=false degrades");
     assert!(without_compaction
         .service::<CompactionService>()
         .and_then(|service| service.policy)
         .is_none());
 
-    let without_title =
-        Runtime::assemble_with(&config, &[without_row(merged, AUTO_TITLE_PLUGIN_ID)])
-            .await
-            .expect("missing auto-title row degrades");
+    let without_title = Runtime::assemble_with(&config, &layers("auto_title"))
+        .await
+        .expect("auto_title=false degrades");
     assert!(without_title
         .service::<AutoTitleService>()
         .and_then(|service| service.policy)
@@ -910,7 +923,7 @@ async fn removing_a_required_policy_row_fails_with_a_missing_requirement() {
     for (missing_row, service) in [
         (APPROVAL_PLUGIN_ID, APPROVAL_SERVICE.name()),
         (SANDBOX_PLUGIN_ID, SANDBOX_SERVICE.name()),
-        (PRUNE_PLUGIN_ID, PRUNE_SERVICE.name()),
+        (POLICY_PLUGIN_ID, PRUNE_SERVICE.name()),
     ] {
         let bundle = without_row(merged.clone(), missing_row);
         let error = Runtime::assemble_with(&base_config(dir.path()), &[bundle])

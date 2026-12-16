@@ -125,6 +125,32 @@ inactive = true
 }
 
 #[test]
+fn legacy_policy_rows_are_normalized_in_inventory() {
+    let dir = data_dir();
+    std::fs::write(
+        dir.path().join("plugins.toml"),
+        r#"
+[[plugins]]
+id = "runtime-prune"
+plugin = "runtime-prune"
+inactive = true
+"#,
+    )
+    .expect("seed legacy policy row");
+
+    let found = inventory(Some(dir.path()), "standard").expect("inventory");
+    assert!(found.report.error.is_none(), "{:?}", found.report.error);
+    assert!(!found.rows.iter().any(|row| row.id == "runtime-prune"));
+    let policy = found
+        .rows
+        .iter()
+        .find(|row| row.id == "runtime-policy")
+        .expect("runtime-policy row");
+    assert_eq!(policy.config["prune"], json!(false));
+    assert!(found.report.applied.iter().any(|id| id == "runtime-policy"));
+}
+
+#[test]
 fn a_runtime_row_without_a_registered_schema_is_reported() {
     let dir = data_dir();
     std::fs::write(

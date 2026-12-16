@@ -16,7 +16,7 @@ use crate::factory::{BuildEnv, FactoryRegistry};
 use crate::mcp::McpService;
 use crate::plugin::{
     AgentService, ApprovalService, LlmService, PromptService, PruneService, SandboxService,
-    ToolsService, APPROVAL_PLUGIN_ID, PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID,
+    ToolsService, APPROVAL_PLUGIN_ID, POLICY_PLUGIN_ID, PROVIDER_PLUGIN_ID, SANDBOX_PLUGIN_ID,
     SESSION_PLUGIN_ID, TOOLS_PLUGIN_ID,
 };
 use crate::projection::ProjectionService;
@@ -57,7 +57,7 @@ impl Runtime {
         require_service::<ToolsService>(&kernel, "ToolsService", crate::plugin::TOOLS_PLUGIN_ID)?;
         require_service::<ApprovalService>(&kernel, "ApprovalService", APPROVAL_PLUGIN_ID)?;
         require_service::<SandboxService>(&kernel, "SandboxService", SANDBOX_PLUGIN_ID)?;
-        require_service::<PruneService>(&kernel, "PruneService", PRUNE_PLUGIN_ID)?;
+        require_service::<PruneService>(&kernel, "PruneService", POLICY_PLUGIN_ID)?;
         require_service::<PromptService>(
             &kernel,
             "PromptService",
@@ -199,7 +199,10 @@ impl Runtime {
         // 候选表可注入（测试/宿主注册新 provider）；默认候选的注册点在
         // drust-llm-catalog，runtime 本身不再认识具体厂商。
         let providers = config.provider_candidates();
-        let merged = Bundle::merged(layers)?;
+        // 旧的分立策略行（runtime-asker 等）在进入 kernel 前迁移成合并后的
+        // runtime-policy 行；标准/用户层都经过同一迁移，重复调用幂等。
+        let normalized = drust_presets::normalize_legacy_layers(layers);
+        let merged = Bundle::merged(&normalized)?;
         let rows: Vec<&BundleEntry> = merged
             .plugins
             .iter()

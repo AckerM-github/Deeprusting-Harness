@@ -10,10 +10,9 @@
 //!   委派工具分别由工具行、runtime-mcp、runtime-team 注册进同一张表）；
 //! - runtime-approval：提供 ApprovalService（审批策略）；
 //! - runtime-sandbox：提供 SandboxService（按后端与模式构造的沙箱）；
-//! - runtime-asker：提供 AskerService（可缺省，缺失时无人可问）；
-//! - runtime-compaction：提供 CompactionService（可缺省，缺失时关闭压缩）；
-//! - runtime-prune：提供 PruneService（工具结果剪枝策略）；
-//! - runtime-auto-title：提供 AutoTitleService（可缺省，缺失时关闭自动标题）；
+//! - runtime-policy：合并的上下文策略插件，一插件提供 AskerService / CompactionService /
+//!   PruneService / AutoTitleService；行配置布尔开关可单独停用能力，旧的分立行 id
+//!   （runtime-asker 等）由预设/装配层自动迁移为这里的开关；
 //! - runtime-prompt：提供 PromptService（系统提示与每轮上下文）；
 //! - runtime-session：提供 SessionService（会话打开、读取、折叠）；
 //! - runtime-workspace：提供 WorkspaceService（每轮工作区快照/diff，可缺省）；
@@ -72,11 +71,11 @@ pub use mcp::{McpPlugin, McpRuntime, McpService};
 pub use plugin::{
     AgentPlugin, AgentService, ApprovalPlugin, ApprovalService, AskerPlugin, AskerService,
     AutoTitlePlugin, AutoTitleService, CompactionPlugin, CompactionService, LlmService,
-    ModelInfoService, ProjectionPlugin, PromptPlugin, PromptService, ProviderPlugin, PrunePlugin,
-    PruneService, PtcPlugin, PtcService, SandboxPlugin, SandboxService, SchedulePlugin,
-    SessionPlugin, TeamPlugin, TelemetryPlugin, ToolsPlugin, ToolsService, WorkspacePlugin,
-    AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID, AUTO_TITLE_PLUGIN_ID,
-    COMPACTION_PLUGIN_ID, MCP_PLUGIN_ID, PROJECTION_PLUGIN_ID, PROMPT_PLUGIN_ID,
+    ModelInfoService, PolicyPlugin, ProjectionPlugin, PromptPlugin, PromptService, ProviderPlugin,
+    PrunePlugin, PruneService, PtcPlugin, PtcService, SandboxPlugin, SandboxService,
+    SchedulePlugin, SessionPlugin, TeamPlugin, TelemetryPlugin, ToolsPlugin, ToolsService,
+    WorkspacePlugin, AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID, AUTO_TITLE_PLUGIN_ID,
+    COMPACTION_PLUGIN_ID, MCP_PLUGIN_ID, POLICY_PLUGIN_ID, PROJECTION_PLUGIN_ID, PROMPT_PLUGIN_ID,
     PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, PTC_PLUGIN_ID, SANDBOX_PLUGIN_ID, SCHEDULE_PLUGIN_ID,
     SESSION_PLUGIN_ID, TEAM_PLUGIN_ID, TELEMETRY_PLUGIN_ID, TOOLS_PLUGIN_ID, WORKSPACE_PLUGIN_ID,
 };

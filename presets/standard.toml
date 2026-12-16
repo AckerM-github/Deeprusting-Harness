@@ -110,31 +110,16 @@ plugin = "runtime-team"
 kind = "runtime"
 critical = false
 
-# 下面四行是上下文策略：asker / compaction / auto-title 可缺省（删行后分别降级为
-# 无人可问 / 关闭压缩 / 关闭自动标题），prune 是 runtime-agent 的必需依赖（critical）。
+# 上下文策略合并为一条 runtime-policy 行（一插件多服务：asker / compaction /
+# prune / auto-title）。行配置的布尔开关可单独停用能力（等价于旧分立行缺失）：
+# asker/compaction/auto_title = false 分别降级为无人可问/关闭压缩/关闭自动标题，
+# prune = false 会让 runtime-agent 报缺必需服务。旧的 runtime-asker 等行 id 由
+# 预设/装配层自动迁移为这里的开关，用户层补丁可继续写旧 id。
 [[plugins]]
-id = "runtime-asker"
-plugin = "runtime-asker"
-kind = "runtime"
-critical = false
-
-[[plugins]]
-id = "runtime-compaction"
-plugin = "runtime-compaction"
-kind = "runtime"
-critical = false
-
-[[plugins]]
-id = "runtime-prune"
-plugin = "runtime-prune"
+id = "runtime-policy"
+plugin = "runtime-policy"
 kind = "runtime"
 critical = true
-
-[[plugins]]
-id = "runtime-auto-title"
-plugin = "runtime-auto-title"
-kind = "runtime"
-critical = false
 
 [[plugins]]
 id = "runtime-goal"

@@ -164,8 +164,101 @@ fn layers_with_paths(
             paths.push(Some(plugins_path));
         }
     }
-    Ok((layers, paths))
+    Ok((normalize_legacy_layers(&layers), paths))
 }
+
+/// 把旧的分立策略行（asker/compaction/prune/auto-title）迁移到合并后的
+/// `runtime-policy` 行：旧行 `inactive = true` 映射为对应配置开关 `false`，
+/// 否则为 `true`；同一层内与已存在的 `runtime-policy` 合并，保持首个位置。
+///
+/// 这是纯声明层迁移：不改文件、不调用工厂；增量层（用户 preset/plugins.toml）
+/// 仍按后层补丁语义与标准基线合并。调用方可以重复调用（幂等）。
+pub fn normalize_legacy_layers(layers: &[Bundle]) -> Vec<Bundle> {
+    layers.iter().map(normalize_legacy_layer).collect()
+}
+
+fn normalize_legacy_layer(layer: &Bundle) -> Bundle {
+    let mut plugins: Vec<BundleEntry> = Vec::with_capacity(layer.plugins.len());
+    let mut policy_pos: Option<usize> = None;
+    for row in &layer.plugins {
+        if let Some(field) = legacy_policy_field(&row.id, &row.plugin) {
+            let enabled = row.inactive != Some(true);
+            match policy_pos {
+                Some(index) => set_policy_flag(&mut plugins[index], field, enabled),
+                None => {
+                    let mut policy = BundleEntry {
+                        id: POLICY_PLUGIN_ID.to_string(),
+                        plugin: POLICY_PLUGIN_ID.to_string(),
+                        kind: PluginKind::Runtime,
+                        config: serde_json::json!({}),
+                        before: Vec::new(),
+                        after: Vec::new(),
+                        critical: row.critical,
+                        inactive: None,
+                    };
+                    set_policy_flag(&mut policy, field, enabled);
+                    policy_pos = Some(plugins.len());
+                    plugins.push(policy);
+                }
+            }
+            continue;
+        }
+        if row.id == POLICY_PLUGIN_ID && row.plugin == POLICY_PLUGIN_ID {
+            match policy_pos {
+                Some(index) => {
+                    // 同层重复的 runtime-policy 行合并为一条（旧配置补丁语义）；
+                    // 旧策略行带来的开关按出现顺序覆盖。
+                    let config = row.config.clone();
+                    if !config.is_null() {
+                        if let (Some(target), Some(source)) =
+                            (plugins[index].config.as_object_mut(), config.as_object())
+                        {
+                            for (key, value) in source {
+                                target.insert(key.clone(), value.clone());
+                            }
+                        } else {
+                            plugins[index].config = config;
+                        }
+                    }
+                    plugins[index].critical |= row.critical;
+                    if row.inactive.is_some() {
+                        plugins[index].inactive = row.inactive;
+                    }
+                }
+                None => {
+                    policy_pos = Some(plugins.len());
+                    plugins.push(row.clone());
+                }
+            }
+            continue;
+        }
+        plugins.push(row.clone());
+    }
+    Bundle { plugins }
+}
+
+fn legacy_policy_field(id: &str, plugin: &str) -> Option<&'static str> {
+    if id != plugin {
+        return None;
+    }
+    match plugin {
+        "runtime-asker" => Some("asker"),
+        "runtime-compaction" => Some("compaction"),
+        "runtime-prune" => Some("prune"),
+        "runtime-auto-title" => Some("auto_title"),
+        _ => None,
+    }
+}
+
+fn set_policy_flag(row: &mut BundleEntry, field: &str, enabled: bool) {
+    if let Some(object) = row.config.as_object_mut() {
+        object.insert(field.to_string(), serde_json::Value::Bool(enabled));
+    } else {
+        row.config = serde_json::json!({ field: enabled });
+    }
+}
+
+const POLICY_PLUGIN_ID: &str = "runtime-policy";
 
 /// 按 [PresetOptions] 加载预设。
 ///

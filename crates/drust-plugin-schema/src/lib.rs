@@ -31,6 +31,7 @@ const RUNTIME_ROWS: &[RowSchema] = &[
     ("runtime-compaction", empty_schema),
     ("runtime-prune", empty_schema),
     ("runtime-auto-title", empty_schema),
+    ("runtime-policy", policy_schema),
     ("runtime-goal", goal_schema),
     ("runtime-workspace", workspace_schema),
     ("runtime-prompt", prompt_schema),
@@ -94,6 +95,31 @@ fn provider_schema() -> Value {
         "model": string("模型名；缺省沿用 RuntimeConfig::model。"),
         "base_url": string("API 端点；缺省使用该 provider 的默认端点。"),
         "api_key": string("API key；缺省时由 provider 工厂回退到环境变量。")
+    }))
+}
+
+fn policy_schema() -> Value {
+    object(json!({
+        "asker": {
+            "type": "boolean",
+            "default": true,
+            "description": "是否提供 AskerService；false 等价于旧 runtime-asker 行缺失。"
+        },
+        "compaction": {
+            "type": "boolean",
+            "default": true,
+            "description": "是否提供 CompactionService；false 等价于旧 runtime-compaction 行缺失。"
+        },
+        "prune": {
+            "type": "boolean",
+            "default": true,
+            "description": "是否提供 PruneService；false 会让 runtime-agent 报缺必需服务。"
+        },
+        "auto_title": {
+            "type": "boolean",
+            "default": true,
+            "description": "是否提供 AutoTitleService；false 等价于旧 runtime-auto-title 行缺失。"
+        }
     }))
 }
 

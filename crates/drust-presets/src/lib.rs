@@ -13,6 +13,8 @@
 //! [load] 只叠层并返回声明式行（[Preset]），不再自建 kernel；工具行由 runtime
 //! 挂到主 kernel，或由 [tool_registry] 为评测等不含 provider 的宿主直接构建工具表。
 //! 行带 `kind`：`tool` 行由本 crate 的工具工厂构建，`runtime` 行由 runtime 工厂注册表装配。
+//! 旧的上下文策略行（`runtime-asker` 等）在层加载时由 [normalize_legacy_layers] 迁移为
+//! 合并后的 `runtime-policy` 行配置；迁移不写文件。
 
 /// 预设加载与装配过程中的错误类型。
 pub mod error;
@@ -36,7 +38,7 @@ pub use inventory::{
 /// 预设加载入口与结果类型。
 pub use preset::{
     builtin_names, layers, load, load_with, locate_failure_in_layers, locate_plugin_line,
-    tool_registry, Preset, PresetOptions,
+    normalize_legacy_layers, tool_registry, Preset, PresetOptions,
 };
 /// 本 crate 内置的工具插件组与工具行工厂入口。
 pub use tools::{

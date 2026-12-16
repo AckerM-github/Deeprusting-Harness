@@ -1,12 +1,12 @@
-//! 拆分后的策略服务各自是独立插件：单独挂载即可提供自己的服务，不依赖其他服务。
+//! 上下文策略合并为 runtime-policy：一插件多服务，行配置开关可单独停用能力。
 
 use std::sync::Arc;
 
 use drust_agent::{ApprovalPolicy, CompactionPolicy, NoUser, PrunePolicy, TitlePolicy};
 use drust_kernel::{Kernel, Mounted};
 use drust_runtime::{
-    ApprovalPlugin, ApprovalService, AskerPlugin, AskerService, AutoTitlePlugin, AutoTitleService,
-    CompactionPlugin, CompactionService, PrunePlugin, PruneService, SandboxPlugin, SandboxService,
+    ApprovalPlugin, ApprovalService, AskerService, AutoTitleService, CompactionService,
+    PolicyPlugin, PruneService, SandboxPlugin, SandboxService,
 };
 
 /// 每个策略插件单独挂载时都能提供自己的类型化服务，且互不依赖。
@@ -40,50 +40,58 @@ fn every_policy_service_is_an_independent_plugin() {
         .is_none());
     drop(kernel);
 
+    // 一个插件提供四种服务；只挂载一次即可全部取到。
     let kernel = Kernel::builder()
-        .mount(Mounted::bare(AskerPlugin::new(AskerService {
-            asker: Some(Arc::new(NoUser)),
-        })))
+        .mount(Mounted::bare(PolicyPlugin::new(
+            Some(AskerService {
+                asker: Some(Arc::new(NoUser)),
+            }),
+            Some(CompactionService {
+                policy: Some(CompactionPolicy::default()),
+            }),
+            Some(PruneService {
+                policy: PrunePolicy::default(),
+            }),
+            Some(AutoTitleService {
+                policy: Some(TitlePolicy::default()),
+            }),
+        )))
         .build()
-        .expect("asker plugin mounts alone");
+        .expect("merged policy plugin mounts alone");
     assert!(kernel
         .get::<AskerService>()
         .expect("asker service")
         .asker
         .is_some());
-    drop(kernel);
-
-    let kernel = Kernel::builder()
-        .mount(Mounted::bare(CompactionPlugin::new(CompactionService {
-            policy: Some(CompactionPolicy::default()),
-        })))
-        .build()
-        .expect("compaction plugin mounts alone");
     assert!(kernel
         .get::<CompactionService>()
         .expect("compaction service")
         .policy
         .is_some());
-    drop(kernel);
-
-    let kernel = Kernel::builder()
-        .mount(Mounted::bare(PrunePlugin::new(PruneService {
-            policy: PrunePolicy::default(),
-        })))
-        .build()
-        .expect("prune plugin mounts alone");
     assert!(kernel.get::<PruneService>().is_some());
-    drop(kernel);
-
-    let kernel = Kernel::builder()
-        .mount(Mounted::bare(AutoTitlePlugin::new(AutoTitleService {
-            policy: Some(TitlePolicy::default()),
-        })))
-        .build()
-        .expect("auto-title plugin mounts alone");
     assert!(kernel
         .get::<AutoTitleService>()
         .expect("auto-title service")
         .policy
         .is_some());
+    drop(kernel);
+
+    // 开关停用的能力不提供；其余仍由同一个插件提供。
+    let kernel = Kernel::builder()
+        .mount(Mounted::bare(PolicyPlugin::new(
+            None,
+            Some(CompactionService {
+                policy: Some(CompactionPolicy::default()),
+            }),
+            Some(PruneService {
+                policy: PrunePolicy::default(),
+            }),
+            None,
+        )))
+        .build()
+        .expect("partial policy plugin mounts alone");
+    assert!(kernel.get::<AskerService>().is_none());
+    assert!(kernel.get::<AutoTitleService>().is_none());
+    assert!(kernel.get::<CompactionService>().is_some());
+    assert!(kernel.get::<PruneService>().is_some());
 }
