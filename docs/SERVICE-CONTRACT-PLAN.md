@@ -1,7 +1,7 @@
 # 服务契约与组合收口实施计划
 
-> 状态：**批次一已实施**（2026-12-16；T1–T4 完成并提交）。批次二/三（provider/session 所有权、
-> HostServices/TurnContext、capability preset 与行合并）仍待设计评审；实施记录见 §10。
+> 状态：**批次一、批次二已实施**（2026-12-16；T1–T4 + provider/session 所有权完成并提交）。
+> 批次三（HostServices/TurnContext、capability preset 与行合并）仍待设计评审；实施记录见 §10 / §11。
 > 基线：P1–P14 插件对齐工作单已完成并删除后的主干；本文是独立后继任务，不回退已有成果。
 > 2026-12-15 / 2026-12-16 讨论沉淀：DSH plugin/service 对比、runtime 行数、去中心化组合、Cordis 语义的 Rust 原生对齐、Rust 开源参考项目。
 
@@ -66,7 +66,7 @@
 |---|---|---|---|
 | `HostPlugin`（内部 `preset-host`） | `ToolHost` | — | — |
 | `tool-fs` / `tool-agent` / `tool-shell` / `tool-web` / `tool-run-code` | — | `ToolHost` | — |
-| `runtime-provider` | `LlmService` | — | — |
+| `runtime-provider` | `LlmService`、`ModelInfoService` | — | — |
 | `runtime-tools` | `ToolsService` | `ToolHost` | — |
 | `runtime-approval` | `ApprovalService` | — | — |
 | `runtime-sandbox` | `SandboxService` | — | — |
@@ -74,15 +74,15 @@
 | `runtime-compaction` | `CompactionService` | — | — |
 | `runtime-prune` | `PruneService` | — | — |
 | `runtime-auto-title` | `AutoTitleService` | — | — |
-| `runtime-team` | `TeamService` | `LlmService`、`ToolsService`、`ApprovalService`、`SandboxService` | `McpService`、`InterceptorService` |
+| `runtime-team` | `TeamService` | `LlmService`、`ModelInfoService`、`SessionHandle`、`ToolsService`、`ApprovalService`、`SandboxService` | `McpService`、`InterceptorService`、`SubagentHooksService` |
 | `runtime-goal` | `GoalService` | — | `SessionService` |
 | `runtime-interceptors` | `InterceptorService` | — | — |
 | `runtime-prompt` | `PromptService` | — | — |
-| `runtime-session` | `SessionService` | — | — |
+| `runtime-session` | `SessionService`、`SessionHandle` | `ModelInfoService` | — |
 | `runtime-workspace` | `WorkspaceService` | — | — |
-| `runtime-telemetry` | `TelemetryService` | — | — |
+| `runtime-telemetry` | `TelemetryService`、`SubagentHooksService` | `ModelInfoService`、`SessionHandle` | — |
 | `runtime-ptc` | `PtcService` | `ToolsService` | `TeamService`、`McpService` |
-| `runtime-agent` | `AgentService` | `LlmService`、`ToolsService`、`PromptService`、`ApprovalService`、`SandboxService`、`PruneService` | `TelemetryService`、`AskerService`、`CompactionService`、`AutoTitleService`、`TeamService`、`PtcService`、`McpService`、`InterceptorService` |
+| `runtime-agent` | `AgentService` | `LlmService`、`ModelInfoService`、`ToolsService`、`PromptService`、`ApprovalService`、`SandboxService`、`PruneService` | `TelemetryService`、`AskerService`、`CompactionService`、`AutoTitleService`、`TeamService`、`PtcService`、`McpService`、`InterceptorService` |
 | `runtime-projection` | `ProjectionService` | — | — |
 | `runtime-mcp` | `McpService` | `ToolHost` | — |
 | `runtime-schedule` | `ScheduleService` | — | — |
@@ -179,9 +179,9 @@
 
 ### 批次二/三（后续方向，先设计评审，不在本次提交）
 
-#### 阶段 C（批次二）：provider / session 所有权归插件
+#### 阶段 C（批次二，已实施）：provider / session 所有权归插件
 
-- 设计草案与待确认决策见 [`PROVIDER-SESSION-OWNERSHIP.md`](PROVIDER-SESSION-OWNERSHIP.md)（2026-12-16 起草，待确认）。
+- 设计草案与决策见 [`PROVIDER-SESSION-OWNERSHIP.md`](PROVIDER-SESSION-OWNERSHIP.md)（2026-12-16 已确认并实施，记录见 §11）。
 - `runtime-provider` 行在 `apply` 中解析/构造 `LlmService` 与模型元信息；`runtime-session` 行打开 store/writer 并提供 `SessionService`（含 session_id/writer 访问）；`BuildEnv` 收缩；headless/桌面从 runtime 取 writer。
 - 必须先设计并测试：`model.selected` 与 session header 的写入顺序；`RuntimeConfig` 注入 seam 优先级；缺 provider 行预检位置；`FsSessionStore`/`MemorySessionStore` 后端选择与行配置；失败回滚；现有 `MissingService`/session/桌面/headless 测试保持。
 - 可能拆 provider、session 两个提交；单独设计文档（ADR）后再动代码。
@@ -258,3 +258,30 @@
   既有 runtime 删行/降级与 headless/CLI/桌面测试；根 workspace fmt/clippy/test 全绿。
 - **后续**：批次二/三保持本文 §5 方向，需单独设计评审后再实施；未在本批改动 provider/session
   构造时序、Runtime 专用字段、runtime 行数或任何事件/日志格式。
+
+## 11. 批次二实施记录（2026-12-16）
+
+批次二按 ADR 最完整方案实施（D1/D2 确认、D3–D8 取完整实现）：
+
+- **新服务契约**：`ModelInfoService`（provider 标签 + 模型名，不含密钥/端点）、`SessionHandle`
+  （session_id + 一次性 writer 槽）、`SubagentHooksService`（子会话 hooks 工厂）；`runtime::services`
+  常量与 `Plugin::provides`/`requires`/`optional_requires` 同步。
+- **Provider**：`ProviderFactory` 解析并构造 provider（注入实例 > 行配置 > `provider_spec` 不变），
+  `ProviderPlugin` 提供 `LlmService` + `ModelInfoService`；`Runtime::assemble_with` 不再解析 provider
+  或改写 `RuntimeConfig.provider_spec/model`；`AgentPlugin`/`TeamPlugin`/`TelemetryPlugin`/`SessionPlugin`
+  在 apply 时读取 `ModelInfoService`（agent/team 还读取 `LlmService`/`SessionHandle`）。
+- **Session**：`SessionFactory` 解析 `SessionRowConfig { backend: fs|memory }`；`SessionPlugin::apply`
+  按 `RuntimeConfig.session_store` 注入 > 行 `backend` > fs 选择 store 并打开会话，提供
+  `SessionService` + `SessionHandle`；`Runtime::from_kernel` 从 handle 取 writer，
+  `take_session_writer` 仍一次性；`runtime-session`/`runtime-provider` 行缺失仍由结构预检按
+  `MissingService { service, row }` 报错。
+- **错误传播**：Session 打开失败经 `KernelError::Apply` 携带原始 `RuntimeError`（同 id 的 Apply 由
+  kernel 保留），`Runtime` 还原 `UnknownSession`/`InvalidSessionId`/`Session` 变体；`KernelError::Apply`
+  的其他失败路径保持既有形状。删除了不再可达的 `RuntimeError::MissingSessionId`。
+- **BuildEnv**：收缩为 `{ config, providers }`；`TeamPlugin`/`TelemetryPlugin` 的 hooks 通过服务读取，
+  `RuntimeConfig.subagent_hooks` 仍为宿主优先级；`TelemetryPlugin` 提供 `SubagentHooksService`。
+- **测试**：新增 `crates/drust-runtime/tests/session_ownership.rs`（memory 后端、注入 store 优先、
+  provider 模型信息、缺少/非法 resume 的 RuntimeError 保持、未知后端、一次性 writer、宿主 hooks 优先）；
+  更新 `runtime/tests/contracts.rs` 与 `assemble.rs`；根 workspace、headless/CLI 与桌面测试通过。
+- **未做/后续**：批次三 HostServices/TurnContext 分层、`Runtime` 收缩、capability preset/inactive 行、
+  纯策略行合并；本批未改 runtime 行 id/数量、预设 TOML、session JSONL/事件格式，未引入动态加载/HMR。

@@ -1,6 +1,7 @@
-# Provider / Session 所有权归插件设计（批次二 ADR，待确认）
+# Provider / Session 所有权归插件设计（批次二 ADR，已实施）
 
-> 状态：**设计草案，待确认**；尚未动代码。属于 `docs/SERVICE-CONTRACT-PLAN.md` 批次二（阶段 C）。
+> 状态：**已确认并实施**（2026-12-16；D1/D2 接受推荐，D3–D8 按最完整方案实现）。属于
+> `docs/SERVICE-CONTRACT-PLAN.md` 批次二（阶段 C）；实施记录见 §5。
 > 目标：让 `runtime-provider` 与 `runtime-session` 真正拥有自己的构造与生命周期，把
 > `Runtime::assemble_with` 从「kernel 前预构造 provider/session」改为「插件在 apply 中构造并提供服务」。
 
@@ -26,7 +27,7 @@
 - 新增「provider/session 之外的构造能力」仍要理解并复制 `assemble_with` 的顺序。
 
 `docs/SERVICE-CONTRACT-PLAN.md` 阶段 C 的目标是把这些所有权归还插件；本文件是该阶段的设计与
-待确认决策。
+决策记录。
 
 ## 1. 目标与非目标
 
@@ -52,7 +53,7 @@
 - 不改 `RuntimeConfig` 中已有的 provider 注入、审批、工具、telemetry、team 等语义（除新增
   provider/session 相关服务/注入 seam）。
 
-## 2. 推荐方案（待确认）
+## 2. 推荐方案（已采纳）
 
 ### 2.1 新增服务契约
 
@@ -102,7 +103,7 @@
 1. 由 `SessionFactory` 持有会话配置（`RuntimeConfig` 的 data_dir/cwd/preset/session_origin/sessions_dir，
    以及可选的注入 store）；`apply` 需要 `ModelInfoService`；
 2. 默认构造 `FsSessionStore::from_config(config, model_info.provider_label, model_info.model)`；
-   如宿主注入了 `SessionStore`（见待确认 D3），使用注入的 store（其 header 字段由注入者负责）；
+   如宿主注入了 `SessionStore`（见 D3），使用注入的 store（其 header 字段由注入者负责）；
 3. 调用 `store.open(&data_dir, config.session_id.as_deref())`，得到 `SessionWriter` 与 `session_id`：
    - 新建会话时 `open` 仍写入 header 与 `model.selected`（保持现有 store 行为与事件顺序）；
    - 恢复已有会话时行为不变（`InvalidSessionId` / `UnknownSession` 错误保持）；
@@ -153,9 +154,9 @@ pub struct BuildEnv {
   `TelemetryPlugin` 提供 `SubagentHooksService`；`TeamPlugin` 通过可选 `ServiceKey` 读取；宿主
   `RuntimeConfig.subagent_hooks` 仍优先；telemetry 行缺失时保持无子代理遥测。若认为该服务过重，
   备选方案是 `TeamPlugin` 继续通过 `RuntimeConfig` 获取宿主 hooks，并仅对 telemetry 自动 hooks 走
-  `SubagentHooksService`（待确认 D7）。
+  `SubagentHooksService`（D7）。
 
-## 3. 需要确认的决策
+## 3. 已确认的决策
 
 > 推荐列在每项前面；如果全部接受，可直接回复「按推荐方案做」。
 
@@ -206,3 +207,34 @@ pub struct BuildEnv {
 **验收方向**：provider/session 不再在 `assemble_with` 中构造；插件 `apply` 真正拥有构造与失败；现有
 runtime/headless/desktop 行为与事件顺序回归全绿；无字符串 DI/动态加载/HMR；新增服务在
 `Runtime::plugin_contracts()` 可见，`Runtime::service::<T>()` 可取。
+
+## 5. 实施记录（2026-12-16）
+
+决策结果与落地：
+
+- **D1/D2**：接受推荐；provider/session 作为同一个协调批次实施，新增
+  `ModelInfoService`、`SessionHandle`、`SubagentHooksService` 三个类型化服务。
+- **D3**：按最完整方案同时做了 `RuntimeConfig.session_store` 注入缝与 `runtime-session` 行配置
+  `backend = "fs" | "memory"`（注入优先于行配置；memory 仅当前 runtime 进程内有效，跨轮共享由宿主
+  注入同一 store）。`drust-plugin-schema` 的 `runtime-session` schema 与 `SessionRowConfig`
+  对齐并有测试。
+- **D4**：保留 provider/session 行缺失的 `RuntimeError::MissingService { service, row }`（装配入口
+  结构性行预检）；会话打开失败由 `SessionPlugin` 以 `KernelError::Apply` 携带原始
+  `RuntimeError`，kernel 保留同 id 的结构化 Apply，runtime 还原 `UnknownSession` /
+  `InvalidSessionId` / `Session` 等原始变体。`TeamPlugin` 不再在 factory 阶段校验 session id；
+  缺失 session 的处理由结构预检与会话打开错误承担。移除了不再可达的 `RuntimeError::MissingSessionId`。
+- **D5**：provider 优先级保持注入实例 > 行配置 > `provider_spec`；注入实例存在时忽略行配置并 warn；
+  `ModelInfoService` 对注入实例用 `provider.name()` + 配置模型名。
+- **D6**：`Runtime` 公共字段/`take_session_writer`/`build`/`assemble_with`/`service`/
+  `plugin_contracts` 保持；未改行 id、预设 TOML、session JSONL/事件格式、runtime 行数。
+- **D7**：`TelemetryPlugin` 在 apply 构造遥测并始终提供 `SubagentHooksService`（宿主
+  `RuntimeConfig.subagent_hooks` 优先；未注入时用 `ModelInfoService` + `SessionHandle` 构造自动
+  hooks）；`TeamPlugin` 通过可选 ServiceKey 读取，telemetry 行缺失时退回宿主注入值。
+- **D8**：未做批次三内容（HostServices/TurnContext、`Runtime` 收缩、capability preset、行合并）。
+- **BuildEnv**：收缩为 `{ config, providers }`；provider/session/model 信息不再预构造进环境。
+- **验证**：`crates/drust-runtime/tests/session_ownership.rs`（memory 后端、注入 store 优先、模型
+  元信息、UnknownSession/InvalidSessionId 保持、未知 backend、一次性 writer、宿主 hooks 优先）、
+  `crates/drust-kernel/tests/contract.rs`（结构化 Apply source 保留）、`runtime/tests/contracts.rs`
+  与既有 headless/CLI/桌面测试；根门禁 fmt/clippy/test --workspace 全绿。
+- **代码提交**：`refactor(runtime): 将 provider 与 session 所有权归还插件`；文档提交：
+  `docs(runtime): 记录 provider/session 所有权迁移`。

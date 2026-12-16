@@ -30,6 +30,7 @@ Agent 循环编译期可替换、循环内类型化拦截链。
 | 类型化服务契约 | `drust-kernel::service` + `drust-runtime::services` | 依赖按 `ServiceKey { name, TypeId }` 解析；行 id 只做配置/排序提示；plugin 不再按 id 依赖 |
 | 显式生命周期 | `drust-kernel::ctx::Scope` | 登记式 `effect` + 逆序 `dispose`，比 fiber 树可测 |
 | 运行时装配即插件 | `drust-runtime` + `drust-presets` + `drust-plugin-schema` | 预设文件是唯一接线处；20 个 runtime 行/工厂，工具行与能力行同挂主 kernel，所有行有 schema |
+| provider/session 所有权 | `runtime-provider` / `runtime-session` + `ModelInfoService`/`SessionHandle` | provider 解析构造由插件工厂拥有，session store/open 由插件 apply 拥有；`BuildEnv` 只剩 config+providers；会话后端 `fs|memory` 行配置 + `session_store` 注入 |
 | provider 候选插件化 | `drust-llm-catalog` + `drust-llm-*` | runtime 不再硬编码厂商列表；新 provider = 新 crate + 候选注册 + 行 |
 | 循环本身是插件 | `drust-agent::agent` + `runtime-agent` | 生产唯一 `AgentLoop` 实现；`Agent` trait / `AgentFactory` 支持装配期替换 |
 | 循环内拦截链 | `drust-agent::interceptor` + `runtime-interceptors` | 固定点 pre_step/before_request/tool_pre/tool_post；有序、可拒绝、快照化、审计事件 |
@@ -142,6 +143,22 @@ capability preset 仍待设计）：
 与 DSH 的边界：对齐「plugin 提供 service、消费方依赖 service、一插件多服务、作用域 effect 清理」；
 不照搬字符串名、动态 loader/HMR、per-agent 动态 Context 与可选 inject 自动跳过。
 
+### 4.6 批次二 provider/session 所有权（已实施）
+
+按 `docs/PROVIDER-SESSION-OWNERSHIP.md` 完成（批次三 HostServices/TurnContext、capability preset 仍待设计）：
+
+- `ProviderFactory` 解析并构造 provider（注入实例 > 行配置 > provider_spec 保持不变），
+  `ProviderPlugin` 提供 `LlmService` + `ModelInfoService`（provider 标签 + 模型名，不含密钥/端点）；
+- `SessionFactory`/`SessionPlugin` 在 `apply` 选择 store（注入 `RuntimeConfig.session_store` > 行
+  `backend = fs|memory` > fs）、打开会话并提供 `SessionService` + `SessionHandle`；`Runtime` 从
+  `SessionHandle` 取 writer，`take_session_writer` 仍一次性；
+- `BuildEnv` 收缩为 `{ config, providers }`；`AgentPlugin`/`TeamPlugin`/`TelemetryPlugin` 在 apply
+  读取 `ModelInfoService`/`SessionHandle`/`LlmService`；`TelemetryPlugin` 提供 `SubagentHooksService`
+  （宿主 `subagent_hooks` 优先）；
+- 缺 provider/session 行的结构预检保留 `MissingService` 错误；session 打开失败经
+  `KernelError::Apply` 携带原始 `RuntimeError`，runtime 还原 `UnknownSession`/`InvalidSessionId`/`Session`；
+- 验证：`runtime/tests/session_ownership.rs`、`runtime/tests/contracts.rs`、既有 runtime/headless/CLI/桌面测试。
+
 ## 5. 仍然开放的差距
 
 不再维护「DSH 有什么我们缺什么」的全量清单——它会立刻过时。判断新差距时用这四条验收标准：
@@ -154,7 +171,7 @@ capability preset 仍待设计）：
 尚未做的架构项（按需再做，不要提前）：
 
 - 单行配置重载已有 `Kernel::reload`；不做运行时 HMR/任意插件热替换（整内核 `dispose` 仍是整体卸载）；
-- 服务契约后续批次：provider/session 所有权归插件、HostServices/TurnContext 分层、capability preset 与纯策略行合并（待设计评审）；
+- 服务契约后续批次：HostServices/TurnContext 分层、capability preset 与纯策略行合并（待设计评审）；
 - 第二存储后端（云形态）与跨设备同步；
 - 父会话团队服务在桌面外的跨轮复用（`RuntimeConfig.team_service` 注入口已有，宿主尚未默认持有）；
 - 动态插件运行时、npm 安装/热重载、客户端 UI 插件运行时：明确非目标。
@@ -164,6 +181,7 @@ capability preset 仍待设计）：
 - 装配入口：`crates/drust-runtime/src/plugin.rs`；`crates/drust-headless/src/run.rs` 只剩入口职责
 - 插件契约：`crates/drust-kernel/src/plugin.rs`；生命周期：`crates/drust-kernel/src/ctx.rs`；bundle：`crates/drust-kernel/src/bundle.rs`
 - 服务契约：`crates/drust-kernel/src/service.rs`、`crates/drust-runtime/src/services.rs`、`crates/drust-presets/src/host.rs`
+- provider/session 所有权：`crates/drust-runtime/src/{factory.rs,plugin.rs,session.rs,telemetry.rs}`；测试 `crates/drust-runtime/tests/session_ownership.rs`
 - 工具：`crates/drust-tools-builtin/src/lib.rs`（16 个）；执行器：`crates/drust-agent/src/executor.rs`
 - 事件：`crates/drust-session/src/event.rs`（40 种）；投影：`crates/drust-projection/src/builtin.rs`（10 个）
 - 提示词：`crates/drust-prompt/src/lib.rs` + `crates/drust-runtime/src/prompt.rs`

@@ -278,7 +278,7 @@ headless 不再自己决定工具集、MCP、委派、沙箱、提示词，也�
 
 | 插件 | id | 依赖（ServiceKey） | 提供（ServiceKey） |
 |---|---|---|---|
-| ProviderPlugin | `runtime-provider` | — | `LlmService` |
+| ProviderPlugin | `runtime-provider` | — | `LlmService`、`ModelInfoService`（provider 标签 + 模型名，不含密钥/端点） |
 | ToolsPlugin | `runtime-tools` | `ToolHost` | `ToolsService`（只收口共享工具表；工具行、MCP、委派分别注册） |
 | ApprovalPlugin | `runtime-approval` | — | `ApprovalService`（审批策略） |
 | SandboxPlugin | `runtime-sandbox` | — | `SandboxService`（后端可选：auto / path-guard / windows，fail-closed） |
@@ -286,11 +286,11 @@ headless 不再自己决定工具集、MCP、委派、沙箱、提示词，也�
 | CompactionPlugin | `runtime-compaction` | — | `CompactionService`（可缺省：删行后关闭压缩） |
 | PrunePlugin | `runtime-prune` | — | `PruneService`（工具结果剪枝策略） |
 | AutoTitlePlugin | `runtime-auto-title` | — | `AutoTitleService`（可缺省：删行后关闭自动标题） |
-| TeamPlugin | `runtime-team` | `LlmService`/`ToolsService`/`ApprovalService`/`SandboxService`（可选 `McpService`/`InterceptorService`） | `TeamService` + subagent/team 委派工具 |
+| TeamPlugin | `runtime-team` | `LlmService`/`ModelInfoService`/`SessionHandle`/`ToolsService`/`ApprovalService`/`SandboxService`（可选 `McpService`/`InterceptorService`/`SubagentHooksService`） | `TeamService` + subagent/team 委派工具 |
 | PromptPlugin | `runtime-prompt` | — | `PromptService`（系统提示 + 每轮上下文） |
-| SessionPlugin | `runtime-session` | — | `SessionService`（会话打开、读取、折叠） |
-| TelemetryPlugin | `runtime-telemetry` | — | `TelemetryService`（遥测 + observer fanout） |
-| AgentPlugin | `runtime-agent` | `LlmService`/`ToolsService`/`PromptService`/`ApprovalService`/`SandboxService`/`PruneService`（可选 `TelemetryService`/`AskerService`/`CompactionService`/`AutoTitleService`/`TeamService`/`PtcService`/`McpService`/`InterceptorService`） | `AgentService`（`Arc<dyn Agent>`） |
+| SessionPlugin | `runtime-session` | `ModelInfoService` | `SessionService`（store 读取/折叠）+ `SessionHandle`（session_id + 一次性 writer 槽）；`apply` 中打开会话；行配置 `backend = fs|memory`，`RuntimeConfig.session_store` 注入优先 |
+| TelemetryPlugin | `runtime-telemetry` | `ModelInfoService`/`SessionHandle` | `TelemetryService`（遥测 + observer fanout）+ `SubagentHooksService`（子会话 hooks 工厂；宿主注入优先） |
+| AgentPlugin | `runtime-agent` | `LlmService`/`ModelInfoService`/`ToolsService`/`PromptService`/`ApprovalService`/`SandboxService`/`PruneService`（可选 `TelemetryService`/`AskerService`/`CompactionService`/`AutoTitleService`/`TeamService`/`PtcService`/`McpService`/`InterceptorService`） | `AgentService`（`Arc<dyn Agent>`） |
 | ProjectionPlugin | `runtime-projection` | — | `ProjectionService` |
 | McpPlugin | `runtime-mcp` | `ToolHost`（可缺省行） | `McpService` + MCP 工具注册进共享 `ToolHost` |
 | WorkspacePlugin | `runtime-workspace` | — | `WorkspaceService`（`workspace_diff` 开关；每轮取 watcher） |
@@ -299,11 +299,14 @@ headless 不再自己决定工具集、MCP、委派、沙箱、提示词，也�
 | SchedulePlugin | `runtime-schedule` | — | `ScheduleService`（规则/持久化/触发编排；桌面宿主保留 ticker） |
 | InterceptorPlugin | `runtime-interceptors` | — | `InterceptorService`（循环内拦截链注册表；可缺省） |
 
-`Runtime::build(&RuntimeConfig)` / `assemble(&RuntimeConfig)` 只做「provider 兜底 → 按行序调用工厂 →
-`Kernel` 按服务契约与排序提示 apply → 从服务表组装 `Runtime`」。装配顺序由 `requires()` 的
-`ServiceKey` 依赖图与 `before`/`after` 行提示拓扑排序保证，写错顺序会被 kernel 直接拒绝；`Runtime`
-保留 kernel 并暴露 agent 等服务，调用方（headless / 桌面）从 `runtime.agent` 取已装配好的循环，
-也可以经 `Runtime::service::<T>()` 按类型读取服务。
+`Runtime::build(&RuntimeConfig)` / `assemble(&RuntimeConfig)` 只做「结构性预检（provider/session 行存在）
+→ 按行序调用工厂 → `Kernel` 按服务契约与排序提示 apply → 从服务表组装 `Runtime`」。provider 的
+解析/构造由 `runtime-provider` 的工厂完成并在 `apply` 安装服务；会话 store 构造与打开在
+`runtime-session` 的 `apply` 完成（`BuildEnv` 只剩 `config` 与 provider 候选表）；装配顺序由
+`requires()` 的 `ServiceKey` 依赖图与
+`before`/`after` 行提示拓扑排序保证，写错顺序会被 kernel 直接拒绝；`Runtime` 保留 kernel 并暴露
+agent 等服务，调用方（headless / 桌面）从 `runtime.agent` 取已装配好的循环，也可以经
+`Runtime::service::<T>()` 按类型读取服务。详见 §2.40。
 
 **Plugin 与 Service 的分工（服务契约）**：预设行 id 是配置 / `plugins.toml` 补丁 / `before` / `after`
 的字符串键；插件间的能力依赖一律用类型化 `ServiceKey { name, TypeId }`（`name` 只作诊断/文档标签）。
@@ -315,8 +318,9 @@ headless 不再自己决定工具集、MCP、委派、沙箱、提示词，也�
 类型声明，条件提供（例如 `TeamPlugin` 在 `subagents=false` 时不 provide）不做强制的 post-apply 校验。
 `Kernel::plugin_contracts()` / `Runtime::plugin_contracts()` 给出已应用插件的只读契约快照（含内部
 `HostPlugin`），供测试与插件页诊断；`Runtime::service::<T>() -> Option<Arc<T>>` 是宿主按类型取服务的
-统一入口。第一批保留 `Runtime` 现有专用字段兼容，后续阶段再把宿主迁移到 `HostServices` /
-`TurnContext` 分层（见 `docs/SERVICE-CONTRACT-PLAN.md`）。
+统一入口。`provider` / `session` 的两个新服务（`ModelInfoService`、`SessionHandle`）与遥测的
+`SubagentHooksService` 也走同一契约；`Runtime` 现有专用字段仍保留兼容，后续阶段再把宿主迁移到
+`HostServices` / `TurnContext` 分层（见 `docs/SERVICE-CONTRACT-PLAN.md`）。
 
 循环本身也是插件：`drust-agent` 定义 `Agent` trait（run / resume / cancel）与装配声明 `AgentSpec`、
 工厂 `AgentFactory`。生产默认只有 `AgentLoopFactory -> AgentLoop` 一套实现；`RuntimeConfig.agent_factory`
@@ -327,8 +331,9 @@ headless 不再自己决定工具集、MCP、委派、沙箱、提示词，也�
 runtime 行。`Runtime::plugin_schemas()` 过滤内部 `HostPlugin`，按应用顺序列出真正行的 schema；
 `drust_presets::inventory` 同样为工具行与 runtime 行填 schema，插件页因此可以编辑全部行。
 
-调用方仍保留两件事，这是边界不是遗漏：provider 怎么造（环境变量/密钥是入口约定）、hooks 怎么接
-（终端/窗口观测是入口职责）。`AgentLoop` 怎么建不再是入口职责。
+调用方仍保留两件事，这是边界不是遗漏：provider 的凭据/配置来源（环境变量/密钥是入口约定）、
+hooks 怎么接（终端/窗口观测是入口职责）。provider 实例本身、session store/writer 与 `AgentLoop`
+怎么建都不再是入口职责。
 
 ### 2.19 权限默认：窗口收紧到工作区
 
@@ -753,6 +758,34 @@ status/restart` 是进程外管理面，直接使用 `drust-mcp` 的 `McpHost`�
 `AgentPlugin` 与 `TeamPlugin` 经 `optional_requires` 取它并注入主循环与子代理（子代理继承同一份
 注册表）；删行时按 `RuntimeConfig.interceptors` 显式注入兜底，否则无拦截器直通。
 
+### 2.40 Provider 与 Session 所有权归插件
+
+`Runtime::assemble_with` 不再在 kernel 之前解析 provider 或打开会话；两者由插件工厂/插件 `apply`
+拥有（`BuildEnv` 收缩为 `{ config, providers }`）：
+
+- **Provider**：`ProviderFactory` 解析 provider 行，优先级保持「注入 `RuntimeConfig.provider` 实例 >
+  provider 行字段 > `RuntimeConfig.provider_spec`」；注入实例存在时忽略行配置并 warn。`ProviderPlugin`
+  在 `apply` 提供 `LlmService` 与 `ModelInfoService`（provider 标签 + 模型名，**不含** api_key/base_url），
+  schema 仍取自命中候选工厂的元数据；`RuntimeConfig` 不再被宿主改写 `provider_spec`/`model`。
+- **Session**：`SessionFactory` 解析 `SessionRowConfig { backend: fs|memory }`；`SessionPlugin` 在
+  `apply` 中要求 `ModelInfoService`，按「`RuntimeConfig.session_store` 注入优先 > 行内 `backend` >
+  默认 fs」构造 store 并打开会话，提供 `SessionService`（store API）与 `SessionHandle`
+  （session_id + 一次性 writer 槽）。`Runtime::from_kernel` 从 `SessionHandle` 取 writer，
+  `Runtime::take_session_writer` 仍只成功一次；MCP 状态事件仍由装配层拿到 writer 后补写。
+  `runtime-session` 是结构性必需行：缺失时 `assemble_with` 在 kernel 前直接报
+  `MissingService { service: "SessionService", row: "runtime-session" }`（provider 行同理报
+  `LlmService`）。会话打开失败（`UnknownSession` / `InvalidSessionId` / `Session`）由
+  `SessionPlugin` 以 `KernelError::Apply` 携带原始 `RuntimeError` 交回；kernel 保留同 id 的结构化
+  Apply，`Runtime` 还原原始 `RuntimeError` 变体。`model.selected` 仍是新会话 header 后第一条事件。
+- **模型/会话信息消费方**：`AgentPlugin`、`TeamPlugin` 在 `apply` 读取 `ModelInfoService`；
+  `TeamPlugin` 还读取 `LlmService` 与 `SessionHandle`；`TelemetryPlugin` 在 `apply` 用
+  `ModelInfoService + SessionHandle` 构造遥测，并提供 `SubagentHooksService`（宿主注入的
+  `RuntimeConfig.subagent_hooks` 优先；`TeamPlugin` 可选读取，telemetry 行缺失时退回宿主注入值）。
+- **不变量**：不改变 preset 行 id / TOML 结构、session JSONL/header 格式、事件种类和顺序；provider
+  候选注册、`RuntimeConfig` 注入 seam、`Runtime::build/assemble_with`/公共字段/
+  `Runtime::service`/`plugin_contracts` 全部保持。后续批次再做 `HostServices`/`TurnContext` 与
+  `Runtime` 缩短；本批不引入动态加载/HMR。
+
 ## 3. 事件与关联
 
 - envelope：`seq / ts / run_id? / turn_id? / step_id? / trace_id?` + `type` + `data`。
@@ -845,15 +878,20 @@ ctx.effect(move || { /* 撤销注册的东西 */ });
 - **一插件多服务**：`provides()` 可返回多个 key，`apply` 可多次 `ctx.provide`；不强制一行一服务。
 - **诊断**：`Kernel::plugin_contracts()` / `Runtime::plugin_contracts()` 给出 id + provides/requires/
   optional_requires 快照（含内部 `HostPlugin`）；`Runtime::service::<T>() -> Option<Arc<T>>` 是宿主
-  按类型取服务的只读入口。`drust-runtime::services` 集中 20 个 runtime 服务常量；`ToolHost` 常量在
-  `drust-presets::host`，由 `HostPlugin` 提供。
+  按类型取服务的只读入口。`drust-runtime::services` 集中 runtime 服务常量（含 `ModelInfoService` /
+  `SessionHandle` / `SubagentHooksService`）；`ToolHost` 常量在 `drust-presets::host`，由 `HostPlugin`
+  提供。
+- **服务所有权**：`runtime-provider` 在工厂/apply 解析并构造 provider，提供 `LlmService` +
+  `ModelInfoService`；`runtime-session` 在 apply 选择 store（注入 `session_store` > 行配置
+  `backend` > fs）、打开会话并提供 `SessionService` + `SessionHandle`；`BuildEnv` 只带 `config` 与
+  provider 候选表。模型/会话信息由消费方在 apply 读取服务，不再由宿主预构造或改写配置。
 - **实现细节**：MSRV 1.85 下 `TypeId::of` 不是 const，因此 `ServiceKey` 以 `fn() -> TypeId` 函数
   指针保存类型身份，`ServiceKey::of::<T>(name)` 仍是 `const fn`，可在静态切片/常量中使用。
 - **与 Cordis 的对齐边界**：对齐「plugin 提供/依赖 service、作用域 effect 清理、配置 schema、一插件
   多服务」的语义，用 Rust 类型系统承载；不对齐字符串服务名、动态 loader/HMR、per-agent 动态
   Context、可选 inject 自动跳过（我们用 `missing_optional` + `Option`/`ctx.get` 显式降级）。
-- **后续方向（未实施）**：薄组合根、`HostServices` / `TurnContext` 所有权分层、provider/session
-  归还插件、capability preset 与纯策略行合并；计划见 `docs/SERVICE-CONTRACT-PLAN.md`。
+- **后续方向（未实施）**：薄组合根收口、`HostServices` / `TurnContext` 所有权分层、capability
+  preset 与纯策略行合并；计划见 `docs/SERVICE-CONTRACT-PLAN.md` 批次三。
 
 ## 5. 工具
 
