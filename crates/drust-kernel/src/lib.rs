@@ -10,6 +10,7 @@ mod ctx;
 mod error;
 mod kernel;
 mod plugin;
+mod service;
 mod validate;
 
 /// 从 bundle 条目与工厂组装插件集合。
@@ -26,4 +27,6 @@ pub use kernel::{
     SkippedPlugin,
 };
 /// 单个插件接口与挂载项。
-pub use plugin::{Mounted, Plugin};
+pub use plugin::{Mounted, Plugin, PluginContract};
+/// 类型化服务契约的身份。
+pub use service::ServiceKey;

@@ -47,6 +47,7 @@ mod plugin;
 mod projection;
 mod prompt;
 mod runtime;
+pub mod services;
 mod session;
 mod telemetry;
 mod tz;

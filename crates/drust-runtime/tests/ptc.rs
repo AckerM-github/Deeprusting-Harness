@@ -16,6 +16,7 @@ use drust_llm::{
     LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest, ToolCall, ToolSpec, Usage,
 };
 use drust_ptc::{CodeResult, CodeRunner, CodeRunnerFactory, CodeRunnerRegistry, ToolBridge};
+use drust_runtime::services::PTC_SERVICE;
 use drust_runtime::{
     ApprovalMode, PtcService, Runtime, RuntimeConfig, RuntimeError, PTC_PLUGIN_ID,
 };
@@ -389,7 +390,7 @@ async fn removing_the_ptc_row_degrades_to_normal_tools() {
         .find(|entry| entry.id == "runtime-agent")
         .expect("runtime-agent reports the missing optional dependency");
     assert!(
-        agent.missing.contains(&PTC_PLUGIN_ID),
+        agent.missing.contains(&PTC_SERVICE.name()),
         "missing list: {:?}",
         agent.missing
     );

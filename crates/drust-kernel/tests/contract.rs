@@ -9,15 +9,40 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use drust_kernel::{
-    Builder, Ctx, KernelError, MissingOptional, Mounted, Plugin, PluginFailure, Result,
+    Builder, Ctx, KernelError, MissingOptional, Mounted, Plugin, PluginFailure, Result, ServiceKey,
 };
+
+struct CacheSvc;
+struct OtherCacheSvc;
+struct FeedSvc;
+struct RawCacheSvc;
+struct GhostSvc;
+struct GreetingSvc;
+struct CounterSvc;
+
+const CACHE: ServiceKey = ServiceKey::of::<CacheSvc>("cache");
+const OTHER_CACHE: ServiceKey = ServiceKey::of::<OtherCacheSvc>("cache");
+const FEED: ServiceKey = ServiceKey::of::<FeedSvc>("feed");
+const RAW_CACHE: ServiceKey = ServiceKey::of::<RawCacheSvc>("raw-cache");
+const GHOST: ServiceKey = ServiceKey::of::<GhostSvc>("ghost");
+const GREETING: ServiceKey = ServiceKey::of::<GreetingSvc>("greeting");
+const COUNTER: ServiceKey = ServiceKey::of::<CounterSvc>("counter");
+const CACHE_KEYS: &[ServiceKey] = &[CACHE];
+const OTHER_CACHE_KEYS: &[ServiceKey] = &[OTHER_CACHE];
+const FEED_KEYS: &[ServiceKey] = &[FEED];
+const RAW_CACHE_KEYS: &[ServiceKey] = &[RAW_CACHE];
+const GHOST_KEYS: &[ServiceKey] = &[GHOST];
+const GREETING_KEYS: &[ServiceKey] = &[GREETING];
+const COUNTER_KEYS: &[ServiceKey] = &[COUNTER];
+/// 同一类型使用一个不同名字的别名；身份应按 TypeId 相同。
+const ALIAS_CACHE_KEYS: &[ServiceKey] = &[ServiceKey::of::<CacheSvc>("cache-alias")];
 
 /// 完全由数据定义的测试插件，每个测试只需描述自己关心的字段。
 struct TestPlugin {
     id: &'static str,
-    requires: &'static [&'static str],
-    optional_requires: &'static [&'static str],
-    provides: &'static [&'static str],
+    requires: &'static [ServiceKey],
+    optional_requires: &'static [ServiceKey],
+    provides: &'static [ServiceKey],
     schema: Option<Value>,
     fail: Option<&'static str>,
 }
@@ -34,17 +59,17 @@ impl TestPlugin {
         }
     }
 
-    fn requires(mut self, names: &'static [&'static str]) -> Self {
+    fn requires(mut self, names: &'static [ServiceKey]) -> Self {
         self.requires = names;
         self
     }
 
-    fn optional(mut self, names: &'static [&'static str]) -> Self {
+    fn optional(mut self, names: &'static [ServiceKey]) -> Self {
         self.optional_requires = names;
         self
     }
 
-    fn provides(mut self, names: &'static [&'static str]) -> Self {
+    fn provides(mut self, names: &'static [ServiceKey]) -> Self {
         self.provides = names;
         self
     }
@@ -66,15 +91,15 @@ impl Plugin for TestPlugin {
         self.id
     }
 
-    fn requires(&self) -> &'static [&'static str] {
+    fn requires(&self) -> &'static [ServiceKey] {
         self.requires
     }
 
-    fn optional_requires(&self) -> &'static [&'static str] {
+    fn optional_requires(&self) -> &'static [ServiceKey] {
         self.optional_requires
     }
 
-    fn provides(&self) -> &'static [&'static str] {
+    fn provides(&self) -> &'static [ServiceKey] {
         self.provides
     }
 
@@ -100,7 +125,7 @@ fn mount(plugin: TestPlugin) -> Mounted {
 fn missing_optional_requirement_applies_the_plugin_and_records_it() {
     let (result, report) = Builder::default()
         .mount(mount(TestPlugin::new("core")))
-        .mount(mount(TestPlugin::new("cache-user").optional(&["cache"])))
+        .mount(mount(TestPlugin::new("cache-user").optional(CACHE_KEYS)))
         .build_report();
 
     // 可选依赖缺失不是跳过、更不是失败：插件照常 apply，自行降级。
@@ -121,21 +146,78 @@ fn missing_optional_requirement_applies_the_plugin_and_records_it() {
 fn satisfied_optional_requirement_orders_the_provider_first() {
     // Provided service name.
     let kernel = Builder::default()
-        .mount(mount(TestPlugin::new("consumer").optional(&["cache"])))
-        .mount(mount(TestPlugin::new("cache").provides(&["cache"])))
+        .mount(mount(TestPlugin::new("consumer").optional(CACHE_KEYS)))
+        .mount(mount(TestPlugin::new("cache").provides(CACHE_KEYS)))
         .build()
         .expect("optional requirement is met");
     assert_eq!(kernel.applied(), &["cache", "consumer"]);
     assert!(kernel.build_report().skipped.is_empty());
     assert!(kernel.build_report().missing_optional.is_empty());
 
-    // A plugin id also satisfies an optional requirement.
+    // 同一个服务类型换一个诊断名字仍然是同一个契约，依赖按 TypeId 满足。
     let kernel = Builder::default()
-        .mount(mount(TestPlugin::new("id-user").optional(&["core"])))
-        .mount(mount(TestPlugin::new("core")))
+        .mount(mount(TestPlugin::new("alias-user").optional(CACHE_KEYS)))
+        .mount(mount(TestPlugin::new("cache").provides(ALIAS_CACHE_KEYS)))
         .build()
-        .expect("plugin id satisfies the optional requirement");
-    assert_eq!(kernel.applied(), &["core", "id-user"]);
+        .expect("the same service type satisfies the requirement regardless of its display name");
+    assert_eq!(kernel.applied(), &["cache", "alias-user"]);
+    assert!(kernel.build_report().missing_optional.is_empty());
+}
+
+#[test]
+fn same_display_name_with_different_types_is_not_the_same_service() {
+    let (result, report) = Builder::default()
+        .mount(mount(
+            TestPlugin::new("consumer").optional(OTHER_CACHE_KEYS),
+        ))
+        .mount(mount(TestPlugin::new("cache").provides(CACHE_KEYS)))
+        .build_report();
+    let kernel = result.expect("missing optional dependencies never fail the build");
+    assert_eq!(kernel.applied(), &["consumer", "cache"]);
+    assert_eq!(
+        report.missing_optional,
+        vec![MissingOptional {
+            id: "consumer",
+            missing: vec!["cache"],
+        }]
+    );
+}
+
+#[test]
+fn duplicate_providers_of_one_service_are_rejected() {
+    let error = Builder::default()
+        .mount(mount(TestPlugin::new("one").provides(CACHE_KEYS)))
+        .mount(mount(TestPlugin::new("two").provides(CACHE_KEYS)))
+        .build()
+        .expect_err("two providers of one service are ambiguous");
+    match error {
+        KernelError::DuplicateService { service, providers } => {
+            assert_eq!(service, "cache");
+            assert_eq!(providers, vec!["one".to_string(), "two".to_string()]);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[test]
+fn plugin_contracts_expose_typed_keys() {
+    let kernel = Builder::default()
+        .mount(mount(TestPlugin::new("provider").provides(CACHE_KEYS)))
+        .mount(mount(
+            TestPlugin::new("consumer")
+                .requires(CACHE_KEYS)
+                .optional(GHOST_KEYS),
+        ))
+        .build()
+        .expect("kernel builds");
+    let contracts = kernel.plugin_contracts();
+    assert_eq!(contracts.len(), 2);
+    assert_eq!(contracts[0].id, "provider");
+    assert_eq!(contracts[0].provides, CACHE_KEYS);
+    assert_eq!(contracts[1].id, "consumer");
+    assert_eq!(contracts[1].requires, CACHE_KEYS);
+    assert_eq!(contracts[1].optional_requires, GHOST_KEYS);
+    assert!(contracts[1].provides.is_empty());
 }
 
 // -- 2. 硬性依赖缺失仍然报错 -------------------------------------------
@@ -143,7 +225,7 @@ fn satisfied_optional_requirement_orders_the_provider_first() {
 #[test]
 fn missing_hard_requirement_is_still_an_error() {
     let error = Builder::default()
-        .mount(mount(TestPlugin::new("needy").requires(&["ghost"])))
+        .mount(mount(TestPlugin::new("needy").requires(GHOST_KEYS)))
         .build()
         .expect_err("a hard requirement must be mounted");
     match error {
@@ -160,8 +242,12 @@ fn a_missing_optional_dependency_does_not_break_hard_dependents() {
     // 旧语义里 feeder 会被跳过，needy 的硬依赖因此消失；新语义里 feeder 照常
     // apply，硬依赖始终满足。
     let kernel = Builder::default()
-        .mount(mount(TestPlugin::new("feeder").optional(&["ghost"])))
-        .mount(mount(TestPlugin::new("needy").requires(&["feeder"])))
+        .mount(mount(
+            TestPlugin::new("feeder")
+                .optional(GHOST_KEYS)
+                .provides(FEED_KEYS),
+        ))
+        .mount(mount(TestPlugin::new("needy").requires(FEED_KEYS)))
         .build()
         .expect("the feeder still applies, so the hard requirement is met");
     assert_eq!(kernel.applied(), &["feeder", "needy"]);
@@ -179,10 +265,10 @@ fn missing_optional_dependencies_are_reported_per_plugin() {
     let (result, report) = Builder::default()
         .mount(mount(
             TestPlugin::new("feeder")
-                .optional(&["raw-cache"])
-                .provides(&["feed"]),
+                .optional(RAW_CACHE_KEYS)
+                .provides(FEED_KEYS),
         ))
-        .mount(mount(TestPlugin::new("reader").optional(&["feed"])))
+        .mount(mount(TestPlugin::new("reader").optional(FEED_KEYS)))
         .build_report();
 
     let kernel = result.expect("optional dependencies never fail the build");
@@ -204,7 +290,7 @@ fn missing_optional_dependencies_are_reported_per_plugin() {
 fn ordering_hints_still_apply_when_an_optional_dependency_is_missing() {
     let kernel = Builder::default()
         .mount(mount(TestPlugin::new("core")))
-        .mount(mount(TestPlugin::new("skipme").optional(&["ghost"])))
+        .mount(mount(TestPlugin::new("skipme").optional(GHOST_KEYS)))
         .mount(mount(TestPlugin::new("after")))
         .order_hint("", "skipme")
         .build()
@@ -421,8 +507,8 @@ impl Plugin for RawProvider {
         "raw-provider"
     }
 
-    fn provides(&self) -> &'static [&'static str] {
-        &["greeting"]
+    fn provides(&self) -> &'static [ServiceKey] {
+        GREETING_KEYS
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> Result<()> {
@@ -441,8 +527,8 @@ impl Plugin for RawConsumer {
         "raw-consumer"
     }
 
-    fn optional_requires(&self) -> &'static [&'static str] {
-        &["greeting"]
+    fn optional_requires(&self) -> &'static [ServiceKey] {
+        GREETING_KEYS
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> Result<()> {
@@ -496,8 +582,8 @@ impl Plugin for AnyProvider {
         "any-provider"
     }
 
-    fn provides(&self) -> &'static [&'static str] {
-        &["counter"]
+    fn provides(&self) -> &'static [ServiceKey] {
+        COUNTER_KEYS
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> Result<()> {
@@ -515,8 +601,8 @@ impl Plugin for AnyConsumer {
         "any-consumer"
     }
 
-    fn optional_requires(&self) -> &'static [&'static str] {
-        &["counter"]
+    fn optional_requires(&self) -> &'static [ServiceKey] {
+        COUNTER_KEYS
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> Result<()> {

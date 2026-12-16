@@ -13,14 +13,15 @@
 
 use std::sync::Arc;
 
-use drust_kernel::{Ctx, Plugin};
+use drust_kernel::{Ctx, Plugin, ServiceKey};
 use drust_mcp::{McpHost, McpServerStatus, McpSettings, StateChange};
-use drust_presets::{ToolHost, HOST_PLUGIN_ID};
+use drust_presets::{ToolHost, TOOL_HOST_SERVICE};
 use drust_tools::Registry;
 use serde_json::Value;
 
 use crate::config::{RuntimeConfig, RuntimeError};
 use crate::plugin::{apply_error, MCP_PLUGIN_ID};
+use crate::services::MCP_SERVICE;
 
 /// MCP 宿主：一个进程里只建一次，状态与重连对调用方可见。
 pub struct McpRuntime {
@@ -180,9 +181,13 @@ impl Plugin for McpPlugin {
         drust_plugin_schema::runtime_row_schema(MCP_PLUGIN_ID)
     }
 
-    fn requires(&self) -> &'static [&'static str] {
+    fn provides(&self) -> &'static [ServiceKey] {
+        &[MCP_SERVICE]
+    }
+
+    fn requires(&self) -> &'static [ServiceKey] {
         // 工具注册进共享宿主；宿主由 preset-host 插件提供。
-        &[HOST_PLUGIN_ID]
+        &[TOOL_HOST_SERVICE]
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {

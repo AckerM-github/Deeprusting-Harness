@@ -9,13 +9,13 @@
 use std::path::PathBuf;
 
 use drust_agent::{Agent, RunResult};
-use drust_kernel::{Ctx, Plugin};
+use drust_kernel::{Ctx, Plugin, ServiceKey};
 use drust_session::{GoalState, RunStatus, SessionWriter};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::config::{RuntimeConfig, RuntimeError};
-use crate::plugin::SESSION_PLUGIN_ID;
+use crate::services::{GOAL_SERVICE, SESSION_SERVICE};
 use crate::session::SessionService;
 use crate::workspace::WorkspaceWatch;
 
@@ -103,8 +103,12 @@ impl Plugin for GoalPlugin {
         drust_plugin_schema::runtime_row_schema(GOAL_PLUGIN_ID)
     }
 
-    fn optional_requires(&self) -> &'static [&'static str] {
-        &[SESSION_PLUGIN_ID]
+    fn provides(&self) -> &'static [ServiceKey] {
+        &[GOAL_SERVICE]
+    }
+
+    fn optional_requires(&self) -> &'static [ServiceKey] {
+        &[SESSION_SERVICE]
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> drust_kernel::Result<()> {

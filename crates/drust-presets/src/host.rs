@@ -7,7 +7,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use drust_kernel::{Ctx, Plugin, Result as KernelResult};
+use drust_kernel::{Ctx, Plugin, Result as KernelResult, ServiceKey};
 use drust_tools::Registry;
 use serde_json::Value;
 
@@ -15,6 +15,9 @@ use crate::PresetError;
 
 /// 提供 [ToolHost] 的宿主插件 id；工具插件都显式依赖它。
 pub const HOST_PLUGIN_ID: &str = "preset-host";
+
+/// `ToolHost` 的类型化服务契约；工具行与 runtime 的 tools/MCP 插件共用。
+pub const TOOL_HOST_SERVICE: ServiceKey = ServiceKey::of::<ToolHost>("ToolHost");
 
 /// 持有工具表的 kernel 服务，工具插件都往这里注册。
 ///
@@ -65,6 +68,10 @@ pub struct HostPlugin;
 impl Plugin for HostPlugin {
     fn id(&self) -> &'static str {
         HOST_PLUGIN_ID
+    }
+
+    fn provides(&self) -> &'static [ServiceKey] {
+        &[TOOL_HOST_SERVICE]
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> KernelResult<()> {

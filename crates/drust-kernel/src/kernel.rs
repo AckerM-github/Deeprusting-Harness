@@ -6,14 +6,15 @@
 //! [`Scope`]，清理按插件应用逆序、插件内按注册逆序执行，并且服务表要等清理全部
 //! 跑完才清空；内核保留每个已应用插件的实例与生效配置，因此可以只重载一个插件。
 
-use std::collections::{HashMap, HashSet};
+use std::any::TypeId;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::Value;
 
 use crate::ctx::{Ctx, Scope, Services};
 use crate::error::{KernelError, Result};
-use crate::plugin::{Mounted, Plugin};
+use crate::plugin::{Mounted, Plugin, PluginContract};
 use crate::validate;
 
 /// 一个已应用插件：实例、生效配置、独立作用域与构建时的 schema。
@@ -95,6 +96,23 @@ impl Kernel {
         self.plugins
             .iter()
             .map(|record| (record.plugin.id(), record.schema.clone()))
+            .collect()
+    }
+
+    /// 已应用插件的服务契约快照，按应用顺序。
+    ///
+    /// 返回每个插件声明的 `provides` / `requires` / `optional_requires`；这是
+    /// 只读诊断，不参与运行期依赖判断。插件是构建时的静态集合，因此返回的
+    /// slice 都是 `'static` 的。
+    pub fn plugin_contracts(&self) -> Vec<PluginContract> {
+        self.plugins
+            .iter()
+            .map(|record| PluginContract {
+                id: record.plugin.id(),
+                provides: record.plugin.provides(),
+                requires: record.plugin.requires(),
+                optional_requires: record.plugin.optional_requires(),
+            })
             .collect()
     }
 
@@ -231,8 +249,7 @@ pub struct SkippedPlugin {
 pub struct MissingOptional {
     /// 插件 id。
     pub id: &'static str,
-    /// 插件声明了、但既没有插件在 `provides` 中提供、也不是任何已挂载插件 id 的
-    /// 可选依赖名。
+    /// 插件声明了、但没有插件在 `provides` 中提供（按类型身份）的可选依赖名。
     pub missing: Vec<&'static str>,
 }
 
@@ -268,6 +285,14 @@ struct OrderHint {
     before: Option<&'static str>,
     /// 必须排在本插件之前的 id，可能没有。
     after: Option<&'static str>,
+}
+
+/// 一个已挂载插件提供的服务及其在 entries 中的位置。
+#[derive(Clone, Copy)]
+struct ProviderRef {
+    index: usize,
+    /// 提供方声明该服务时使用的可读名字（用于诊断）。
+    name: &'static str,
 }
 
 /// 一个挂载条目：插件实例、配置，以及它是否为关键行。
@@ -438,17 +463,14 @@ impl Builder {
             }
         }
 
+        // 服务依赖按类型身份解析：先建立提供方表，重复提供直接中止构建。
+        let providers = match collect_providers(&entries) {
+            Ok(providers) => providers,
+            Err(error) => return (Err(error), report),
+        };
+
         // 可选依赖缺失不再跳过插件（设计：插件照常 apply，自行用 ctx.get 判断
-        // 能力是否可用），内核只把缺失名字记进报告。名字被某个插件的 provides
-        // 声明、或恰好是某个已挂载插件的 id，就算满足。
-        let provided: HashSet<&'static str> = entries
-            .iter()
-            .flat_map(|entry| entry.mounted.plugin.provides().iter().copied())
-            .collect();
-        let mounted_ids: HashSet<&'static str> = entries
-            .iter()
-            .map(|entry| entry.mounted.plugin.id())
-            .collect();
+        // 能力是否可用），内核只把缺失名字记进报告。契约的 key 按 TypeId 匹配。
         let missing_optional: HashMap<&'static str, Vec<&'static str>> = entries
             .iter()
             .filter_map(|entry| {
@@ -456,8 +478,8 @@ impl Builder {
                 let missing: Vec<&'static str> = plugin
                     .optional_requires()
                     .iter()
-                    .copied()
-                    .filter(|name| !provided.contains(name) && !mounted_ids.contains(name))
+                    .filter(|key| !providers.contains_key(&key.type_id()))
+                    .map(|key| key.name())
                     .collect();
                 (!missing.is_empty()).then(|| (plugin.id(), missing))
             })
@@ -469,11 +491,11 @@ impl Builder {
         }
         for entry in &entries {
             for requirement in entry.mounted.plugin.requires() {
-                if !by_id.contains_key(requirement) {
+                if !providers.contains_key(&requirement.type_id()) {
                     return (
                         Err(KernelError::UnknownRequirement {
                             plugin: entry.mounted.plugin.id().to_string(),
-                            missing: (*requirement).to_string(),
+                            missing: requirement.name().to_string(),
                         }),
                         report,
                     );
@@ -481,7 +503,7 @@ impl Builder {
             }
         }
 
-        let order = match resolve_order(&entries, &by_id, &hints) {
+        let order = match resolve_order(&entries, &by_id, &providers, &hints) {
             Ok(order) => order,
             Err(error) => return (Err(error), report),
         };
@@ -586,9 +608,42 @@ impl std::fmt::Display for ApplyFailure {
 
 impl std::error::Error for ApplyFailure {}
 
+/// 建立服务提供方表：同一个 `TypeId` 只能由一个插件声明提供。
+///
+/// 同一插件重复声明同一个 key 视为冗余声明并忽略；两个不同插件声明同一类型
+/// 则报 [`KernelError::DuplicateService`]，避免静默覆盖让依赖落到不确定的提供方。
+fn collect_providers(entries: &[MountedEntry]) -> Result<HashMap<TypeId, ProviderRef>> {
+    let mut providers: HashMap<TypeId, ProviderRef> = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        for key in entry.mounted.plugin.provides() {
+            if let Some(existing) = providers.get(&key.type_id()).copied() {
+                if existing.index != index {
+                    return Err(KernelError::DuplicateService {
+                        service: existing.name.to_string(),
+                        providers: vec![
+                            entries[existing.index].mounted.plugin.id().to_string(),
+                            entry.mounted.plugin.id().to_string(),
+                        ],
+                    });
+                }
+                continue;
+            }
+            providers.insert(
+                key.type_id(),
+                ProviderRef {
+                    index,
+                    name: key.name(),
+                },
+            );
+        }
+    }
+    Ok(providers)
+}
+
 fn resolve_order(
     entries: &[MountedEntry],
     by_id: &HashMap<&'static str, usize>,
+    providers: &HashMap<TypeId, ProviderRef>,
     hints: &[OrderHint],
 ) -> Result<Vec<usize>> {
     #[derive(Clone, Copy, PartialEq)]
@@ -604,33 +659,23 @@ fn resolve_order(
     let mut dependencies: Vec<Vec<usize>> = vec![Vec::new(); entries.len()];
     for (index, entry) in entries.iter().enumerate() {
         for requirement in entry.mounted.plugin.requires() {
-            let dependency =
-                by_id
-                    .get(*requirement)
-                    .ok_or_else(|| KernelError::UnknownRequirement {
-                        plugin: entry.mounted.plugin.id().to_string(),
-                        missing: (*requirement).to_string(),
-                    })?;
-            dependencies[index].push(*dependency);
+            let dependency = providers.get(&requirement.type_id()).ok_or_else(|| {
+                KernelError::UnknownRequirement {
+                    plugin: entry.mounted.plugin.id().to_string(),
+                    missing: requirement.name().to_string(),
+                }
+            })?;
+            dependencies[index].push(dependency.index);
         }
     }
 
     // 已满足的可选依赖同样让提供方排在使用方之前，效果与硬性依赖一致；未满足
     // 的可选依赖不加边（插件照常应用，自行判断能力是否可用）。
-    let mut providers: HashMap<&'static str, usize> = HashMap::new();
-    for (index, entry) in entries.iter().enumerate() {
-        for name in entry.mounted.plugin.provides() {
-            providers.entry(*name).or_insert(index);
-        }
-    }
     for (index, entry) in entries.iter().enumerate() {
         for requirement in entry.mounted.plugin.optional_requires() {
-            let provider = providers
-                .get(*requirement)
-                .or_else(|| by_id.get(*requirement));
-            if let Some(&dependency) = provider {
-                if dependency != index {
-                    dependencies[index].push(dependency);
+            if let Some(provider) = providers.get(&requirement.type_id()) {
+                if provider.index != index {
+                    dependencies[index].push(provider.index);
                 }
             }
         }
@@ -730,15 +775,29 @@ mod tests {
     //! 与单插件热重载。
     use super::*;
     use crate::plugin::Plugin;
+    use crate::service::ServiceKey;
     use parking_lot::Mutex;
     use serde_json::{json, Value};
+
+    struct SvcA;
+    struct SvcB;
+    struct SvcNone;
+    const A: ServiceKey = ServiceKey::of::<SvcA>("a");
+    const B: ServiceKey = ServiceKey::of::<SvcB>("b");
+    const NOPE: ServiceKey = ServiceKey::of::<SvcNone>("nope");
+    const REQ_A: &[ServiceKey] = &[A];
+    const REQ_B: &[ServiceKey] = &[B];
+    const REQ_NOPE: &[ServiceKey] = &[NOPE];
+    const PROV_A: &[ServiceKey] = &[A];
+    const PROV_B: &[ServiceKey] = &[B];
 
     #[derive(Default)]
     struct Recorder(Mutex<Vec<&'static str>>);
 
     struct Mark {
         id: &'static str,
-        needs: &'static [&'static str],
+        needs: &'static [ServiceKey],
+        provides: &'static [ServiceKey],
         fails: bool,
     }
 
@@ -746,8 +805,11 @@ mod tests {
         fn id(&self) -> &'static str {
             self.id
         }
-        fn requires(&self) -> &'static [&'static str] {
+        fn requires(&self) -> &'static [ServiceKey] {
             self.needs
+        }
+        fn provides(&self) -> &'static [ServiceKey] {
+            self.provides
         }
         fn schema(&self) -> Option<Value> {
             Some(json!({"type": "object"}))
@@ -765,8 +827,25 @@ mod tests {
         }
     }
 
-    fn mark(id: &'static str, needs: &'static [&'static str], fails: bool) -> Mounted {
-        Mounted::with_config(Mark { id, needs, fails }, json!({"id": id}))
+    fn mark(id: &'static str, needs: &'static [ServiceKey], fails: bool) -> Mounted {
+        mark_with(id, needs, &[], fails)
+    }
+
+    fn mark_with(
+        id: &'static str,
+        needs: &'static [ServiceKey],
+        provides: &'static [ServiceKey],
+        fails: bool,
+    ) -> Mounted {
+        Mounted::with_config(
+            Mark {
+                id,
+                needs,
+                provides,
+                fails,
+            },
+            json!({"id": id}),
+        )
     }
 
     fn recorder_plugin() -> Mounted {
@@ -788,9 +867,9 @@ mod tests {
     fn dependencies_apply_before_dependents() {
         let kernel = Builder::default()
             .mount(recorder_plugin())
-            .mount(mark("c", &["b"], false))
-            .mount(mark("b", &["a"], false))
-            .mount(mark("a", &[], false))
+            .mount(mark("c", REQ_B, false))
+            .mount(mark_with("b", REQ_A, PROV_B, false))
+            .mount(mark_with("a", &[], PROV_A, false))
             .build()
             .expect("kernel builds");
 
@@ -802,7 +881,7 @@ mod tests {
     #[test]
     fn unknown_requirement_is_rejected() {
         let error = Builder::default()
-            .mount(mark("a", &["nope"], false))
+            .mount(mark("a", REQ_NOPE, false))
             .build()
             .expect_err("must fail");
         assert!(matches!(
@@ -814,8 +893,8 @@ mod tests {
     #[test]
     fn cycles_are_rejected() {
         let error = Builder::default()
-            .mount(mark("a", &["b"], false))
-            .mount(mark("b", &["a"], false))
+            .mount(mark_with("a", REQ_B, PROV_A, false))
+            .mount(mark_with("b", REQ_A, PROV_B, false))
             .build()
             .expect_err("must fail");
         assert!(matches!(error, KernelError::Cycle(_)));

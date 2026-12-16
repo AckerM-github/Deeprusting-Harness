@@ -1,6 +1,6 @@
 //! 插件的定义。
 //!
-//! 一个插件由五部分组成（对齐 DSH）：稳定 id、硬依赖列表、可选依赖列表、
+//! 一个插件由五部分组成（对齐 DSH）：稳定 id、硬依赖服务列表、可选依赖服务列表、
 //! 配置 JSON Schema，以及通过 [`Ctx`] 注册服务、工具或钩子的 `apply`。
 //! 本文件只定义接口与挂载容器，不负责依赖排序（`kernel`）与配置校验
 //! （`validate`）。
@@ -9,40 +9,42 @@ use serde_json::Value;
 
 use crate::ctx::Ctx;
 use crate::error::Result;
+use crate::service::ServiceKey;
 
 /// 一个能力单元：内核装配与依赖排序的最小单位。
 pub trait Plugin: Send + Sync {
     /// 稳定 id，用于配置与诊断输出。
     fn id(&self) -> &'static str;
 
-    /// 必须先于本插件应用的插件 id。
+    /// 必须先于本插件应用的 service 契约。
     ///
     /// 硬依赖缺失会直接中止构建；若插件缺少某项能力仍能工作，改用
     /// [`Plugin::optional_requires`]。
-    fn requires(&self) -> &'static [&'static str] {
+    fn requires(&self) -> &'static [ServiceKey] {
         &[]
     }
 
-    /// 本插件可以使用、但不强求存在的服务名。
+    /// 本插件可以使用、但不强求存在的 service 契约。
     ///
-    /// 名字满足的条件：其他插件在 [`Plugin::provides`] 里声明了它，或者它本身
-    /// 是一个已挂载插件的 id。不满足时内核**不会跳过本插件**：插件照常 `apply`，
-    /// 自行用 [`Ctx::get`](crate::Ctx::get) 判断能力是否可用并选择降级行为；
-    /// 缺失的名字记进 [`BuildReport::missing_optional`](crate::BuildReport)，
-    /// 绝不让构建失败。
+    /// 满足的条件：其他插件在 [`Plugin::provides`] 里声明了同一 `TypeId`。不满足
+    /// 时内核**不会跳过本插件**：插件照常 `apply`，自行用
+    /// [`Ctx::get`](crate::Ctx::get) 判断能力是否可用并选择降级行为；缺失的可读
+    /// 名字记进 [`BuildReport::missing_optional`](crate::BuildReport)，绝不让构建
+    /// 失败。
     ///
     /// 满足的可选依赖和硬依赖一样，会把对应提供方排在本插件之前；不满足时只是
     /// 不加排序边。
-    fn optional_requires(&self) -> &'static [&'static str] {
+    fn optional_requires(&self) -> &'static [ServiceKey] {
         &[]
     }
 
-    /// 本插件应用后会注册的服务名。
+    /// 本插件应用后提供的 service 契约。
     ///
-    /// 内核用它匹配其他插件的可选依赖，宿主也可用于诊断与设置页。这些名字是
-    /// 声明式的：不要求真的通过 [`Ctx::provide_raw`](crate::Ctx::provide_raw)
-    /// 注册，虽然那是共享裸服务的常规做法。
-    fn provides(&self) -> &'static [&'static str] {
+    /// 内核用它匹配其他插件的 `requires`/`optional_requires` 并决定应用顺序；
+    /// 宿主也用于诊断与设置页。声明按 `TypeId` 匹配，`name` 只作可读标签。声明
+    /// 是否与实际通过 [`Ctx::provide`](crate::Ctx::provide) 写入的类型化服务一致，
+    /// 由插件实现与装配测试负责（内核不做强制校验，以支持条件提供）。
+    fn provides(&self) -> &'static [ServiceKey] {
         &[]
     }
 
@@ -53,6 +55,19 @@ pub trait Plugin: Send + Sync {
 
     /// 注册本插件贡献的全部能力。
     fn apply(&self, ctx: &Ctx, config: &Value) -> Result<()>;
+}
+
+/// 一个已应用插件的服务契约快照，供宿主诊断与测试读取。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PluginContract {
+    /// 插件 id。
+    pub id: &'static str,
+    /// 本插件声明的服务契约。
+    pub provides: &'static [ServiceKey],
+    /// 本插件的硬依赖服务契约。
+    pub requires: &'static [ServiceKey],
+    /// 本插件的可选依赖服务契约。
+    pub optional_requires: &'static [ServiceKey],
 }
 
 /// 挂载进内核的插件及其配置。

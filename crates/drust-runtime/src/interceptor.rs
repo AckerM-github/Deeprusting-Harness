@@ -12,8 +12,10 @@
 use std::sync::Arc;
 
 use drust_agent::InterceptorRegistry;
-use drust_kernel::{Ctx, Plugin, Result};
+use drust_kernel::{Ctx, Plugin, Result, ServiceKey};
 use serde_json::Value;
+
+use crate::services::INTERCEPTOR_SERVICE;
 
 /// 拦截器服务插件行/工厂的建议 id，与预设里的 runtime 行对应。
 pub const INTERCEPTOR_PLUGIN_ID: &str = "runtime-interceptors";
@@ -60,6 +62,10 @@ impl Plugin for InterceptorPlugin {
 
     fn schema(&self) -> Option<Value> {
         drust_plugin_schema::runtime_row_schema(INTERCEPTOR_PLUGIN_ID)
+    }
+
+    fn provides(&self) -> &'static [ServiceKey] {
+        &[INTERCEPTOR_SERVICE]
     }
 
     fn apply(&self, ctx: &Ctx, _config: &Value) -> Result<()> {

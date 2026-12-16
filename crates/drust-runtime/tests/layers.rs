@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use drust_agent::{ApprovalPolicy, BudgetLimits, CompactionPolicy, NoUser, TitlePolicy};
 use drust_kernel::{Bundle, BundleError, KernelError};
 use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest, ToolCall, Usage};
+use drust_runtime::services::{APPROVAL_SERVICE, MCP_SERVICE, PRUNE_SERVICE, SANDBOX_SERVICE};
 use drust_runtime::{
     Runtime, RuntimeConfig, RuntimeError, AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID,
     AUTO_TITLE_PLUGIN_ID, COMPACTION_PLUGIN_ID, GOAL_PLUGIN_ID, MCP_PLUGIN_ID, PRUNE_PLUGIN_ID,
@@ -590,7 +591,7 @@ async fn removing_the_mcp_row_removes_the_service_and_keeps_the_rest_running() {
         .find(|entry| entry.id == AGENT_PLUGIN_ID)
         .expect("the agent reports its missing optional capabilities");
     assert!(
-        agent_missing.missing.contains(&MCP_PLUGIN_ID),
+        agent_missing.missing.contains(&MCP_SERVICE.name()),
         "the missing MCP row must be reported explicitly: {}",
         agent_missing.missing.join(", ")
     );
@@ -856,24 +857,25 @@ async fn removing_optional_policy_rows_degrades_explicitly() {
 async fn removing_a_required_policy_row_fails_with_a_missing_requirement() {
     let dir = tempfile::tempdir().unwrap();
     let merged = standard_merged(dir.path());
-    for missing in [APPROVAL_PLUGIN_ID, SANDBOX_PLUGIN_ID, PRUNE_PLUGIN_ID] {
-        let bundle = without_row(merged.clone(), missing);
+    for (missing_row, service) in [
+        (APPROVAL_PLUGIN_ID, APPROVAL_SERVICE.name()),
+        (SANDBOX_PLUGIN_ID, SANDBOX_SERVICE.name()),
+        (PRUNE_PLUGIN_ID, PRUNE_SERVICE.name()),
+    ] {
+        let bundle = without_row(merged.clone(), missing_row);
         let error = Runtime::assemble_with(&base_config(dir.path()), &[bundle])
             .await
             .expect_err("an agent without its required capability must fail");
         match error {
-            RuntimeError::Kernel(KernelError::UnknownRequirement {
-                plugin,
-                missing: row,
-            }) => {
+            RuntimeError::Kernel(KernelError::UnknownRequirement { plugin, missing }) => {
                 // runtime-agent 与 runtime-team 都依赖这些关键策略行，先报哪一个都算明确。
                 assert!(
                     plugin == AGENT_PLUGIN_ID || plugin == TEAM_PLUGIN_ID,
                     "unexpected requiring plugin: {plugin}"
                 );
-                assert_eq!(row, missing);
+                assert_eq!(missing, service);
             }
-            other => panic!("unexpected error for {missing}: {other}"),
+            other => panic!("unexpected error for {missing_row}: {other}"),
         }
     }
 }

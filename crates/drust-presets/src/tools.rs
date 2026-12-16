@@ -7,7 +7,9 @@
 
 use std::sync::Arc;
 
-use drust_kernel::{Ctx, KernelError, Plugin, Registry as FactoryRegistry, Result as KernelResult};
+use drust_kernel::{
+    Ctx, KernelError, Plugin, Registry as FactoryRegistry, Result as KernelResult, ServiceKey,
+};
 use drust_ptc::RunCodeTool;
 use drust_tools::{Result as ToolResult, Tool, ToolContext, ToolOutcome};
 use drust_tools_builtin::{
@@ -16,7 +18,7 @@ use drust_tools_builtin::{
 };
 use serde_json::{json, Value};
 
-use crate::host::{ToolHost, HOST_PLUGIN_ID};
+use crate::host::{ToolHost, TOOL_HOST_SERVICE};
 
 /// 文件工具组的插件 id。
 const FS_PLUGIN_ID: &str = "tool-fs";
@@ -71,8 +73,8 @@ impl Plugin for FsTools {
         FS_PLUGIN_ID
     }
 
-    fn requires(&self) -> &'static [&'static str] {
-        &[HOST_PLUGIN_ID]
+    fn requires(&self) -> &'static [ServiceKey] {
+        &[TOOL_HOST_SERVICE]
     }
 
     fn schema(&self) -> Option<Value> {
@@ -147,8 +149,8 @@ impl Plugin for ShellTools {
         SHELL_PLUGIN_ID
     }
 
-    fn requires(&self) -> &'static [&'static str] {
-        &[HOST_PLUGIN_ID]
+    fn requires(&self) -> &'static [ServiceKey] {
+        &[TOOL_HOST_SERVICE]
     }
 
     fn schema(&self) -> Option<Value> {
@@ -214,8 +216,8 @@ impl Plugin for AgentTools {
         AGENT_PLUGIN_ID
     }
 
-    fn requires(&self) -> &'static [&'static str] {
-        &[HOST_PLUGIN_ID]
+    fn requires(&self) -> &'static [ServiceKey] {
+        &[TOOL_HOST_SERVICE]
     }
 
     fn schema(&self) -> Option<Value> {
@@ -282,8 +284,8 @@ impl Plugin for WebTools {
         WEB_PLUGIN_ID
     }
 
-    fn requires(&self) -> &'static [&'static str] {
-        &[HOST_PLUGIN_ID]
+    fn requires(&self) -> &'static [ServiceKey] {
+        &[TOOL_HOST_SERVICE]
     }
 
     fn schema(&self) -> Option<Value> {
@@ -344,8 +346,8 @@ impl Plugin for RunCodeTools {
         RUN_CODE_PLUGIN_ID
     }
 
-    fn requires(&self) -> &'static [&'static str] {
-        &[HOST_PLUGIN_ID]
+    fn requires(&self) -> &'static [ServiceKey] {
+        &[TOOL_HOST_SERVICE]
     }
 
     fn schema(&self) -> Option<Value> {

@@ -275,6 +275,14 @@ impl Runtime {
         self.kernel.build_report()
     }
 
+    /// 已应用插件（含内部 HostPlugin）的服务契约快照，按应用顺序。
+    ///
+    /// 每个条目给出插件 id 与它声明的 `provides` / `requires` /
+    /// `optional_requires`；这是诊断入口，不改变运行期依赖解析。
+    pub fn plugin_contracts(&self) -> Vec<drust_kernel::PluginContract> {
+        self.kernel.plugin_contracts()
+    }
+
     /// 每个插件行按执行顺序的配置 schema（工具行与 runtime 行；内部 HostPlugin 不在
     /// 此列）。runtime 行在装配期已被要求必须有 schema，因此正常情况下每一项都是
     /// Some；没有 schema 的自定义工具行才会是 None。

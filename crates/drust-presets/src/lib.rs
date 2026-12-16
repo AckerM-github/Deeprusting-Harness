@@ -27,7 +27,7 @@ pub mod tools;
 /// 预设加载/装配错误。
 pub use error::PresetError;
 /// 持有共享工具表的 kernel 服务与提供它的宿主插件。
-pub use host::{HostPlugin, ToolHost, HOST_PLUGIN_ID};
+pub use host::{HostPlugin, ToolHost, HOST_PLUGIN_ID, TOOL_HOST_SERVICE};
 /// 宿主展示插件清单、写回用户层补丁用的类型与入口。
 pub use inventory::{
     inventory, save_plugin_patch, PluginInventory, PluginPatch, PluginReport, PluginRow,

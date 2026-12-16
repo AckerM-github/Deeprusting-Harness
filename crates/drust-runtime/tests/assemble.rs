@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use drust_agent::{ApprovalPolicy, CompactionPolicy, PrunePolicy, TitlePolicy};
 use drust_kernel::{Kernel, KernelError, Mounted};
 use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest};
+use drust_runtime::services::LLM_SERVICE;
 use drust_runtime::{
     assemble, AgentPlugin, AgentService, ApprovalMode, ApprovalPlugin, ApprovalService, LlmService,
     PromptPlugin, PromptService, ProviderPlugin, PrunePlugin, PruneService, RuntimeConfig,
@@ -167,7 +168,7 @@ async fn a_plugin_with_a_missing_requirement_is_rejected() {
     match error {
         KernelError::UnknownRequirement { plugin, missing } => {
             assert_eq!(plugin, AGENT_PLUGIN_ID);
-            assert_eq!(missing, PROVIDER_PLUGIN_ID);
+            assert_eq!(missing, LLM_SERVICE.name());
         }
         other => panic!("unexpected kernel error: {other}"),
     }

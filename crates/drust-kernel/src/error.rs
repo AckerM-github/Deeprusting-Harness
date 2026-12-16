@@ -5,12 +5,12 @@ use thiserror::Error;
 /// 装配或运行内核时可能出现的错误。
 #[derive(Debug, Error)]
 pub enum KernelError {
-    /// 插件声明了某个未挂载的依赖。
-    #[error("plugin {plugin} requires unknown plugin {missing}")]
+    /// 插件声明了没有任何插件提供的服务契约。
+    #[error("plugin {plugin} requires unknown service {missing}")]
     UnknownRequirement {
         /// 提出该依赖的插件。
         plugin: String,
-        /// 未被挂载的依赖 id。
+        /// 未被任何插件提供的服务名。
         missing: String,
     },
     /// 依赖图存在环。
@@ -19,6 +19,14 @@ pub enum KernelError {
     /// 两个条目的 id 相同。
     #[error("plugin {0} is mounted twice")]
     Duplicate(String),
+    /// 多个插件声明提供同一个服务契约（按类型身份）。
+    #[error("service {service} is provided by multiple plugins: {providers:?}")]
+    DuplicateService {
+        /// 冲突服务契约的可读名字。
+        service: String,
+        /// 声明提供该服务的插件 id。
+        providers: Vec<String>,
+    },
     /// 要热重载的插件没有在内核里应用过。
     #[error("plugin {id} is not applied")]
     UnknownPlugin {

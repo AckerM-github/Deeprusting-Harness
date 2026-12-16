@@ -324,6 +324,7 @@ fn failure_plugin_id(failure: &KernelError) -> Option<&str> {
         },
         KernelError::Cycle(_)
         | KernelError::Duplicate(_)
+        | KernelError::DuplicateService { .. }
         | KernelError::MissingService { .. }
         | KernelError::NothingApplied { .. } => None,
     }

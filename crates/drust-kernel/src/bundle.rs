@@ -397,10 +397,12 @@ mod tests {
     use super::*;
     use crate::ctx::Ctx;
     use crate::error::KernelError;
+    use crate::service::ServiceKey;
 
     struct Simple {
         id: &'static str,
-        requires: &'static [&'static str],
+        requires: &'static [ServiceKey],
+        provides: &'static [ServiceKey],
     }
 
     impl Plugin for Simple {
@@ -408,8 +410,12 @@ mod tests {
             self.id
         }
 
-        fn requires(&self) -> &'static [&'static str] {
+        fn requires(&self) -> &'static [ServiceKey] {
             self.requires
+        }
+
+        fn provides(&self) -> &'static [ServiceKey] {
+            self.provides
         }
 
         fn apply(&self, _ctx: &Ctx, _config: &Value) -> Result<()> {
@@ -418,15 +424,35 @@ mod tests {
     }
 
     fn plugin(id: &'static str) -> Box<dyn Plugin> {
-        Box::new(Simple { id, requires: &[] })
+        Box::new(Simple {
+            id,
+            requires: &[],
+            provides: &[],
+        })
     }
 
     fn factory(id: &'static str) -> Factory {
         Arc::new(move |_config: &Value| Ok(plugin(id)))
     }
 
-    fn requiring_factory(id: &'static str, requires: &'static [&'static str]) -> Factory {
-        Arc::new(move |_config: &Value| Ok(Box::new(Simple { id, requires }) as Box<dyn Plugin>))
+    fn requiring_factory(id: &'static str, requires: &'static [ServiceKey]) -> Factory {
+        Arc::new(move |_config: &Value| {
+            Ok(Box::new(Simple {
+                id,
+                requires,
+                provides: &[],
+            }) as Box<dyn Plugin>)
+        })
+    }
+
+    fn providing_factory(id: &'static str, provides: &'static [ServiceKey]) -> Factory {
+        Arc::new(move |_config: &Value| {
+            Ok(Box::new(Simple {
+                id,
+                requires: &[],
+                provides,
+            }) as Box<dyn Plugin>)
+        })
     }
 
     fn failing_factory(service: &'static str) -> Factory {
@@ -852,9 +878,12 @@ after = ["a"]
 
     #[test]
     fn hint_conflicting_with_requires_is_a_cycle() {
+        struct SvcB;
+        const SVC_B: ServiceKey = ServiceKey::of::<SvcB>("b");
+
         let registry = registry(vec![
-            ("needs-b", requiring_factory("a", &["b"])),
-            ("b", factory("b")),
+            ("needs-b", requiring_factory("a", &[SVC_B])),
+            ("b", providing_factory("b", &[SVC_B])),
         ]);
         let layers = [parse(
             r#"
