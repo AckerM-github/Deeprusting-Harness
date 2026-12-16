@@ -86,11 +86,11 @@ impl Preset {
         self.rows.iter().map(|row| row.id.as_str()).collect()
     }
 
-    /// 合并后的工具行（`kind == tool`），按声明顺序。
+    /// 合并后、未被停用的工具行（`kind == tool` 且 `inactive != Some(true)`），按声明顺序。
     pub fn tool_rows(&self) -> Vec<&BundleEntry> {
         self.rows
             .iter()
-            .filter(|row| row.kind == PluginKind::Tool)
+            .filter(|row| row.kind == PluginKind::Tool && row.inactive != Some(true))
             .collect()
     }
 }
@@ -104,7 +104,8 @@ impl Preset {
 /// 3. `<data_dir>/plugins.toml`（若存在），再补丁到结果之上。
 ///
 /// 后一层重复某个 id 即视为补丁：config 做合并补丁，`critical` 取或，
-/// `before`/`after` 仅在后一层显式给出时替换，行位置沿用首次出现的位置。
+/// `before`/`after` 仅在后一层显式给出时替换，`inactive` 显式给出时覆盖
+/// （`true` 停用、`false` 重新启用），行位置沿用首次出现的位置。
 ///
 /// 加载是只读的：缺用户层不算错误，也不创建任何文件或目录，因此对同一数据目录
 /// 反复调用结果一致。

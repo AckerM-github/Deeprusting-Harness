@@ -76,6 +76,55 @@ fn every_standard_and_minimal_row_is_discoverable_with_a_schema() {
 }
 
 #[test]
+fn inactive_rows_are_listed_and_reported_without_being_applied() {
+    let dir = data_dir();
+    std::fs::write(
+        dir.path().join("plugins.toml"),
+        r#"
+[[plugins]]
+id = "runtime-telemetry"
+plugin = "runtime-telemetry"
+kind = "runtime"
+inactive = true
+
+[[plugins]]
+id = "tool-shell"
+plugin = "shell"
+inactive = true
+"#,
+    )
+    .expect("seed user layer");
+
+    let found = inventory(Some(dir.path()), "standard").expect("inventory");
+    assert!(found.report.error.is_none(), "{:?}", found.report.error);
+    for id in ["runtime-telemetry", "tool-shell"] {
+        let row = found
+            .rows
+            .iter()
+            .find(|row| row.id == id)
+            .unwrap_or_else(|| panic!("{id} stays listed"));
+        assert!(row.inactive, "{id} is inactive");
+        assert!(
+            !found.report.applied.iter().any(|applied| applied == id),
+            "{id} must not be applied while inactive"
+        );
+        assert!(
+            found.report.inactive.iter().any(|inactive| inactive == id),
+            "{id} is reported as inactive"
+        );
+    }
+    let shell = found
+        .rows
+        .iter()
+        .find(|row| row.id == "tool-shell")
+        .expect("tool-shell");
+    assert!(
+        shell.schema.is_none(),
+        "inactive tool rows are not built for schema discovery"
+    );
+}
+
+#[test]
 fn a_runtime_row_without_a_registered_schema_is_reported() {
     let dir = data_dir();
     std::fs::write(

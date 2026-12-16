@@ -3,8 +3,9 @@
 //! 负责解析严格 TOML、按层合并（后层同 id 视为补丁）、实例化工厂并把 before/after
 //! 解析成排序提示；不负责插件行为、服务存储与拓扑排序（见 kernel）。补丁语义：
 //! config 按 RFC 7386 merge patch 合并，critical 取或，before/after 仅当后层写了才
-//! 替换，位置保持在 id 首次出现处。不变量：未知字段报错，跨层改 plugin 名或同层
-//! 重复 id 报错；模型对齐 Python 参考实现 deeppyro bundle.toml。
+//! 替换，inactive 显式写了才替换（可 true 禁用、false 重新启用），位置保持在 id
+//! 首次出现处。不变量：未知字段报错，跨层改 plugin 名或同层重复 id 报错；模型对齐
+//! Python 参考实现 deeppyro bundle.toml。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -49,6 +50,10 @@ pub struct BundleEntry {
     /// 缺少工厂时是否中止装配；任一层都可以把它置位。
     #[serde(default)]
     pub critical: bool,
+    /// 是否暂时停用该行；`None` 继承下层，`Some(true)` 跳过该行，`Some(false)`
+    /// 可在后层重新启用。
+    #[serde(default)]
+    pub inactive: Option<bool>,
 }
 
 impl Bundle {
@@ -83,6 +88,7 @@ impl Bundle {
                 before: entry.before,
                 after: entry.after,
                 critical: entry.critical,
+                inactive: entry.inactive,
             })
             .collect();
         Ok(Bundle { plugins })
@@ -177,6 +183,7 @@ struct Merged {
     before: Vec<String>,
     after: Vec<String>,
     critical: bool,
+    inactive: Option<bool>,
 }
 
 /// 把后层折叠进前层：同 id 即补丁。
@@ -211,6 +218,9 @@ fn merge_layers(layers: &[Bundle]) -> Result<Vec<Merged>> {
                         existing.after = entry.after.clone();
                     }
                     existing.critical |= entry.critical;
+                    if entry.inactive.is_some() {
+                        existing.inactive = entry.inactive;
+                    }
                 }
                 None => {
                     position.insert(entry.id.clone(), merged.len());
@@ -222,6 +232,7 @@ fn merge_layers(layers: &[Bundle]) -> Result<Vec<Merged>> {
                         before: entry.before.clone(),
                         after: entry.after.clone(),
                         critical: entry.critical,
+                        inactive: entry.inactive,
                     });
                 }
             }
@@ -305,6 +316,9 @@ pub fn assemble(registry: &Registry, layers: &[Bundle]) -> Result<Assembly> {
     let mut static_ids: HashMap<String, &'static str> = HashMap::new();
 
     for entry in merged {
+        if entry.inactive == Some(true) {
+            continue;
+        }
         if !valid_plugin_id(&entry.id) {
             return Err(BundleError::InvalidId {
                 id: entry.id.clone(),
@@ -611,6 +625,69 @@ plugin = "three"
         assert_eq!(ids, ["a", "b", "c"]);
         assert!(merged.plugins[0].critical);
         assert!(!merged.plugins[1].critical);
+    }
+
+    #[test]
+    fn merged_inactive_is_a_tri_state_patch() {
+        let core = parse(
+            r#"
+[[plugins]]
+id = "a"
+plugin = "one"
+"#,
+        );
+        let disabled = parse(
+            r#"
+[[plugins]]
+id = "a"
+plugin = "one"
+inactive = true
+"#,
+        );
+        let untouched = parse(
+            r#"
+[[plugins]]
+id = "a"
+plugin = "one"
+critical = true
+"#,
+        );
+        let enabled = parse(
+            r#"
+[[plugins]]
+id = "a"
+plugin = "one"
+inactive = false
+"#,
+        );
+
+        let merged = Bundle::merged(&[core.clone(), disabled.clone()]).expect("disable merge");
+        assert_eq!(merged.plugins[0].inactive, Some(true));
+        let merged =
+            Bundle::merged(&[core.clone(), disabled.clone(), untouched]).expect("inherit merge");
+        assert_eq!(merged.plugins[0].inactive, Some(true));
+        let merged = Bundle::merged(&[core, disabled, enabled]).expect("re-enable merge");
+        assert_eq!(merged.plugins[0].inactive, Some(false));
+    }
+
+    #[test]
+    fn assemble_skips_inactive_rows_even_when_critical() {
+        let layers = parse(
+            r#"
+[[plugins]]
+id = "off"
+plugin = "missing-factory"
+critical = true
+inactive = true
+"#,
+        );
+
+        let assembly =
+            assemble(&registry(Vec::new()), &[layers]).expect("inactive row needs no factory");
+        assert!(
+            assembly.ids().is_empty(),
+            "inactive row must not be mounted"
+        );
     }
 
     // ---- 严格 schema 与解析错误 ----

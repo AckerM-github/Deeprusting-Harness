@@ -26,6 +26,8 @@ pub struct PluginRow {
     pub kind: String,
     /// 缺工厂时是否中止装配。
     pub critical: bool,
+    /// 该行是否被停用（`inactive = true`）；停用行保留展示与配置，但装配跳过。
+    pub inactive: bool,
     /// 合并后的配置。
     pub config: Value,
     /// 该行的配置 schema：工具行来自工具工厂插件，runtime 行来自共享 schema 目录；
@@ -41,6 +43,8 @@ pub struct PluginReport {
     pub applied: Vec<String>,
     /// 工厂缺失但 critical = false，被跳过的 id。
     pub skipped: Vec<String>,
+    /// 被 `inactive = true` 停用、未参与装配的 id。
+    pub inactive: Vec<String>,
     /// 装配失败时的错误文本；成功为 None。
     pub error: Option<String>,
 }
@@ -78,6 +82,7 @@ pub fn inventory(data_dir: Option<&Path>, name: &str) -> Result<PluginInventory,
             plugin: entry.plugin.clone(),
             kind: entry.kind.as_str().to_string(),
             critical: entry.critical,
+            inactive: entry.inactive == Some(true),
             config: entry.config.clone(),
             schema: None,
         })
@@ -85,6 +90,13 @@ pub fn inventory(data_dir: Option<&Path>, name: &str) -> Result<PluginInventory,
 
     let mut report = PluginReport::default();
     for row in &mut rows {
+        if row.inactive {
+            if row.kind == "runtime" {
+                row.schema = drust_plugin_schema::runtime_row_schema(&row.plugin);
+            }
+            report.inactive.push(row.id.clone());
+            continue;
+        }
         match row.kind.as_str() {
             "tool" => match crate::tools::build_tool_plugin(&row.plugin, &row.config) {
                 Ok(Some(plugin)) => {
@@ -223,6 +235,33 @@ fn render(bundle: &Bundle) -> String {
             toml::Value::String(entry.kind.as_str().to_string()),
         );
         row.insert("critical".to_string(), toml::Value::Boolean(entry.critical));
+        if let Some(inactive) = entry.inactive {
+            row.insert("inactive".to_string(), toml::Value::Boolean(inactive));
+        }
+        if !entry.before.is_empty() {
+            row.insert(
+                "before".to_string(),
+                toml::Value::Array(
+                    entry
+                        .before
+                        .iter()
+                        .map(|id| toml::Value::String(id.clone()))
+                        .collect(),
+                ),
+            );
+        }
+        if !entry.after.is_empty() {
+            row.insert(
+                "after".to_string(),
+                toml::Value::Array(
+                    entry
+                        .after
+                        .iter()
+                        .map(|id| toml::Value::String(id.clone()))
+                        .collect(),
+                ),
+            );
+        }
         if let Ok(config) = toml::Value::try_from(&entry.config) {
             if config.as_table().is_some_and(|table| !table.is_empty()) {
                 row.insert("config".to_string(), config);

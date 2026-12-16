@@ -8,6 +8,7 @@
 #   before   ids this plugin must be applied before
 #   after    ids this plugin must be applied after
 #   critical whether a missing factory is a fatal error
+#   inactive whether the row is skipped (true); a later layer can set false
 #
 # Tool rows are built by drust-presets (tool factories) and mounted by
 # drust-runtime on the main kernel's shared ToolHost. Runtime rows install the

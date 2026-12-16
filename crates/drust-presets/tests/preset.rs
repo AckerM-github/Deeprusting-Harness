@@ -758,3 +758,45 @@ approval = "deny"
     assert_eq!(row.kind, PluginKind::Runtime);
     assert_eq!(row.config, json!({"approval": "deny"}));
 }
+
+#[test]
+// inactive 工具行保留在声明清单里，但不会进入工具表；重新激活后恢复。
+fn inactive_tool_rows_are_kept_but_not_built() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(
+        dir.path(),
+        "plugins.toml",
+        r#"
+[[plugins]]
+id = "tool-shell"
+plugin = "shell"
+inactive = true
+"#,
+    );
+
+    let preset = load(Some(dir.path()), "standard").expect("standard loads");
+    let shell = preset
+        .rows()
+        .iter()
+        .find(|row| row.id == "tool-shell")
+        .expect("inactive row stays in the declared rows");
+    assert_eq!(shell.inactive, Some(true));
+    assert!(!preset.tool_rows().iter().any(|row| row.id == "tool-shell"));
+    let tools = tool_registry(Some(dir.path()), "standard");
+    assert!(!names(&tools).contains(&"shell".to_string()));
+    assert!(names(&tools).contains(&"read_file".to_string()));
+
+    // 用户层显式写 inactive = false 覆盖后层补丁，行重新进入工具表。
+    write_file(
+        dir.path(),
+        "plugins.toml",
+        r#"
+[[plugins]]
+id = "tool-shell"
+plugin = "shell"
+inactive = false
+"#,
+    );
+    let tools = tool_registry(Some(dir.path()), "standard");
+    assert!(names(&tools).contains(&"shell".to_string()));
+}

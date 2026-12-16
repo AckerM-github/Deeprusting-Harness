@@ -178,11 +178,11 @@ impl Runtime {
             .collect()
     }
 
-    /// 用内置能力层与选中的工具预设装配运行时。
+    /// 用内置能力层与选中的预设装配运行时。
     ///
-    /// 能力行固定来自 `standard`（否则 minimal 之类没有 runtime 行会缺服务）；
-    /// `preset` 字段决定工具行来自哪个内置预设（缺省 standard，`minimal` 只装
-    /// 文件工具）。工具行与能力行都挂到同一个主 kernel 上。
+    /// `standard` 的 runtime 能力行始终作为基线（否则 minimal 之类没有能力行会缺
+    /// 服务）；`preset` 字段的层可以追加/覆盖 runtime 行，或用 `inactive = true`
+    /// 停用基线能力。工具行同样来自选中预设。所有行都挂到同一个主 kernel 上。
     pub async fn build(config: &RuntimeConfig) -> Result<Runtime, RuntimeError> {
         let layers = layers_for_runtime(config)?;
         Self::assemble_with(config, &layers).await
@@ -200,7 +200,11 @@ impl Runtime {
         // drust-llm-catalog，runtime 本身不再认识具体厂商。
         let providers = config.provider_candidates();
         let merged = Bundle::merged(layers)?;
-        let rows: Vec<&BundleEntry> = merged.plugins.iter().collect();
+        let rows: Vec<&BundleEntry> = merged
+            .plugins
+            .iter()
+            .filter(|row| row.inactive != Some(true))
+            .collect();
 
         // 结构性必需行的预检：只检查行是否存在，不构造 provider/session；真正的
         // 构造与打开在插件 apply 中完成。这样删掉行时仍给出 MissingService 的
@@ -367,7 +371,10 @@ fn layers_for_runtime(config: &RuntimeConfig) -> Result<Vec<Bundle>, RuntimeErro
     if selected == "standard" {
         return Ok(capability);
     }
-    let tools = drust_presets::layers(Some(&config.data_dir), selected)
+    // 非 standard 预设：standard 只提供 runtime 能力基线；选中预设的完整层
+    // （runtime 行 + tool 行 + 用户层）作为后层覆盖，因此预设既能裁剪/停用能力，
+    // 也能补丁 runtime 行配置。
+    let selected_layers = drust_presets::layers(Some(&config.data_dir), selected)
         .map_err(|error| RuntimeError::Preset(error.to_string()))?;
     let runtime_layers = capability.into_iter().map(|layer| Bundle {
         plugins: layer
@@ -376,14 +383,7 @@ fn layers_for_runtime(config: &RuntimeConfig) -> Result<Vec<Bundle>, RuntimeErro
             .filter(|row| row.kind == PluginKind::Runtime)
             .collect(),
     });
-    let tool_layers = tools.into_iter().map(|layer| Bundle {
-        plugins: layer
-            .plugins
-            .into_iter()
-            .filter(|row| row.kind == PluginKind::Tool)
-            .collect(),
-    });
-    Ok(runtime_layers.chain(tool_layers).collect())
+    Ok(runtime_layers.chain(selected_layers).collect())
 }
 
 // 插件 apply 失败时，runtime 插件可能把原始 RuntimeError 作为 Apply 的 source
