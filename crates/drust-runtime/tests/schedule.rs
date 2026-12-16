@@ -14,7 +14,7 @@ use drust_runtime::drust_schedule::{
     fires_path, schedules_path, CancelSlot, Clock, DueFire, FireOutcome, Schedule, ScheduleDriver,
     ScheduleService, SchedulesChanged,
 };
-use drust_runtime::{Runtime, RuntimeConfig, RuntimeError, SCHEDULE_PLUGIN_ID};
+use drust_runtime::{Runtime, RuntimeConfig, RuntimeError, ToolsService, SCHEDULE_PLUGIN_ID};
 
 /// 不需要真实网络的假 provider：任何请求都直接失败。
 struct FakeProvider;
@@ -82,8 +82,7 @@ async fn the_schedule_row_provides_the_schedule_service() {
         .expect("standard layers assemble");
 
     let service = runtime
-        .schedule
-        .clone()
+        .service::<ScheduleService>()
         .expect("runtime-schedule provides ScheduleService");
     let schedule = service
         .create("ping", Some(60), None, None)
@@ -114,8 +113,7 @@ async fn an_injected_schedule_service_is_the_one_the_row_provides() {
         .expect("standard layers assemble");
 
     let service = runtime
-        .schedule
-        .clone()
+        .service::<ScheduleService>()
         .expect("runtime-schedule provides the injected service");
     let schedule = service
         .create("beat", Some(10), None, None)
@@ -137,11 +135,16 @@ async fn removing_the_schedule_row_disables_scheduling_without_failing() {
         .expect("without runtime-schedule still assembles");
 
     assert!(
-        runtime.schedule.is_none(),
+        runtime.service::<ScheduleService>().is_none(),
         "删行后没有 ScheduleService，宿主据此不提供调度能力"
     );
     // 其余能力照常装配：agent 与工具表都在。
-    assert!(!runtime.tools.names().is_empty());
+    assert!(!runtime
+        .service::<ToolsService>()
+        .expect("ToolsService")
+        .registry()
+        .names()
+        .is_empty());
     let schemas = runtime.plugin_schemas();
     assert!(
         schemas.iter().all(|(id, _)| *id != SCHEDULE_PLUGIN_ID),
@@ -237,7 +240,9 @@ async fn a_due_schedule_from_the_runtime_service_fires_through_its_driver() {
     let runtime = Runtime::assemble_with(&config, &standard_layers(dir.path()))
         .await
         .expect("standard layers assemble");
-    let service = runtime.schedule.clone().expect("schedule service");
+    let service = runtime
+        .service::<ScheduleService>()
+        .expect("schedule service");
 
     let schedule = service
         .create("beat", Some(10), None, None)

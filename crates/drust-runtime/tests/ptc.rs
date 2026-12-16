@@ -18,7 +18,8 @@ use drust_llm::{
 use drust_ptc::{CodeResult, CodeRunner, CodeRunnerFactory, CodeRunnerRegistry, ToolBridge};
 use drust_runtime::services::PTC_SERVICE;
 use drust_runtime::{
-    ApprovalMode, PtcService, Runtime, RuntimeConfig, RuntimeError, PTC_PLUGIN_ID,
+    AgentService, ApprovalMode, PtcService, Runtime, RuntimeConfig, RuntimeError, ToolsService,
+    PTC_PLUGIN_ID,
 };
 use drust_session::FinishReason;
 
@@ -206,8 +207,7 @@ async fn ptc_is_off_by_default_and_never_builds_a_runner() {
         .expect("standard assembles without node");
 
     let service = runtime
-        .ptc
-        .as_ref()
+        .service::<PtcService>()
         .expect("runtime-ptc row provides a service");
     assert!(!service.enabled(), "PTC must be off by default");
     assert!(service.executor.is_none());
@@ -217,12 +217,17 @@ async fn ptc_is_off_by_default_and_never_builds_a_runner() {
         0,
         "no runner is constructed when PTC is off"
     );
-    assert!(runtime.tools.get("read_file").is_some());
-    assert!(runtime.tools.get("run_code").is_none());
+    let tools = runtime
+        .service::<ToolsService>()
+        .expect("ToolsService")
+        .registry();
+    assert!(tools.get("read_file").is_some());
+    assert!(tools.get("run_code").is_none());
 
     let mut writer = runtime.take_session_writer().unwrap();
     runtime
-        .agent
+        .service::<AgentService>()
+        .expect("AgentService")
         .0
         .run(&mut writer, "hello")
         .await
@@ -249,7 +254,9 @@ async fn replacing_the_runner_backend_drives_run_code() {
     config.ptc_runners = Some(CodeRunnerRegistry::new().with(backend.clone()));
 
     let mut runtime = Runtime::build(&config).await.expect("ptc assembles");
-    assert!(runtime.ptc.as_ref().is_some_and(PtcService::enabled));
+    assert!(runtime
+        .service::<PtcService>()
+        .is_some_and(|service| service.enabled()));
     assert_eq!(
         backend.built(),
         1,
@@ -258,7 +265,8 @@ async fn replacing_the_runner_backend_drives_run_code() {
 
     let mut writer = runtime.take_session_writer().unwrap();
     runtime
-        .agent
+        .service::<AgentService>()
+        .expect("AgentService")
         .0
         .run(&mut writer, "hello")
         .await
@@ -310,11 +318,16 @@ backend = "fake"
         .await
         .expect("row-enabled ptc assembles");
 
-    let service = runtime.ptc.as_ref().expect("ptc service");
+    let service = runtime.service::<PtcService>().expect("ptc service");
     assert!(service.enabled(), "the row flag enables PTC on its own");
     assert_eq!(service.tools.names(), vec!["run_code"]);
     assert_eq!(backend.built(), 1);
-    assert!(runtime.tools.get("run_code").is_none());
+    assert!(runtime
+        .service::<ToolsService>()
+        .expect("ToolsService")
+        .registry()
+        .get("run_code")
+        .is_none());
 }
 
 // PTC 执行器的内部工具快照取在工具收口之后：包含工具行与 runtime-team 注册的
@@ -331,8 +344,7 @@ async fn ptc_executor_sees_tools_registered_after_tool_rows() {
 
     let runtime = Runtime::build(&config).await.expect("ptc + team assembles");
     let executor = runtime
-        .ptc
-        .as_ref()
+        .service::<PtcService>()
         .and_then(|service| service.executor.clone())
         .expect("ptc executor");
     let allowed = executor.allowed_tools();
@@ -381,7 +393,10 @@ async fn removing_the_ptc_row_degrades_to_normal_tools() {
         .await
         .expect("a runtime without the ptc row still assembles");
 
-    assert!(runtime.ptc.is_none(), "no row means no PtcService");
+    assert!(
+        runtime.service::<PtcService>().is_none(),
+        "no row means no PtcService"
+    );
     assert_eq!(backend.built(), 0, "no runner is built for a missing row");
     let report = runtime.build_report();
     let agent = report
@@ -397,7 +412,8 @@ async fn removing_the_ptc_row_degrades_to_normal_tools() {
 
     let mut writer = runtime.take_session_writer().unwrap();
     runtime
-        .agent
+        .service::<AgentService>()
+        .expect("AgentService")
         .0
         .run(&mut writer, "hello")
         .await
@@ -474,7 +490,8 @@ async fn run_code_still_requires_approval() {
     let mut runtime = Runtime::build(&config).await.expect("ptc assembles");
     let mut writer = runtime.take_session_writer().unwrap();
     let result = runtime
-        .agent
+        .service::<AgentService>()
+        .expect("AgentService")
         .0
         .run(&mut writer, "hello")
         .await

@@ -12,11 +12,14 @@ use async_trait::async_trait;
 use drust_agent::{ApprovalPolicy, BudgetLimits, CompactionPolicy, NoUser, TitlePolicy};
 use drust_kernel::{Bundle, BundleError, KernelError};
 use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest, ToolCall, Usage};
+use drust_runtime::drust_team::TeamService;
 use drust_runtime::services::{APPROVAL_SERVICE, MCP_SERVICE, PRUNE_SERVICE, SANDBOX_SERVICE};
 use drust_runtime::{
-    Runtime, RuntimeConfig, RuntimeError, AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID,
-    AUTO_TITLE_PLUGIN_ID, COMPACTION_PLUGIN_ID, GOAL_PLUGIN_ID, MCP_PLUGIN_ID, PRUNE_PLUGIN_ID,
-    PTC_PLUGIN_ID, SANDBOX_PLUGIN_ID, SESSION_PLUGIN_ID, TEAM_PLUGIN_ID, TELEMETRY_PLUGIN_ID,
+    AgentService, ApprovalService, AskerService, AutoTitleService, CompactionService, GoalService,
+    Runtime, RuntimeConfig, RuntimeError, SandboxService, SessionService, TelemetryService,
+    ToolsService, AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, ASKER_PLUGIN_ID, AUTO_TITLE_PLUGIN_ID,
+    COMPACTION_PLUGIN_ID, GOAL_PLUGIN_ID, MCP_PLUGIN_ID, PRUNE_PLUGIN_ID, PTC_PLUGIN_ID,
+    SANDBOX_PLUGIN_ID, SESSION_PLUGIN_ID, TEAM_PLUGIN_ID, TELEMETRY_PLUGIN_ID,
 };
 use drust_session::{FinishReason, RunStatus, TurnReason};
 
@@ -173,6 +176,21 @@ fn without_row(bundle: Bundle, id: &str) -> Bundle {
     }
 }
 
+fn tools(runtime: &Runtime) -> drust_runtime::drust_tools::Registry {
+    runtime
+        .service::<ToolsService>()
+        .expect("ToolsService")
+        .registry()
+}
+
+fn agent(runtime: &Runtime) -> Arc<dyn drust_agent::Agent> {
+    runtime
+        .service::<AgentService>()
+        .expect("AgentService")
+        .0
+        .clone()
+}
+
 /// 标准层只给默认策略：不追加时审批是放行。
 #[tokio::test]
 async fn the_standard_layers_leave_the_approval_at_allow() {
@@ -182,7 +200,14 @@ async fn the_standard_layers_leave_the_approval_at_allow() {
         .await
         .expect("standard layers assemble");
 
-    assert!(matches!(runtime.approval, ApprovalPolicy::Allow));
+    assert!(matches!(
+        runtime
+            .service::<ApprovalService>()
+            .expect("ApprovalService")
+            .policy
+            .clone(),
+        ApprovalPolicy::Allow
+    ));
 }
 
 /// 追加层按 id 打补丁：runtime-approval 行的 config 改掉审批档位。
@@ -209,7 +234,14 @@ approval = "deny"
         .await
         .expect("patched layers assemble");
 
-    assert!(matches!(runtime.approval, ApprovalPolicy::Deny));
+    assert!(matches!(
+        runtime
+            .service::<ApprovalService>()
+            .expect("ApprovalService")
+            .policy
+            .clone(),
+        ApprovalPolicy::Deny
+    ));
 }
 
 /// critical 的未知工厂必须让装配失败，错误里带上行 id 与工厂名。
@@ -265,10 +297,10 @@ kind = "runtime"
         .expect("a non-critical unknown row must be skipped");
 
     assert!(
-        runtime.telemetry.is_some(),
+        runtime.service::<TelemetryService>().is_some(),
         "the other runtime rows still build"
     );
-    assert!(!runtime.tools.names().is_empty());
+    assert!(!tools(&runtime).names().is_empty());
 }
 
 /// 验收 (a)：删掉 runtime-telemetry 行后没有遥测 hooks，但一轮照样跑完，
@@ -281,14 +313,14 @@ async fn a_runtime_without_the_telemetry_row_still_runs_a_turn() {
     let mut runtime = Runtime::assemble_with(&scripted_config(dir.path()), &[bundle])
         .await
         .expect("layers without telemetry assemble");
-    assert!(runtime.telemetry.is_none());
+    assert!(runtime.service::<TelemetryService>().is_none());
     assert!(runtime.hooks().is_none());
 
     let mut writer = runtime
         .take_session_writer()
         .expect("assembly opens one session");
     let session_id = writer.session_id().clone();
-    let agent = runtime.agent.0.clone();
+    let agent = agent(&runtime);
 
     let result = agent
         .run(&mut writer, "hello")
@@ -299,7 +331,8 @@ async fn a_runtime_without_the_telemetry_row_still_runs_a_turn() {
     drop(writer);
 
     let loaded = runtime
-        .session
+        .service::<SessionService>()
+        .expect("SessionService")
         .read(dir.path(), &session_id)
         .expect("the session log is readable");
     let names: Vec<&str> = loaded
@@ -347,9 +380,7 @@ async fn the_agent_uses_system_plan_mode_and_limits_from_config() {
 
     let mut runtime = Runtime::build(&config).await.unwrap();
     let mut writer = runtime.take_session_writer().unwrap();
-    let result = runtime
-        .agent
-        .0
+    let result = agent(&runtime)
         .run(&mut writer, "hello")
         .await
         .expect("turn runs");
@@ -369,7 +400,8 @@ async fn the_agent_uses_system_plan_mode_and_limits_from_config() {
         "the configured step limit must reach the loop"
     );
     let loaded = runtime
-        .session
+        .service::<SessionService>()
+        .expect("SessionService")
         .read(dir.path(), writer.session_id())
         .expect("session readable");
     assert!(
@@ -391,9 +423,7 @@ async fn the_agent_uses_ptc_from_config() {
 
     let mut runtime = Runtime::build(&config).await.unwrap();
     let mut writer = runtime.take_session_writer().unwrap();
-    runtime
-        .agent
-        .0
+    agent(&runtime)
         .run(&mut writer, "hello")
         .await
         .expect("turn runs");
@@ -436,9 +466,9 @@ async fn removing_a_tool_row_removes_its_tools() {
         .await
         .expect("without tool-shell still assembles");
 
-    assert!(!runtime.tools.names().contains(&"shell"));
-    assert!(!runtime.tools.names().contains(&"shell_persistent"));
-    assert!(runtime.tools.names().contains(&"read_file"));
+    assert!(!tools(&runtime).names().contains(&"shell"));
+    assert!(!tools(&runtime).names().contains(&"shell_persistent"));
+    assert!(tools(&runtime).names().contains(&"read_file"));
 }
 
 /// 非 critical 工具行（web / run_code）删掉后只少自己的工具，装配不失败。
@@ -451,10 +481,10 @@ async fn removing_non_critical_tool_rows_degrades_without_failing() {
             .await
             .unwrap_or_else(|error| panic!("removing {row} must still assemble: {error}"));
         assert!(
-            !runtime.tools.names().contains(&tool),
+            !tools(&runtime).names().contains(&tool),
             "{tool} must be gone"
         );
-        assert!(runtime.tools.names().contains(&"read_file"));
+        assert!(tools(&runtime).names().contains(&"read_file"));
     }
 }
 
@@ -501,8 +531,8 @@ enabled = false
     let runtime = Runtime::build(&base_config(dir.path()))
         .await
         .expect("patched standard runtime");
-    assert!(!runtime.tools.names().contains(&"shell"));
-    assert!(runtime.tools.names().contains(&"read_file"));
+    assert!(!tools(&runtime).names().contains(&"shell"));
+    assert!(tools(&runtime).names().contains(&"read_file"));
 }
 
 /// 未知排序目标明确报错并定位到用户层文件与行号。
@@ -549,8 +579,9 @@ async fn removing_the_team_row_removes_delegation_tools() {
         .await
         .expect("without runtime-team still assembles");
 
-    assert!(runtime.team.is_none());
-    let names = runtime.tools.names();
+    assert!(runtime.service::<TeamService>().is_none());
+    let registry = tools(&runtime);
+    let names = registry.names();
     for tool in ["subagent", "team", "spawn_agent", "list_agents"] {
         assert!(!names.contains(&tool), "{tool} must be gone");
     }
@@ -572,13 +603,19 @@ async fn removing_the_mcp_row_removes_the_service_and_keeps_the_rest_running() {
         .await
         .expect("without runtime-mcp still assembles");
 
-    assert!(runtime.mcp.is_none(), "no McpService when the row is gone");
+    assert!(
+        runtime.mcp_host().is_none(),
+        "no McpService when the row is gone"
+    );
     assert!(
         runtime.mcp_host().is_none(),
         "there must be no empty McpService standing in for MCP"
     );
-    assert!(runtime.team.is_some(), "team is independent of MCP");
-    assert!(runtime.tools.names().contains(&"read_file"));
+    assert!(
+        runtime.service::<TeamService>().is_some(),
+        "team is independent of MCP"
+    );
+    assert!(tools(&runtime).names().contains(&"read_file"));
     let report = runtime.build_report();
     assert!(
         !report.applied.contains(&MCP_PLUGIN_ID),
@@ -597,10 +634,7 @@ async fn removing_the_mcp_row_removes_the_service_and_keeps_the_rest_running() {
     );
 
     let mut writer = runtime.take_session_writer().expect("session writer");
-    let result = runtime
-        .agent
-        .0
-        .clone()
+    let result = agent(&runtime)
         .run(&mut writer, "hello")
         .await
         .expect("a turn must still run without MCP");
@@ -627,7 +661,7 @@ async fn the_mcp_row_is_non_critical_when_its_factory_is_missing() {
         .expect("a non-critical MCP row with an unknown factory is skipped");
     assert!(runtime.mcp_host().is_none());
     assert!(!runtime.build_report().applied.contains(&MCP_PLUGIN_ID));
-    assert!(runtime.tools.names().contains(&"read_file"));
+    assert!(tools(&runtime).names().contains(&"read_file"));
 }
 
 /// MCP 的连接开关随所有权移到 runtime-mcp 行：行配置 `mcp = false` 时不连接。
@@ -719,8 +753,8 @@ async fn two_runtimes_do_not_share_the_team_cache() {
 
     let runtime_a = Runtime::build(&config_a).await.expect("runtime a");
     let runtime_b = Runtime::build(&config_b).await.expect("runtime b");
-    let team_a = runtime_a.team.expect("team service a");
-    let team_b = runtime_b.team.expect("team service b");
+    let team_a = runtime_a.service::<TeamService>().expect("team service a");
+    let team_b = runtime_b.service::<TeamService>().expect("team service b");
     assert!(
         !Arc::ptr_eq(&team_a.host(), &team_b.host()),
         "each runtime owns its own subagent host"
@@ -747,12 +781,11 @@ async fn the_goal_service_continues_an_active_goal() {
 
     let mut runtime = Runtime::build(&config).await.unwrap();
     let goal = runtime
-        .goal
-        .clone()
+        .service::<GoalService>()
         .expect("runtime-goal row provides the service");
     assert_eq!(goal.max_rounds(), 2);
     let mut writer = runtime.take_session_writer().unwrap();
-    let agent = runtime.agent.0.clone();
+    let agent = agent(&runtime);
 
     let first = agent.run(&mut writer, "start").await.expect("first turn");
     assert_eq!(first.status, RunStatus::Completed);
@@ -763,7 +796,8 @@ async fn the_goal_service_continues_an_active_goal() {
     assert_eq!(result.final_text, "round two");
 
     let loaded = runtime
-        .session
+        .service::<SessionService>()
+        .expect("SessionService")
         .read(dir.path(), writer.session_id())
         .expect("session readable");
     assert_eq!(
@@ -800,11 +834,9 @@ async fn removing_the_goal_row_degrades_to_single_turn() {
     let mut runtime = Runtime::assemble_with(&config, &[bundle])
         .await
         .expect("without runtime-goal still assembles");
-    assert!(runtime.goal.is_none());
+    assert!(runtime.service::<GoalService>().is_none());
     let mut writer = runtime.take_session_writer().unwrap();
-    let result = runtime
-        .agent
-        .0
+    let result = agent(&runtime)
         .run(&mut writer, "hello")
         .await
         .expect("turn runs");
@@ -821,9 +853,18 @@ async fn removing_optional_policy_rows_degrades_explicitly() {
     config.auto_title = Some(TitlePolicy::default());
 
     let full = Runtime::build(&config).await.expect("all rows assemble");
-    assert!(full.asker.is_some());
-    assert!(full.compaction.is_some());
-    assert!(full.auto_title.is_some());
+    assert!(full
+        .service::<AskerService>()
+        .and_then(|service| service.asker.clone())
+        .is_some());
+    assert!(full
+        .service::<CompactionService>()
+        .and_then(|service| service.policy)
+        .is_some());
+    assert!(full
+        .service::<AutoTitleService>()
+        .and_then(|service| service.policy)
+        .is_some());
     drop(full);
 
     let dir = tempfile::tempdir().unwrap();
@@ -833,7 +874,10 @@ async fn removing_optional_policy_rows_degrades_explicitly() {
             .await
             .expect("missing asker row degrades");
     assert!(
-        without_asker.asker.is_none(),
+        without_asker
+            .service::<AskerService>()
+            .and_then(|service| service.asker.clone())
+            .is_none(),
         "no asker means nobody to ask"
     );
 
@@ -843,13 +887,19 @@ async fn removing_optional_policy_rows_degrades_explicitly() {
     )
     .await
     .expect("missing compaction row degrades");
-    assert!(without_compaction.compaction.is_none());
+    assert!(without_compaction
+        .service::<CompactionService>()
+        .and_then(|service| service.policy)
+        .is_none());
 
     let without_title =
         Runtime::assemble_with(&config, &[without_row(merged, AUTO_TITLE_PLUGIN_ID)])
             .await
             .expect("missing auto-title row degrades");
-    assert!(without_title.auto_title.is_none());
+    assert!(without_title
+        .service::<AutoTitleService>()
+        .and_then(|service| service.policy)
+        .is_none());
 }
 
 /// 删掉 agent 必需的策略行：kernel 明确报哪个插件缺哪个依赖，不能静默降级。
@@ -909,7 +959,12 @@ backend = "path-guard"
     let runtime = Runtime::assemble_with(&config, &layers)
         .await
         .expect("path guard backend assembles");
-    let sandbox = runtime.sandbox.expect("workspace-write installs a sandbox");
+    let sandbox = runtime
+        .service::<SandboxService>()
+        .expect("SandboxService")
+        .sandbox
+        .clone()
+        .expect("workspace-write installs a sandbox");
     assert_eq!(sandbox.name(), "path-guard");
 }
 

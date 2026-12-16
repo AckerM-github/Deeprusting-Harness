@@ -4,81 +4,30 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use drust_agent::{
-    ApprovalPolicy, CompactionPolicy, PrunePolicy, RunHooks, SharedQuestionAsker, TitlePolicy,
-};
+use drust_agent::RunHooks;
 use drust_kernel::{
     valid_plugin_id, Bundle, BundleEntry, Kernel, KernelError, Mounted, Plugin, PluginKind,
 };
-use drust_llm::LlmProvider;
 use drust_presets::HOST_PLUGIN_ID;
-use drust_sandbox::Sandbox;
-use drust_schedule::ScheduleService;
 use drust_session::{EventIds, EventKind, McpServerData, SessionWriter};
-use drust_team::TeamService;
-use drust_tools::Registry;
 
 use crate::config::{RuntimeConfig, RuntimeError};
 use crate::factory::{BuildEnv, FactoryRegistry};
-use crate::goal::GoalService;
 use crate::mcp::McpService;
 use crate::plugin::{
-    AgentService, ApprovalService, AskerService, AutoTitleService, CompactionService, LlmService,
-    PromptService, PruneService, PtcService, SandboxService, ToolsService, AGENT_PLUGIN_ID,
-    APPROVAL_PLUGIN_ID, PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID, SESSION_PLUGIN_ID,
-    TOOLS_PLUGIN_ID,
+    AgentService, ApprovalService, LlmService, PromptService, PruneService, SandboxService,
+    ToolsService, APPROVAL_PLUGIN_ID, PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID,
+    SESSION_PLUGIN_ID, TOOLS_PLUGIN_ID,
 };
 use crate::projection::ProjectionService;
 use crate::session::{SessionHandle, SessionService};
 use crate::telemetry::TelemetryService;
-use crate::workspace::WorkspaceService;
 
-/// 装配好的运行时：headless 直接把它铺到 AgentLoop 上。
+/// 装配好的运行时（薄 facade）：持有 kernel 与本次装配的会话写入器。
 ///
-/// 除 agent 需要的字段外，这里还保留装配阶段得到的服务：会话、遥测、投影、
-/// MCP。headless 不再自己构造其中任何一个，只按需取用。
+/// 能力服务都留在 kernel 的服务表里，宿主用 [`Runtime::service`] 或
+/// [`Runtime::require`] 按类型取用；不再把每个能力复制成 `Runtime` 的专用字段。
 pub struct Runtime {
-    /// 装配好的 agent 循环；runtime-agent 行被删除时装配直接报缺服务。
-    pub agent: AgentService,
-    /// 当前 provider。
-    pub provider: Arc<dyn LlmProvider>,
-    /// 最终工具表。
-    pub tools: Registry,
-    /// 审批策略。
-    pub approval: ApprovalPolicy,
-    /// 沙箱；None 表示完全放行。
-    pub sandbox: Option<Arc<dyn Sandbox>>,
-    /// 提问通道。
-    pub asker: Option<SharedQuestionAsker>,
-    /// 压缩策略。
-    pub compaction: Option<CompactionPolicy>,
-    /// 工具结果裁剪策略。
-    pub prune: PrunePolicy,
-    /// 自动标题策略。
-    pub auto_title: Option<TitlePolicy>,
-    /// 系统提示。
-    pub system: Option<String>,
-    /// 每轮附加上下文。
-    pub turn_context: Option<String>,
-    /// 会话服务：打开、读取、折叠会话都走它。
-    pub session: SessionService,
-    /// 遥测服务；删掉 runtime-telemetry 行后为 None。
-    pub telemetry: Option<TelemetryService>,
-    /// 投影服务：把折叠后的会话渲染成结构化视图。
-    pub projection: ProjectionService,
-    /// MCP 服务：`runtime-mcp` 行拥有并提供的 host；删掉该行后为 `None`。
-    pub mcp: Option<McpService>,
-    /// 团队服务：runtime-team 行成功启用时存在；删行/关闭委派时为 None。
-    pub team: Option<TeamService>,
-    /// PTC 服务：删掉 runtime-ptc 行后为 None；行存在但关闭时 executor 为 None。
-    pub ptc: Option<PtcService>,
-    /// 工作区服务：runtime-workspace 行存在时提供 per-turn 快照入口；
-    /// 删行后为 None（不产生 workspace.changed 事件）。
-    pub workspace: Option<WorkspaceService>,
-    /// 目标驱动服务；runtime-goal 行被删除时为 None（不自动续跑）。
-    pub goal: Option<GoalService>,
-    /// 调度服务：runtime-schedule 行提供时存在；删行后为 None（宿主据此不提供调度能力）。
-    pub schedule: Option<ScheduleService>,
     /// 本次装配打开的会话写入器；由调用方通过 take_session_writer 取走。
     writer: Option<SessionWriter>,
     /// 装配后的内核：插件装载报告与配置 schema 都留在这里，供桌面插件页读取。
@@ -87,41 +36,11 @@ pub struct Runtime {
 
 impl fmt::Debug for Runtime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let approval = match &self.approval {
-            ApprovalPolicy::Allow => "allow",
-            ApprovalPolicy::Deny => "deny",
-            ApprovalPolicy::Ask { .. } => "ask",
-        };
         f.debug_struct("Runtime")
-            .field("provider", &self.provider.name())
-            .field("tools", &self.tools.names())
-            .field("approval", &approval)
-            .field(
-                "sandbox",
-                &self.sandbox.as_ref().map(|sandbox| sandbox.name()),
-            )
-            .field("asker", &self.asker.is_some())
-            .field("compaction", &self.compaction)
-            .field("prune", &self.prune)
-            .field("auto_title", &self.auto_title)
-            .field("system", &self.system.is_some())
-            .field("turn_context", &self.turn_context.is_some())
-            .field("session", &self.session)
-            .field("telemetry", &self.telemetry.is_some())
-            .field("projection", &self.projection)
-            .field("mcp", &self.mcp.is_some())
-            .field("team", &self.team.is_some())
-            .field("ptc", &self.ptc.as_ref().map(PtcService::enabled))
-            .field(
-                "workspace",
-                &self.workspace.as_ref().map(|service| service.is_enabled()),
-            )
-            .field("goal", &self.goal.is_some())
-            .field("schedule", &self.schedule.is_some())
-            .field("agent", &"<runtime-agent>")
+            .field("applied", &self.kernel.applied())
             .field("writer", &self.writer.is_some())
             .field("kernel", &self.kernel)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -134,85 +53,37 @@ impl Runtime {
     /// SessionService 是必需服务：删掉 runtime-session 行时这里会明确报缺
     /// SessionService，而不是让调用方到更远的地方才失败。
     fn from_kernel(kernel: Kernel) -> Result<Self, RuntimeError> {
-        let llm = kernel
-            .get::<LlmService>()
-            .ok_or(RuntimeError::MissingService {
-                service: "LlmService",
-                row: PROVIDER_PLUGIN_ID,
-            })?;
-        let tools = kernel
-            .get::<ToolsService>()
-            .ok_or(RuntimeError::MissingService {
-                service: "ToolsService",
-                row: crate::plugin::TOOLS_PLUGIN_ID,
-            })?;
-        let approval = kernel
-            .get::<ApprovalService>()
-            .ok_or(RuntimeError::MissingService {
-                service: "ApprovalService",
-                row: APPROVAL_PLUGIN_ID,
-            })?;
-        let sandbox = kernel
-            .get::<SandboxService>()
-            .ok_or(RuntimeError::MissingService {
-                service: "SandboxService",
-                row: SANDBOX_PLUGIN_ID,
-            })?;
-        let prune = kernel
-            .get::<PruneService>()
-            .ok_or(RuntimeError::MissingService {
-                service: "PruneService",
-                row: PRUNE_PLUGIN_ID,
-            })?;
-        // 可缺省能力：行被删掉时按约定降级（无人可问 / 关闭压缩 / 关闭自动标题）。
-        let asker = kernel.get::<AskerService>();
-        let compaction = kernel.get::<CompactionService>();
-        let auto_title = kernel.get::<AutoTitleService>();
-        let prompt = kernel
-            .get::<PromptService>()
-            .ok_or(RuntimeError::MissingService {
-                service: "PromptService",
-                row: crate::plugin::PROMPT_PLUGIN_ID,
-            })?;
-        let session = kernel
-            .get::<SessionService>()
-            .ok_or(RuntimeError::MissingService {
-                service: "SessionService",
-                row: crate::plugin::SESSION_PLUGIN_ID,
-            })?;
+        require_service::<LlmService>(&kernel, "LlmService", PROVIDER_PLUGIN_ID)?;
+        require_service::<ToolsService>(&kernel, "ToolsService", crate::plugin::TOOLS_PLUGIN_ID)?;
+        require_service::<ApprovalService>(&kernel, "ApprovalService", APPROVAL_PLUGIN_ID)?;
+        require_service::<SandboxService>(&kernel, "SandboxService", SANDBOX_PLUGIN_ID)?;
+        require_service::<PruneService>(&kernel, "PruneService", PRUNE_PLUGIN_ID)?;
+        require_service::<PromptService>(
+            &kernel,
+            "PromptService",
+            crate::plugin::PROMPT_PLUGIN_ID,
+        )?;
+        require_service::<SessionService>(&kernel, "SessionService", SESSION_PLUGIN_ID)?;
         let session_handle = kernel
             .get::<SessionHandle>()
             .ok_or(RuntimeError::MissingService {
                 service: "SessionHandle",
-                row: crate::plugin::SESSION_PLUGIN_ID,
+                row: SESSION_PLUGIN_ID,
             })?;
         let mut writer = Some(
             session_handle
                 .take_writer()
                 .ok_or(RuntimeError::MissingSessionWriter)?,
         );
-        let projection = kernel
-            .get::<ProjectionService>()
-            .ok_or(RuntimeError::MissingService {
-                service: "ProjectionService",
-                row: crate::plugin::PROJECTION_PLUGIN_ID,
-            })?;
-        let telemetry = kernel.get::<TelemetryService>();
-        let mcp = kernel.get::<McpService>();
-        let team = kernel.get::<TeamService>();
-        let ptc = kernel.get::<PtcService>();
-        let workspace = kernel.get::<WorkspaceService>();
-        let goal = kernel.get::<GoalService>();
-        let schedule = kernel.get::<ScheduleService>();
-        let agent = kernel
-            .get::<AgentService>()
-            .ok_or(RuntimeError::MissingService {
-                service: "AgentService",
-                row: AGENT_PLUGIN_ID,
-            })?;
+        require_service::<ProjectionService>(
+            &kernel,
+            "ProjectionService",
+            crate::plugin::PROJECTION_PLUGIN_ID,
+        )?;
+        require_service::<AgentService>(&kernel, "AgentService", crate::plugin::AGENT_PLUGIN_ID)?;
         // MCP 的状态转换（starting/ready/failed/stopped）是会话事实：装配层拿到写入器后
         // 立刻补写这一批；之后增删/重连产生的转换留到下一次装配再落盘。
-        if let (Some(writer), Some(mcp)) = (writer.as_mut(), mcp.as_ref()) {
+        if let (Some(writer), Some(mcp)) = (writer.as_mut(), kernel.get::<McpService>()) {
             let batch = mcp
                 .0
                 .take_transitions()
@@ -232,35 +103,14 @@ impl Runtime {
                 writer.append_batch(batch)?;
             }
         }
-        Ok(Self {
-            agent: (*agent).clone(),
-            provider: llm.0.clone(),
-            tools: tools.registry(),
-            approval: approval.policy.clone(),
-            sandbox: sandbox.sandbox.clone(),
-            asker: asker.and_then(|service| service.asker.clone()),
-            compaction: compaction.and_then(|service| service.policy),
-            prune: prune.policy,
-            auto_title: auto_title.and_then(|service| service.policy),
-            system: prompt.system.clone(),
-            turn_context: prompt.turn_context.clone(),
-            session: (*session).clone(),
-            telemetry: telemetry.map(|service| (*service).clone()),
-            projection: (*projection).clone(),
-            mcp: mcp.map(|service| (*service).clone()),
-            team: team.map(|service| (*service).clone()),
-            ptc: ptc.map(|service| (*service).clone()),
-            workspace: workspace.map(|service| (*service).clone()),
-            goal: goal.map(|service| (*service).clone()),
-            schedule: schedule.map(|service| (*service).clone()),
-            writer,
-            kernel,
-        })
+        Ok(Self { writer, kernel })
     }
 
     /// 统一遥测 hooks；删掉 runtime-telemetry 行后返回 None。
     pub fn hooks(&self) -> Option<Arc<dyn RunHooks>> {
-        self.telemetry.as_ref().map(|telemetry| telemetry.hooks())
+        self.kernel
+            .get::<TelemetryService>()
+            .map(|telemetry| telemetry.hooks())
     }
 
     /// 装配期由 `runtime-mcp` 行连好的 MCP 宿主。
@@ -268,7 +118,9 @@ impl Runtime {
     /// 行存在但没有 `mcp.toml`（或 MCP 被关闭）时得到 server_count=0 的空宿主；
     /// 整行被删掉时返回 `None`——没有 MCP 能力，也不是空实现冒充。
     pub fn mcp_host(&self) -> Option<McpService> {
-        self.mcp.clone()
+        self.kernel
+            .get::<McpService>()
+            .map(|service| (*service).clone())
     }
 
     /// 取走本次装配打开的会话写入器。
@@ -297,9 +149,22 @@ impl Runtime {
     ///
     /// 这是给宿主与新消费方的类型化入口：不需要把每个能力都做成 `Runtime`
     /// 的专用字段；缺失返回 `None`，与 `Ctx::get`/`Kernel::get` 的语义一致。
-    /// 返回值是 `Arc<T>`，不会跨 `await` 持锁；现有专用字段在第一批保持兼容。
+    /// 返回值是 `Arc<T>`，不会跨 `await` 持锁。
     pub fn service<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.kernel.get::<T>()
+    }
+
+    /// 按类型读取必需服务；缺失时按 `MissingService { service, row }` 报错。
+    ///
+    /// 供宿主把「装配保证存在」的核心服务取出来用；可选能力用 [`Runtime::service`]。
+    pub fn require<T: Send + Sync + 'static>(
+        &self,
+        service: &'static str,
+        row: &'static str,
+    ) -> Result<Arc<T>, RuntimeError> {
+        self.kernel
+            .get::<T>()
+            .ok_or(RuntimeError::MissingService { service, row })
     }
 
     /// 每个插件行按执行顺序的配置 schema（工具行与 runtime 行；内部 HostPlugin 不在
@@ -532,6 +397,19 @@ fn map_kernel_failure(config: &RuntimeConfig, failure: KernelError) -> RuntimeEr
         },
         other => locate_runtime_failure(config, other),
     }
+}
+
+// from_kernel 的必需服务检查：装配结束时内核就该完整，缺服务只可能是插件实现
+// 错误，按 MissingService 报出服务名与对应能力行。
+fn require_service<T: Send + Sync + 'static>(
+    kernel: &Kernel,
+    service: &'static str,
+    row: &'static str,
+) -> Result<(), RuntimeError> {
+    kernel
+        .get::<T>()
+        .map(|_| ())
+        .ok_or(RuntimeError::MissingService { service, row })
 }
 
 // kernel 失败时尽量映射回用户层文件与行号；先按选中的预设找，再退回 standard。

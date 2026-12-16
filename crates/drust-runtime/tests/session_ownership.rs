@@ -10,7 +10,7 @@ use drust_kernel::Bundle;
 use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest};
 use drust_runtime::{
     HooksFactory, MemorySessionStore, ModelInfoService, Runtime, RuntimeConfig, RuntimeError,
-    SubagentHooksService,
+    SessionService, SubagentHooksService,
 };
 
 /// 不需要网络的假 provider。
@@ -78,7 +78,8 @@ async fn the_session_row_can_select_the_memory_backend() {
     );
 
     let loaded = runtime
-        .session
+        .service::<SessionService>()
+        .expect("SessionService")
         .read(dir.path(), &session_id)
         .expect("memory session is readable through SessionService");
     assert_eq!(
@@ -174,7 +175,8 @@ async fn provider_model_info_is_a_typed_service_and_matches_session_events() {
     let session_id = writer.session_id().clone();
     drop(writer);
     let loaded = runtime
-        .session
+        .service::<SessionService>()
+        .expect("SessionService")
         .read(dir.path(), &session_id)
         .expect("session readable");
     let selected = loaded

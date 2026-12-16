@@ -9,11 +9,12 @@ use drust_kernel::{Kernel, KernelError, Mounted};
 use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest};
 use drust_runtime::services::LLM_SERVICE;
 use drust_runtime::{
-    assemble, AgentPlugin, AgentService, ApprovalMode, ApprovalPlugin, ApprovalService, LlmService,
-    ModelInfoService, PromptPlugin, PromptService, ProviderPlugin, PrunePlugin, PruneService,
-    RuntimeConfig, RuntimeError, SandboxPlugin, SandboxService, ToolsPlugin, ToolsService,
-    AGENT_PLUGIN_ID, APPROVAL_PLUGIN_ID, APPROVAL_TIMEOUT, PROMPT_PLUGIN_ID, PROVIDER_PLUGIN_ID,
-    PRUNE_PLUGIN_ID, SANDBOX_PLUGIN_ID, TOOLS_PLUGIN_ID,
+    assemble, AgentPlugin, AgentService, ApprovalMode, ApprovalPlugin, ApprovalService,
+    AskerService, AutoTitleService, CompactionService, LlmService, ModelInfoService, PromptPlugin,
+    PromptService, ProviderPlugin, PrunePlugin, PruneService, Runtime, RuntimeConfig, RuntimeError,
+    SandboxPlugin, SandboxService, SessionService, ToolsPlugin, ToolsService, AGENT_PLUGIN_ID,
+    APPROVAL_PLUGIN_ID, APPROVAL_TIMEOUT, PROMPT_PLUGIN_ID, PROVIDER_PLUGIN_ID, PRUNE_PLUGIN_ID,
+    SANDBOX_PLUGIN_ID, TOOLS_PLUGIN_ID,
 };
 use drust_sandbox::SandboxMode;
 use drust_session::EventKind;
@@ -51,17 +52,36 @@ fn base_config(dir: &Path) -> RuntimeConfig {
     RuntimeConfig::new(dir).with_provider(Arc::new(FakeProvider))
 }
 
+fn tools(runtime: &Runtime) -> drust_runtime::drust_tools::Registry {
+    runtime
+        .service::<ToolsService>()
+        .expect("ToolsService")
+        .registry()
+}
+
+fn provider(runtime: &Runtime) -> Arc<dyn LlmProvider> {
+    runtime
+        .service::<LlmService>()
+        .expect("LlmService")
+        .0
+        .clone()
+}
+
 // 空配置：工具集与内置工具集逐名一致，provider 原样保留，默认不装沙箱。
 #[tokio::test]
 async fn empty_config_assembles_every_builtin_tool() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = assemble(&base_config(dir.path())).await.unwrap();
 
-    assert_eq!(runtime.provider.name(), "fake");
+    assert_eq!(provider(&runtime).name(), "fake");
     let expected = builtin_tool_names();
-    assert_eq!(runtime.tools.names(), expected);
-    assert!(runtime.tools.names().contains(&"read_file"));
-    assert!(runtime.sandbox.is_none());
+    assert_eq!(tools(&runtime).names(), expected);
+    assert!(tools(&runtime).names().contains(&"read_file"));
+    assert!(runtime
+        .service::<SandboxService>()
+        .expect("SandboxService")
+        .sandbox
+        .is_none());
 }
 
 // minimal preset 只安装三个文件系统工具，不装 shell 等其它能力。
@@ -74,7 +94,7 @@ async fn the_minimal_preset_only_installs_the_fs_tools() {
     let runtime = assemble(&config).await.unwrap();
 
     assert_eq!(
-        runtime.tools.names(),
+        tools(&runtime).names(),
         vec!["list_dir", "read_file", "write_file"]
     );
 }
@@ -88,7 +108,11 @@ async fn danger_full_access_installs_no_sandbox() {
 
     let runtime = assemble(&config).await.unwrap();
 
-    assert!(runtime.sandbox.is_none());
+    assert!(runtime
+        .service::<SandboxService>()
+        .expect("SandboxService")
+        .sandbox
+        .is_none());
 }
 
 // Windows：workspace-write 安装平台沙箱，名字与模式都要对得上。
@@ -103,7 +127,10 @@ async fn workspace_write_installs_the_windows_sandbox() {
 
     let runtime = assemble(&config).await.unwrap();
     let sandbox = runtime
+        .service::<SandboxService>()
+        .expect("SandboxService")
         .sandbox
+        .clone()
         .expect("workspace-write must install a sandbox");
 
     assert_eq!(sandbox.name(), "windows-sandbox");
@@ -122,7 +149,10 @@ async fn workspace_write_installs_the_path_guard_off_windows() {
 
     let runtime = assemble(&config).await.unwrap();
     let sandbox = runtime
+        .service::<SandboxService>()
+        .expect("SandboxService")
         .sandbox
+        .clone()
         .expect("workspace-write must fall back to the path guard");
 
     assert_eq!(sandbox.name(), "path-guard");
@@ -138,12 +168,24 @@ async fn approval_modes_map_to_the_expected_policies() {
     config.approval = ApprovalMode::Allow;
     assert!(matches!(config.approval_policy(), ApprovalPolicy::Allow));
     let runtime = assemble(&config).await.unwrap();
-    assert!(matches!(runtime.approval, ApprovalPolicy::Allow));
+    assert!(matches!(
+        runtime
+            .service::<ApprovalService>()
+            .expect("ApprovalService")
+            .policy,
+        ApprovalPolicy::Allow
+    ));
 
     config.approval = ApprovalMode::Deny;
     assert!(matches!(config.approval_policy(), ApprovalPolicy::Deny));
     let runtime = assemble(&config).await.unwrap();
-    assert!(matches!(runtime.approval, ApprovalPolicy::Deny));
+    assert!(matches!(
+        runtime
+            .service::<ApprovalService>()
+            .expect("ApprovalService")
+            .policy,
+        ApprovalPolicy::Deny
+    ));
 
     config.approval = ApprovalMode::Ask;
     match config.approval_policy() {
@@ -282,7 +324,8 @@ async fn subagents_add_the_two_team_tools() {
     config.subagents = true;
 
     let runtime = assemble(&config).await.unwrap();
-    let names = runtime.tools.names();
+    let registry = tools(&runtime);
+    let names = registry.names();
 
     assert_eq!(names.len(), builtin_tool_names().len() + 2);
     assert!(names.contains(&"subagent"));
@@ -298,7 +341,8 @@ async fn async_agents_replace_the_blocking_subagent_tool() {
     config.async_agents = true;
 
     let runtime = assemble(&config).await.unwrap();
-    let names = runtime.tools.names();
+    let registry = tools(&runtime);
+    let names = registry.names();
 
     // 五个异步工具 + 仍然保留的同步 `team` 批量工具。
     assert_eq!(names.len(), builtin_tool_names().len() + 6);
@@ -325,9 +369,10 @@ async fn default_prompts_are_rendered() {
 
     let runtime = assemble(&base_config(dir.path())).await.unwrap();
 
-    let system = runtime.system.expect("a default system prompt");
+    let prompt = runtime.service::<PromptService>().expect("PromptService");
+    let system = prompt.system.clone().expect("a default system prompt");
     assert!(system.contains("DeepRusting"));
-    let turn = runtime.turn_context.expect("a default turn context");
+    let turn = prompt.turn_context.clone().expect("a default turn context");
     assert!(turn.contains("Current working directory:"));
     assert!(turn.contains("Local time:"));
 }
@@ -342,7 +387,12 @@ async fn plan_mode_changes_the_prompt() {
 
     let runtime = assemble(&config).await.unwrap();
 
-    let system = runtime.system.expect("a system prompt");
+    let system = runtime
+        .service::<PromptService>()
+        .expect("PromptService")
+        .system
+        .clone()
+        .expect("a system prompt");
     assert!(system.starts_with("be brief"));
     assert!(system.contains("计划模式"));
     assert!(system.contains("exit_plan_mode"));
@@ -366,9 +416,28 @@ async fn policies_are_carried_into_the_runtime() {
 
     let runtime = assemble(&config).await.unwrap();
 
-    assert_eq!(runtime.compaction, config.compaction);
-    assert_eq!(runtime.auto_title, config.auto_title);
-    assert_eq!(runtime.prune, config.prune);
+    assert_eq!(
+        runtime
+            .service::<CompactionService>()
+            .expect("CompactionService")
+            .policy,
+        config.compaction
+    );
+    assert_eq!(
+        runtime
+            .service::<AutoTitleService>()
+            .expect("AutoTitleService")
+            .policy,
+        config.auto_title
+    );
+    assert_eq!(
+        runtime
+            .service::<PruneService>()
+            .expect("PruneService")
+            .policy,
+        config.prune
+    );
+    assert!(runtime.service::<AskerService>().is_some());
 }
 
 // 没有 provider 时装配失败并报 MissingProvider，而不是跑到第一次模型调用才炸。
@@ -449,7 +518,8 @@ async fn mcp_state_transitions_are_written_to_the_session_log() {
     let session_id = writer.session_id().clone();
     drop(writer);
     let loaded = runtime
-        .session
+        .service::<SessionService>()
+        .expect("SessionService")
         .read(dir.path(), &session_id)
         .expect("session readable");
     let states: Vec<&str> = loaded

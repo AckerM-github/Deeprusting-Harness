@@ -16,8 +16,8 @@ use drust_runtime::drust_session::{
     read_session, FinishReason, Origin, SessionHeader, SessionWriter,
 };
 use drust_runtime::{
-    OutputMode, Runtime, RuntimeConfig, RuntimeError, WorkspacePlugin, WorkspaceService,
-    WorkspaceWatch, WORKSPACE_PLUGIN_ID,
+    AgentService, OutputMode, Runtime, RuntimeConfig, RuntimeError, SessionService,
+    WorkspacePlugin, WorkspaceService, WorkspaceWatch, WORKSPACE_PLUGIN_ID,
 };
 
 /// 不需要网络的假 provider：直接回一句固定文本，用来跑通“删行后仍能跑一轮”。
@@ -181,8 +181,7 @@ async fn the_standard_runtime_exposes_an_enabled_workspace_service() {
         .await
         .expect("standard runtime assembles");
     let service = runtime
-        .workspace
-        .as_ref()
+        .service::<WorkspaceService>()
         .expect("runtime-workspace row provides the service");
     assert!(
         service.is_enabled(),
@@ -213,8 +212,7 @@ async fn workspace_diff_false_disables_the_service() {
         .await
         .expect("standard runtime assembles");
     let service = runtime
-        .workspace
-        .as_ref()
+        .service::<WorkspaceService>()
         .expect("the row still provides the service");
     assert!(!service.is_enabled());
 }
@@ -243,8 +241,7 @@ workspace_diff = false
         .await
         .expect("patched runtime assembles");
     let service = runtime
-        .workspace
-        .as_ref()
+        .service::<WorkspaceService>()
         .expect("runtime-workspace row provides the service");
     assert!(!service.is_enabled());
 }
@@ -300,10 +297,11 @@ async fn removing_the_workspace_row_degrades_to_no_service_and_no_event() {
     let mut runtime = Runtime::assemble_with(&base_config(dir.path()), &[bundle])
         .await
         .expect("a runtime without the workspace row still assembles");
-    assert!(runtime.workspace.is_none());
+    assert!(runtime.service::<WorkspaceService>().is_none());
     let mut writer = runtime.take_session_writer().unwrap();
     let result = runtime
-        .agent
+        .service::<AgentService>()
+        .expect("AgentService")
         .0
         .run(&mut writer, "hello")
         .await
@@ -313,7 +311,8 @@ async fn removing_the_workspace_row_degrades_to_no_service_and_no_event() {
     drop(writer);
 
     let loaded = runtime
-        .session
+        .service::<SessionService>()
+        .expect("SessionService")
         .read(dir.path(), &session_id)
         .expect("session readable");
     assert!(
@@ -339,8 +338,7 @@ async fn the_service_watch_is_anchored_at_the_session_cwd() {
         .expect("runtime with a git session cwd");
     let mut writer = runtime.take_session_writer().unwrap();
     let service = runtime
-        .workspace
-        .as_ref()
+        .service::<WorkspaceService>()
         .expect("workspace service is present");
     let mut watch = service.watch_for(&writer);
     assert!(watch.is_enabled(), "the session cwd is a git worktree");
@@ -351,7 +349,8 @@ async fn the_service_watch_is_anchored_at_the_session_cwd() {
     drop(writer);
 
     let loaded = runtime
-        .session
+        .service::<SessionService>()
+        .expect("SessionService")
         .read(data.path(), &session_id)
         .expect("session readable");
     assert_eq!(

@@ -18,7 +18,9 @@ use drust_runtime::drust_schedule::DueFire;
 use drust_runtime::drust_session::{
     EventIds, EventKind, Origin, RunStatus, ScheduleFiredData, SessionWriter, TurnReason,
 };
-use drust_runtime::{OutputMode, WorkspaceWatch};
+use drust_runtime::{
+    AgentService, GoalService, OutputMode, WorkspaceService, WorkspaceWatch, AGENT_PLUGIN_ID,
+};
 
 use crate::config::HeadlessConfig;
 use crate::error::{HeadlessError, Result};
@@ -152,9 +154,11 @@ pub async fn run_turn_with(
 ) -> Result<TurnOutcome> {
     check(config, Some(prompt), session)?;
     let mut runtime = build_runtime(config, session, observer.clone()).await?;
-    let goal = runtime.goal.clone();
+    let goal = runtime
+        .service::<GoalService>()
+        .map(|service| (*service).clone());
     let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
-    let agent = runtime.agent.0.clone();
+    let agent = runtime_agent(&runtime)?;
     let mut watch = workspace_watch(&runtime, &writer);
     let result = agent.run(&mut writer, prompt).await;
     // 失败/中止的轮次也要留下工作区改动，否则卡片只在成功的轮次出现。
@@ -193,12 +197,14 @@ pub async fn run_turn_streaming(
     let observer: Arc<dyn RunHooks> = stream.clone();
     let mut runtime =
         build_runtime_with_bus(&stream_config, session, Some(observer), Some(bus)).await?;
-    let goal = runtime.goal.clone();
+    let goal = runtime
+        .service::<GoalService>()
+        .map(|service| (*service).clone());
     let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
     stream.set_session_id(writer.session_id().as_str());
     let progress_tx = tx.clone();
     let progress_pump = tokio::spawn(pump_subagent_progress(progress_events, progress_tx));
-    let agent = runtime.agent.0.clone();
+    let agent = runtime_agent(&runtime)?;
     cancel.bind(agent.cancel_handle());
     let mut watch = workspace_watch(&runtime, &writer);
     let first = agent.run(&mut writer, prompt).await;
@@ -268,7 +274,9 @@ pub async fn run_scheduled_turn_with_cancel(
     let mut runtime = drust_runtime::Runtime::build(&runtime_config)
         .await
         .map_err(runtime_error)?;
-    let goal = runtime.goal.clone();
+    let goal = runtime
+        .service::<GoalService>()
+        .map(|service| (*service).clone());
     let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
     writer.append(
         EventIds::default(),
@@ -278,7 +286,7 @@ pub async fn run_scheduled_turn_with_cancel(
             missed: fire.missed,
         }),
     )?;
-    let agent = runtime.agent.0.clone();
+    let agent = runtime_agent(&runtime)?;
     // 取消句柄必须在 run 之前绑定，否则启动瞬间的取消会落空。
     cancel.bind(agent.cancel_handle());
     let mut watch = workspace_watch(&runtime, &writer);
@@ -307,8 +315,7 @@ fn workspace_watch(
     writer: &drust_runtime::drust_session::SessionWriter,
 ) -> Option<WorkspaceWatch> {
     runtime
-        .workspace
-        .as_ref()
+        .service::<WorkspaceService>()
         .map(|workspace| workspace.watch_for(writer))
 }
 
@@ -368,7 +375,7 @@ pub async fn resume_turn_with(
     check(config, None, Some(session))?;
     let mut runtime = build_runtime(config, Some(session), observer.clone()).await?;
     let mut writer = runtime.take_session_writer().map_err(runtime_error)?;
-    let agent = runtime.agent.0.clone();
+    let agent = runtime_agent(&runtime)?;
     let mut watch = workspace_watch(&runtime, &writer);
     let result = agent.resume(&mut writer).await;
     if result.is_err() {
@@ -421,6 +428,14 @@ async fn continue_goal(
             .map_err(runtime_error),
         None => Ok(result),
     }
+}
+
+/// 宿主从 runtime 服务表取核心 Agent 句柄；装配成功时该服务必然存在。
+fn runtime_agent(runtime: &drust_runtime::Runtime) -> Result<Arc<dyn Agent>> {
+    runtime
+        .require::<AgentService>("AgentService", AGENT_PLUGIN_ID)
+        .map(|service| service.0.clone())
+        .map_err(runtime_error)
 }
 
 /// 把运行时错误映射回 headless 的错误分类，让调用方看到的错误类别保持不变。

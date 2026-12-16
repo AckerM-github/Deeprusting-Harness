@@ -12,7 +12,10 @@ use drust_llm::{
     LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest, ProviderFactory, ProviderRegistry,
     ProviderSpec, Usage,
 };
-use drust_runtime::{Runtime, RuntimeConfig, RuntimeError, PROVIDER_PLUGIN_ID};
+use drust_runtime::{
+    AgentService, LlmService, Runtime, RuntimeConfig, RuntimeError, SessionService,
+    PROVIDER_PLUGIN_ID,
+};
 use drust_session::{EventKind, FinishReason};
 
 /// 不发网络请求的测试 provider：按构造时的名字上报，并回一句固定文本。
@@ -111,7 +114,8 @@ fn model_selected(
     session_id: &drust_core::SessionId,
 ) -> (String, String) {
     let loaded = runtime
-        .session
+        .service::<SessionService>()
+        .expect("SessionService")
         .read(dir, session_id)
         .expect("session readable");
     loaded
@@ -135,7 +139,14 @@ async fn a_test_provider_in_the_candidates_is_selected_by_the_preset_row() {
     let mut runtime = Runtime::assemble_with(&config, &layers)
         .await
         .expect("a candidate provider assembles without runtime changes");
-    assert_eq!(runtime.provider.name(), "test-kind");
+    assert_eq!(
+        runtime
+            .service::<LlmService>()
+            .expect("LlmService")
+            .0
+            .name(),
+        "test-kind"
+    );
 
     // 候选工厂声明的 schema 通过 runtime-provider 行暴露给宿主。
     let schemas = runtime.plugin_schemas();
@@ -155,7 +166,8 @@ async fn a_test_provider_in_the_candidates_is_selected_by_the_preset_row() {
     let mut writer = runtime.take_session_writer().unwrap();
     let session_id = writer.session_id().clone();
     let result = runtime
-        .agent
+        .service::<AgentService>()
+        .expect("AgentService")
         .0
         .run(&mut writer, "hello")
         .await
@@ -169,7 +181,8 @@ async fn a_test_provider_in_the_candidates_is_selected_by_the_preset_row() {
     );
     // B12：provider 行里的 base_url/api_key 绝不能跟着 model.selected 落盘。
     let loaded = runtime
-        .session
+        .service::<SessionService>()
+        .expect("SessionService")
         .read(dir.path(), &session_id)
         .expect("session readable");
     for event in &loaded.events {
@@ -196,7 +209,14 @@ async fn a_provider_spec_uses_the_injected_candidate_registry() {
     let mut runtime = Runtime::assemble_with(&config, &standard_layers(dir.path()))
         .await
         .expect("a provider spec resolves through the injected candidates");
-    assert_eq!(runtime.provider.name(), "test-kind");
+    assert_eq!(
+        runtime
+            .service::<LlmService>()
+            .expect("LlmService")
+            .0
+            .name(),
+        "test-kind"
+    );
     let writer = runtime.take_session_writer().unwrap();
     let session_id = writer.session_id().clone();
     drop(writer);
@@ -220,7 +240,14 @@ async fn an_injected_provider_instance_wins_over_the_row_config() {
     let runtime = Runtime::assemble_with(&config, &layers)
         .await
         .expect("an injected provider must bypass the row");
-    assert_eq!(runtime.provider.name(), "injected");
+    assert_eq!(
+        runtime
+            .service::<LlmService>()
+            .expect("LlmService")
+            .0
+            .name(),
+        "injected"
+    );
     // 注入实例没有候选工厂，但 runtime-provider 行仍要有可编辑的通用行 schema；
     // 它来自共享目录，不冒充任何具体候选的 schema（因此没有 const kind）。
     let schemas = runtime.plugin_schemas();
@@ -355,7 +382,11 @@ api_key = "test-key"
         .await
         .expect("the default catalog resolves the openai kind");
     assert_eq!(
-        runtime.provider.name(),
+        runtime
+            .service::<LlmService>()
+            .expect("LlmService")
+            .0
+            .name(),
         "openai-compatible",
         "the wire provider keeps its own name"
     );

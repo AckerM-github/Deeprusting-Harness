@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use drust_agent::{Agent, AgentFactory, AgentSpec, BudgetUsage, RunResult};
 use drust_core::RunId;
 use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest};
-use drust_runtime::{Runtime, RuntimeConfig};
+use drust_runtime::{AgentService, Runtime, RuntimeConfig, SessionService};
 use drust_session::{RunStatus, SessionWriter, TurnReason};
 
 /// 不需要网络的假 provider：装配期只要求有 provider，循环不会被调用。
@@ -93,19 +93,19 @@ async fn a_registered_agent_implementation_replaces_the_loop() {
     let mut writer = runtime.take_session_writer().unwrap();
     let session_id = writer.session_id().clone();
 
-    let result = runtime
-        .agent
-        .0
-        .run(&mut writer, "hello")
-        .await
-        .expect("stub run");
+    let agent = runtime.service::<AgentService>().expect("AgentService");
+    let result = agent.0.run(&mut writer, "hello").await.expect("stub run");
     assert_eq!(result.final_text, "stub");
     assert_eq!(result.steps, 0);
 
-    runtime.agent.0.cancel();
-    assert!(runtime.agent.0.cancel_handle().load(Ordering::SeqCst));
+    agent.0.cancel();
+    assert!(agent.0.cancel_handle().load(Ordering::SeqCst));
 
-    let loaded = runtime.session.read(dir.path(), &session_id).unwrap();
+    let loaded = runtime
+        .service::<SessionService>()
+        .expect("SessionService")
+        .read(dir.path(), &session_id)
+        .unwrap();
     assert!(
         loaded
             .events

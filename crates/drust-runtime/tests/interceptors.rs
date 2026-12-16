@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use drust_agent::{Decision, Interceptor, InterceptorError, InterceptorRegistry, ToolPreContext};
 use drust_kernel::Bundle;
 use drust_llm::{LlmError, LlmEvent, LlmProvider, ModelReply, ModelRequest, ToolCall, Usage};
-use drust_runtime::{Runtime, RuntimeConfig, INTERCEPTOR_PLUGIN_ID};
+use drust_runtime::{AgentService, Runtime, RuntimeConfig, SessionService, INTERCEPTOR_PLUGIN_ID};
 use drust_session::{FinishReason, RunStatus};
 
 /// 按脚本回复的 provider。
@@ -143,7 +143,13 @@ async fn an_injected_interceptor_denies_a_tool_and_writes_the_audit_event() {
         "runtime-interceptors row is visible with its schema"
     );
     let mut writer = runtime.take_session_writer().unwrap();
-    let result = runtime.agent.0.run(&mut writer, "write it").await.unwrap();
+    let result = runtime
+        .service::<AgentService>()
+        .expect("AgentService")
+        .0
+        .run(&mut writer, "write it")
+        .await
+        .unwrap();
     assert_eq!(result.status, RunStatus::Completed);
     assert!(
         !dir.path().join("blocked.txt").exists(),
@@ -151,7 +157,8 @@ async fn an_injected_interceptor_denies_a_tool_and_writes_the_audit_event() {
     );
 
     let loaded = runtime
-        .session
+        .service::<SessionService>()
+        .expect("SessionService")
         .read(dir.path(), writer.session_id())
         .expect("session readable");
     assert!(
@@ -177,10 +184,17 @@ async fn removing_the_row_keeps_the_loop_degrading_and_honours_explicit_injectio
         .await
         .expect("runtime without runtime-interceptors still assembles");
     let mut writer = runtime.take_session_writer().unwrap();
-    runtime.agent.0.run(&mut writer, "write it").await.unwrap();
+    runtime
+        .service::<AgentService>()
+        .expect("AgentService")
+        .0
+        .run(&mut writer, "write it")
+        .await
+        .unwrap();
 
     let loaded = runtime
-        .session
+        .service::<SessionService>()
+        .expect("SessionService")
         .read(dir.path(), writer.session_id())
         .expect("session readable");
     assert!(
@@ -199,7 +213,13 @@ async fn removing_the_row_keeps_the_loop_degrading_and_honours_explicit_injectio
             .await
             .expect("runtime without interceptors");
     let mut writer = runtime.take_session_writer().unwrap();
-    let result = runtime.agent.0.run(&mut writer, "write it").await.unwrap();
+    let result = runtime
+        .service::<AgentService>()
+        .expect("AgentService")
+        .0
+        .run(&mut writer, "write it")
+        .await
+        .unwrap();
     assert_eq!(result.status, RunStatus::Completed);
     assert!(dir.path().join("blocked.txt").exists());
 }
@@ -215,6 +235,12 @@ async fn the_standard_runtime_includes_the_interceptors_row() {
         .iter()
         .any(|(id, _)| *id == INTERCEPTOR_PLUGIN_ID));
     let mut writer = runtime.take_session_writer().unwrap();
-    let result = runtime.agent.0.run(&mut writer, "hello").await.unwrap();
+    let result = runtime
+        .service::<AgentService>()
+        .expect("AgentService")
+        .0
+        .run(&mut writer, "hello")
+        .await
+        .unwrap();
     assert_eq!(result.status, RunStatus::Completed);
 }
